@@ -35,6 +35,8 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Redis integration tests
         run: cargo test -p firecrawl-queue --features integration --locked integration
+      - name: Shared worker concurrency leases
+        run: cargo test --workspace --locked workers_share_slots_and_reject_expired_renewals -- --ignored
 
   docker:
     runs-on: ubuntu-latest
@@ -47,5 +49,12 @@ jobs:
           docker network create ci
           docker run -d --name redis --network ci redis:alpine
           docker run -d --name api --network ci -p 3002:3002 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 firecrawl-rs:ci
-          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:3002/health
+          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:3002/health/readiness
           curl -fsS http://127.0.0.1:3002/v2/scrape -H 'content-type: application/json' -d '{"url":"https://example.com"}' | grep -q '"success":true'
+      - name: Readiness follows Redis availability
+        run: |
+          docker exec redis redis-cli CLIENT PAUSE 4000 ALL
+          curl --max-time 2 -fsS http://127.0.0.1:3002/health/liveness
+          status=$(curl --max-time 2 -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3002/health/readiness)
+          test "$status" = 503
+          curl --retry 10 --retry-delay 1 --retry-all-errors --max-time 2 -fsS http://127.0.0.1:3002/health/readiness

@@ -12,7 +12,7 @@ from matplotlib.patches import FancyBboxPatch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-REPORT = ROOT / "docs/benchmarks/cloudflare-2026-12-17.json"
+REPORT = ROOT / "docs/benchmarks/cloudflare-2026-12-17-final.json"
 ASSET = ROOT / "docs/assets/benchmark.png"
 INK, SUBTLE, AMBER, GREY = "#F8FAFC", "#A8B4C5", "#FEB36D", "#8295AD"
 GROUND, PANEL, LINE = "#101824", "#182334", "#29384C"
@@ -36,7 +36,7 @@ def card(ax, title, caption, original, rust, unit, lower):
 
 
 def main():
-    replay = json.loads(REPORT.read_text(encoding="utf-8"))["paired_after_markdown_fix"]["results"]
+    replay = json.loads(REPORT.read_text(encoding="utf-8"))["controlled"]["results"]
     upstream, rust = replay["original"], replay["rust"]
     fig, axs = plt.subplots(2, 2, figsize=(11.8, 6.1), facecolor=GROUND)
     fig.subplots_adjust(left=0.047, right=0.953, top=0.767, bottom=0.139, hspace=0.14, wspace=0.07)

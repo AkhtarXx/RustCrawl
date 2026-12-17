@@ -6,9 +6,9 @@
 
 ## Performance
 
-[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.15 seconds for upstream and 1.75 seconds for Rust. A 48-document crawl took 15.18 seconds for upstream and 1.80 seconds for Rust.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
+[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.75 seconds for upstream and 1.78 seconds for RustCrawl. A 48-document crawl took 14.81 seconds for upstream and 2.00 seconds for RustCrawl.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
 
-Both stacks passed **144/144** checks at 48 concurrent requests. Both returned every expected document in the batch and crawl tests. The 17 December 2026 comparison used a private four-vCPU Linux runner, the same fixture origin, and each stack’s own queue and browser configuration. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
+Both stacks passed **144/144** checks at 48 concurrent requests, **28/29** strict scrape cases, and **5/5** live source checks. Both returned every expected document in the batch and crawl tests. The historical API replay recorded **47/74** normalized matches. The 17 December 2026 comparison used a private four-vCPU Linux runner, the same fixture origin, and each stack’s own queue and browser configuration. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
 
 ## Quickstart
 
@@ -41,7 +41,7 @@ The audit covers **1,573 tracked upstream entries** at a pinned commit. Of **215
 
 ### Deployment status
 
-Use one worker for evaluation. The tested multi-worker deployment exceeded its configured team-wide job limit, and the public readiness endpoint still returned HTTP 200 when Redis was paused. Upstream NuQ compatibility, provider extension points, and the isolated PDF.js fallback remain gaps. [Verification and remaining work](docs/BENCHMARKS.md#recovery-and-replica-tests)
+Redis readiness returned HTTP 503 during a Redis interruption and recovered to HTTP 200. The shared team limit of five held with two workers. Upstream NuQ compatibility, provider extension points, the isolated PDF.js fallback, and replicated Redis failover remain separate work. [Verification and remaining work](docs/BENCHMARKS.md#recovery-and-replica-tests)
 
 ## Contributing and licensing
 

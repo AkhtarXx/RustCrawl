@@ -32,7 +32,7 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | -------- | ------- | ------- |
 | `NUM_WORKERS_PER_QUEUE` | `8` | Jobs each worker process handles per queue |
 | `CRAWL_CONCURRENT_REQUESTS` | `10` | Sizes the browser service in compose |
-| `MAX_CONCURRENT_JOBS` | `5` | Pages one worker process scrapes at a time (`0` = no cap) |
+| `MAX_CONCURRENT_JOBS` | `5` | Team-wide limit for queued scrape jobs across workers sharing Redis (`0` = unlimited) |
 | `BROWSER_POOL_SIZE` | `5` | Pages the built-in browser keeps open at once |
 | `WORKER_PORT` | `3005` | Worker `/liveness` and `/metrics` port (not published) |
 
@@ -73,3 +73,9 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 
 `.env.example` is the commented template; compose interpolates from a `.env`
 file next to `docker-compose.yaml`.
+
+## Health checks and worker replicas
+
+Use `GET /health/liveness` to check that the API can respond. Use `GET /health/readiness` to check the same API and its queue connection. Readiness returns HTTP 503 when Redis fails its one-second probe.
+
+Workers in one deployment should use the same Redis database and `MAX_CONCURRENT_JOBS` value. Every replica must run a release that uses Redis leases to participate in the same team limit. The limit applies to queued scrape jobs handled by those workers.
