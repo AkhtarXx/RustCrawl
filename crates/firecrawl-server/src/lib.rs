@@ -1,0 +1,134 @@
+//! The Firecrawl HTTP API server, ported from `apps/api/src/index.ts`,
+//! `apps/api/src/routes/` and `apps/api/src/controllers/`.
+//!
+//! The binary target `firecrawl-api` loads [`firecrawl_types::Config`] from
+//! the environment and calls [`serve`]; tests and the worker crate can embed
+//! the same server via [`build_router`].
+
+pub mod controllers;
+mod country;
+pub mod middleware;
+pub mod parse;
+pub mod prompt_options;
+pub mod responses;
+pub mod routes;
+mod search;
+pub mod state;
+pub mod ws;
+
+use tokio::net::TcpListener;
+
+use firecrawl_queue::{CrawlStore, QueueService};
+use firecrawl_types::Config;
+
+pub use routes::build_router;
+pub use state::AppState;
+
+/// Everything that can stop the server from serving.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+  /// The BullMQ queue service could not connect to Redis.
+  #[error("queue connection failed: {0}")]
+  Queue(String),
+  /// The Redis crawl store could not connect.
+  #[error("crawl store connection failed: {0}")]
+  Store(String),
+  /// `RESTRICTED_COUNTRIES` is set but cannot be enforced.
+  #[error("{0}")]
+  CountryDb(String),
+  /// The configured address could not be bound.
+  #[error("failed to bind on {host}:{port}: {source}")]
+  Bind {
+    host: String,
+    port: u16,
+    source: std::io::Error,
+  },
+  /// The listener failed while serving.
+  #[error("server error: {0}")]
+  Serve(String),
+}
+
+/// Builds the full application state and serves the API on
+/// `config.host`/`config.port` until the process is asked to stop, as pinned
+/// in `CONVENTIONS.md`: `pub async fn serve(config: Config) ->
+/// Result<(), ServerError>`.
+pub async fn serve(config: Config) -> Result<(), ServerError> {
+  let queue = QueueService::connect(&config)
+    .await
+    .map_err(|error| ServerError::Queue(error.to_string()))?;
+  let store = CrawlStore::connect(&config)
+    .await
+    .map_err(|error| ServerError::Store(error.to_string()))?;
+
+  let country_db = country::load_country_db(&config).map_err(ServerError::CountryDb)?;
+
+  let app = build_router(AppState {
+    config: config.clone(),
+    country_db,
+    queue,
+    store,
+  });
+
+  let listener = TcpListener::bind((config.host.as_str(), config.port))
+    .await
+    .map_err(|source| ServerError::Bind {
+      host: config.host.clone(),
+      port: config.port,
+      source,
+    })?;
+
+  // The original's startup log lines, coarsely.
+  tracing::info!(
+    "Worker {} listening on port {}",
+    std::process::id(),
+    config.port
+  );
+
+  let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+  let served = axum::serve(listener, app)
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+  firecrawl_scrape::shutdown_browser().await;
+  served.map_err(|error| ServerError::Serve(error.to_string()))
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM, like the original's shutdown
+/// handler. Ported from `apps/local/src/serve.rs`.
+async fn shutdown_signal() {
+  #[cfg(unix)]
+  {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+      Ok(mut term) => {
+        tokio::select! {
+          _ = tokio::signal::ctrl_c() => {}
+          _ = term.recv() => {}
+        }
+      }
+      Err(_) => {
+        let _ = tokio::signal::ctrl_c().await;
+      }
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = tokio::signal::ctrl_c().await;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn server_error_renders_bind_details() {
+    let error = ServerError::Bind {
+      host: "localhost".to_string(),
+      port: 3002,
+      source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"),
+    };
+    let rendered = error.to_string();
+    assert!(rendered.contains("localhost:3002"));
+    assert!(rendered.contains("busy"));
+  }
+}

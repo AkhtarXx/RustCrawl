@@ -1,0 +1,26 @@
+# Package Linux binaries built on the Debian 13 Cloudflare runner.
+# Use its glibc version so the copied binaries can start.
+FROM debian:trixie-slim
+
+ARG OCR_PACKAGES=""
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates poppler-utils tesseract-ocr ${OCR_PACKAGES} \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --system firecrawl \
+  && useradd --system --gid firecrawl --create-home --home-dir /app \
+    --shell /usr/sbin/nologin firecrawl
+
+WORKDIR /app
+ADD --chmod=0644 https://github.com/sapics/ip-location-db/releases/download/latest/user-country.mmdb /usr/share/firecrawl/country.mmdb
+ENV GEOIP_COUNTRY_DB=/usr/share/firecrawl/country.mmdb
+COPY --chown=firecrawl:firecrawl --chmod=0755 \
+     target/linux-bins/firecrawl-api \
+     target/linux-bins/firecrawl-worker \
+     target/linux-bins/firecrawl-html-to-markdown \
+     /usr/local/bin/
+
+USER firecrawl
+EXPOSE 3002
+CMD ["firecrawl-api"]

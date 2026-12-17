@@ -1,0 +1,29 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-search"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[dependencies]
+firecrawl-types = { path = "../firecrawl-types" }
+kuchikiki.workspace = true
+rand.workspace = true
+regex.workspace = true
+# `query` adds `RequestBuilder::query`, which the SearXNG backend uses.
+reqwest = { workspace = true, features = ["query"] }
+serde.workspace = true
+serde_json.workspace = true
+# `time` is for the DDG backend's pause between SERP pages.
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

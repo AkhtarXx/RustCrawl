@@ -1,0 +1,287 @@
+//! The browser rendering service, ported from
+//! `apps/playwright-service-ts/api.ts`. The HTTP side lives in the
+//! `firecrawl-browser` binary.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chromiumoxide::Page;
+use firecrawl_types::Config;
+use firecrawl_types::net::check_target;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::browser::{BrowserPool, PageSettings};
+use crate::guard_proxy::ProxyRules;
+use crate::playwright::{
+  DocumentWatch, apply_request_headers, document_body, extract_content, get_error,
+  wait_for_selector,
+};
+
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+/// `AD_SERVING_DOMAINS`: hosts containing one of these are not contacted.
+const AD_SERVING_DOMAINS: &[&str] = &[
+  "doubleclick.net",
+  "adservice.google.com",
+  "googlesyndication.com",
+  "googletagservices.com",
+  "googletagmanager.com",
+  "google-analytics.com",
+  "adsystem.com",
+  "adservice.com",
+  "adnxs.com",
+  "ads-twitter.com",
+  "facebook.net",
+  "fbcdn.net",
+  "amazon-adsystem.com",
+];
+
+/// What `BLOCK_MEDIA` keeps the page from loading.
+const MEDIA_EXTENSIONS: &[&str] = &[
+  "png", "jpg", "jpeg", "gif", "svg", "mp3", "mp4", "avi", "flac", "ogg", "wav", "webm",
+];
+
+/// The `/scrape` request body, `UrlModel` in api.ts.
+#[derive(Debug, Default, Deserialize)]
+pub struct BrowserRequest {
+  pub url: Option<String>,
+  pub wait_after_load: Option<u64>,
+  pub timeout: Option<u64>,
+  pub headers: Option<BTreeMap<String, String>>,
+  pub check_selector: Option<String>,
+  pub skip_tls_verification: Option<bool>,
+}
+
+/// The `/scrape` response body.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserPage {
+  pub content: String,
+  pub page_status_code: i32,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub content_type: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub content_is_raw_markdown: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub page_error: Option<String>,
+}
+
+impl BrowserPage {
+  /// The answer for a target the network policy refuses.
+  fn blocked(url: &str, reason: &str) -> Self {
+    Self {
+      content: String::new(),
+      page_status_code: 403,
+      content_type: None,
+      content_is_raw_markdown: None,
+      url: None,
+      page_error: Some(format!("Blocked insecure target URL \"{url}\": {reason}")),
+    }
+  }
+}
+
+#[derive(Debug)]
+pub enum BrowserError {
+  /// The caller's fault, with the message to send back.
+  BadRequest(&'static str),
+  /// The page could not be fetched; the reason is for the log.
+  Failed(String),
+}
+
+impl From<String> for BrowserError {
+  fn from(reason: String) -> Self {
+    Self::Failed(reason)
+  }
+}
+
+#[allow(missing_debug_implementations)]
+pub struct BrowserService {
+  pool: BrowserPool,
+  rules: ProxyRules,
+  allow_local: bool,
+  block_media: bool,
+  max_pages: usize,
+}
+
+impl BrowserService {
+  pub fn new(config: &Config, max_pages: usize, block_media: bool) -> Result<Self, String> {
+    Ok(Self {
+      pool: BrowserPool::new(max_pages),
+      rules: ProxyRules::from_config(config, AD_SERVING_DOMAINS)?,
+      allow_local: config.allow_local_webhooks,
+      block_media,
+      max_pages: max_pages.max(1),
+    })
+  }
+
+  pub fn max_pages(&self) -> usize {
+    self.max_pages
+  }
+
+  pub fn active_pages(&self) -> usize {
+    self.max_pages.saturating_sub(self.pool.free_pages())
+  }
+
+  /// Opens and closes a page, starting the browser when it is not running.
+  pub async fn check_health(&self) -> Result<(), String> {
+    self
+      .pool
+      .open(&self.rules, PageSettings::default())
+      .await?
+      .close()
+      .await;
+    Ok(())
+  }
+
+  pub async fn shutdown(&self) {
+    self.pool.shutdown().await;
+  }
+
+  pub async fn scrape(&self, request: &BrowserRequest) -> Result<BrowserPage, BrowserError> {
+    let url = request
+      .url
+      .as_deref()
+      .filter(|url| !url.is_empty())
+      .ok_or(BrowserError::BadRequest("URL is required"))?;
+    let target = Url::parse(url).map_err(|_| BrowserError::BadRequest("Invalid URL"))?;
+    if let Err(reason) = check_target(&target, self.allow_local).await {
+      return Ok(BrowserPage::blocked(url, &reason));
+    }
+
+    let mut blocked_files = vec!["favicon.ico".to_string()];
+    if self.block_media {
+      blocked_files.extend(
+        MEDIA_EXTENSIONS
+          .iter()
+          .map(|extension| format!("*.{extension}")),
+      );
+    }
+    let settings = PageSettings {
+      mobile: false,
+      blocked_files,
+      skip_tls_verification: request.skip_tls_verification.unwrap_or(false),
+    };
+    let opened = self.pool.open(&self.rules, settings).await?;
+    let page = &opened.page;
+    apply_request_headers(page, request.headers.as_ref(), false, &target).await?;
+    self.load(page, request, &target).await
+  }
+
+  /// `scrapePage`: navigate, wait, read.
+  async fn load(
+    &self,
+    page: &Page,
+    request: &BrowserRequest,
+    target: &Url,
+  ) -> Result<BrowserPage, BrowserError> {
+    // Zero switches the limit off, as it does in Playwright.
+    let timeout = match request.timeout.unwrap_or(DEFAULT_TIMEOUT_MS) {
+      0 => Duration::MAX,
+      timeout => Duration::from_millis(timeout),
+    };
+    let watch = DocumentWatch::start(page).await;
+    match tokio::time::timeout(timeout, page.goto(target.as_str())).await {
+      Ok(Ok(_)) => {}
+      Ok(Err(error)) => {
+        return match watch.refused_url(self.allow_local).await {
+          Some((url, _)) => Ok(BrowserPage::blocked(
+            &url,
+            "navigation to private/internal resource is not allowed",
+          )),
+          None => Err(BrowserError::Failed(error.to_string())),
+        };
+      }
+      Err(_) => {
+        return Err(BrowserError::Failed(
+          "the page did not finish loading in time".to_string(),
+        ));
+      }
+    }
+    let (request_id, document) = watch
+      .response()
+      .await
+      .ok_or_else(|| BrowserError::Failed("No response received".to_string()))?;
+
+    if let Some(wait) = request.wait_after_load.filter(|wait| *wait > 0) {
+      tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    if let Some(selector) = request
+      .check_selector
+      .as_deref()
+      .filter(|selector| !selector.is_empty())
+    {
+      wait_for_selector(page, selector, timeout).await?;
+    }
+
+    // JSON and text come back as the server sent them, not as the document
+    // Chrome builds to display them.
+    let content_is_raw_markdown =
+      crate::transformers::is_markdown_content_type(document.content_type.as_deref());
+    let is_raw = content_is_raw_markdown
+      || document
+        .content_type
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"));
+    let (content, url) = if is_raw {
+      (document_body(page, request_id).await?, Some(document.url))
+    } else {
+      let content = extract_content(page).await?;
+      (content, page.url().await.ok().flatten())
+    };
+    Ok(BrowserPage {
+      content,
+      page_status_code: document.status,
+      content_type: document.content_type,
+      content_is_raw_markdown: content_is_raw_markdown.then_some(true),
+      url,
+      page_error: get_error(document.status),
+    })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  #![allow(clippy::unwrap_used)]
+
+  use super::*;
+
+  fn service() -> BrowserService {
+    let config = Config {
+      allow_local_webhooks: false,
+      proxy_server: None,
+      ..Config::from_env()
+    };
+    BrowserService::new(&config, 2, false).unwrap()
+  }
+
+  fn request(url: &str) -> BrowserRequest {
+    BrowserRequest {
+      url: Some(url.to_string()),
+      ..BrowserRequest::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn bad_urls_are_the_callers_fault() {
+    let service = service();
+    for (url, message) in [("", "URL is required"), ("nonsense", "Invalid URL")] {
+      let result = service.scrape(&request(url)).await;
+      assert!(matches!(result, Err(BrowserError::BadRequest(text)) if text == message));
+    }
+  }
+
+  #[tokio::test]
+  async fn private_targets_answer_403_without_a_browser() {
+    let page = service()
+      .scrape(&request("http://127.0.0.1/"))
+      .await
+      .unwrap();
+    let json = serde_json::to_value(page).unwrap();
+    assert_eq!(json.get("pageStatusCode"), Some(&serde_json::json!(403)));
+    assert_eq!(json.get("content"), Some(&serde_json::json!("")));
+    assert!(json.get("url").is_none());
+  }
+}

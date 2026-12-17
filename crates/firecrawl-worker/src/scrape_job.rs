@@ -1,0 +1,997 @@
+//! The scrape job processor, ported from `processJob` in
+//! `apps/api/src/services/worker/scrape-worker.ts` and the error
+//! serialization of `apps/api/src/lib/error-serde.ts`.
+//!
+//! Self-host scope: no billing/ACUC, no blocklist, no SERP warnings, no job
+//! store — those paths are cloud-only. What remains is the full crawl-member
+//! behavior: redirect guarding, URL locking, link discovery, crawl bookkeeping
+//! and the per-page webhooks.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use url::Url;
+
+use firecrawl_scrape::internal::{InternalOptions, V1OriginalFormat};
+use firecrawl_scrape::meta::Engine;
+use firecrawl_telemetry::opentelemetry::KeyValue;
+use firecrawl_types::error::ScrapeFailure;
+use firecrawl_types::{Document, ScrapeOptions};
+
+use crate::WorkerError;
+use crate::crawl_state::{
+  normalize_url, stored_crawler_bool, stored_crawler_number, stored_crawler_option,
+  stored_number_value, strip_non_route_hash,
+};
+use crate::webhook::{WebhookEvent, WebhookPayload, spawn_webhook_event};
+
+/// `serializeThrownError` reduced to its transportable core:
+/// `CODE|{"message"}`. The queue keeps this whole, and readers parse the
+/// code back off the `|`.
+pub(crate) fn serialize_failure(failure: &ScrapeFailure) -> String {
+  let code = failure
+    .code()
+    .map(|code| code.as_str().to_string())
+    .unwrap_or_else(|| "UNKNOWN_ERROR".to_string());
+  format!("{code}|{}", json!({ "message": failure.message() }))
+}
+
+/// `serializeThrownError` for plain `Error` throws (e.g. "Crawl not found"):
+/// they cross the queue as `UNKNOWN_ERROR`.
+pub(crate) fn serialize_plain_error(message: &str) -> String {
+  format!("UNKNOWN_ERROR|{}", json!({ "message": message }))
+}
+
+/// Fails a job terminally: `Unrecoverable` skips BullMQ retries and its
+/// Display is the raw message, so `failedReason` stores the serialized error
+/// exactly like the original's queue did.
+pub(crate) fn job_error(message: String) -> bullmq::Error {
+  bullmq::Error::Unrecoverable(message)
+}
+
+/// A job-level infrastructure failure worth retrying.
+pub(crate) fn retryable_error(message: String) -> bullmq::Error {
+  bullmq::Error::ProcessingError(message)
+}
+
+fn value_str(value: &Value, keys: &[&str]) -> Option<String> {
+  keys
+    .iter()
+    .find_map(|key| value.get(*key).and_then(Value::as_str))
+    .map(str::to_string)
+}
+
+fn value_str_or(value: &Value, keys: &[&str], default: &str) -> String {
+  value_str(value, keys).unwrap_or_else(|| default.to_string())
+}
+
+/// The job payload, parsed off the wire with the original's key spellings
+/// (`team_id`, `crawl_id`, `scrapeOptions`/`options`, `internalOptions`/
+/// `internal`, `crawlerOptions`). Presence of non-null `crawlerOptions`
+/// marks a crawl member; `crawl_id` without them marks a batch member —
+/// exactly the original's `job.data.crawlerOptions !== null` discriminator.
+#[derive(Debug, Clone)]
+pub(crate) struct ScrapeJobInput {
+  pub url: String,
+  pub options: ScrapeOptions,
+  pub team_id: String,
+  pub crawl_id: Option<String>,
+  pub origin: Option<String>,
+  pub sitemap_url: Option<String>,
+  pub crawler_options: Option<Value>,
+  /// `isCrawlSourceScrape`: this is the crawl's start page.
+  pub is_source: bool,
+  pub webhook: Option<Value>,
+  pub internal: Value,
+  /// ZDR flag off the payload (the original's `ctx.zeroDataRetention`),
+  /// read from the common fields or the internal options.
+  pub zero_data_retention: bool,
+  /// W3C trace context serialized by the API (the original's
+  /// `job.data.traceContext`), now riding the internal options in this port.
+  pub trace_context: Option<firecrawl_telemetry::SerializedTraceContext>,
+}
+
+impl ScrapeJobInput {
+  pub(crate) fn parse(data: &Value) -> Result<Self, WorkerError> {
+    let url = value_str_or(data, &["url"], "");
+    if url.is_empty() {
+      return Err(WorkerError::InvalidJob(
+        "scrape job is missing its URL".to_string(),
+      ));
+    }
+    let options = data
+      .get("options")
+      .or_else(|| data.get("scrapeOptions"))
+      .cloned()
+      .unwrap_or_else(|| json!({}));
+    let options: ScrapeOptions = serde_json::from_value(options)
+      .map_err(|err| WorkerError::InvalidJob(format!("invalid scrapeOptions: {err}")))?;
+    let internal = data
+      .get("internal")
+      .or_else(|| data.get("internalOptions"))
+      .cloned()
+      .unwrap_or_else(|| json!({}));
+    let trace_context = data
+      .get("traceContext")
+      .and_then(|value| serde_json::from_value(value.clone()).ok())
+      .or_else(|| {
+        internal
+          .get("traceContext")
+          .and_then(|value| serde_json::from_value(value.clone()).ok())
+      });
+    let zero_data_retention = data
+      .get("zeroDataRetention")
+      .and_then(Value::as_bool)
+      .or_else(|| internal.get("zeroDataRetention").and_then(Value::as_bool))
+      .unwrap_or(false);
+    Ok(Self {
+      url,
+      options,
+      team_id: value_str_or(data, &["team_id", "teamId"], ""),
+      crawl_id: value_str(data, &["crawl_id", "crawlId"]),
+      origin: value_str(data, &["origin"]),
+      sitemap_url: value_str(data, &["sitemapUrl", "sitemap_url"]),
+      crawler_options: data
+        .get("crawlerOptions")
+        .filter(|value| !value.is_null())
+        .cloned(),
+      is_source: data
+        .get("isCrawlSourceScrape")
+        .and_then(Value::as_bool)
+        .unwrap_or(false),
+      webhook: data
+        .get("webhook")
+        .filter(|value| !value.is_null())
+        .cloned(),
+      zero_data_retention,
+      trace_context,
+      internal,
+    })
+  }
+}
+
+/// Builds the scrape crate's `InternalOptions` from the job's serializable
+/// mirror (`ScrapeJobInternal`), falling back to the stored crawl's
+/// `internalOptions`.
+fn internal_options(input: &ScrapeJobInput, stored: Option<&Value>) -> InternalOptions {
+  let source = if input
+    .internal
+    .as_object()
+    .is_some_and(|fields| !fields.is_empty())
+  {
+    Some(&input.internal)
+  } else {
+    stored.and_then(|sc| sc.get("internalOptions"))
+  };
+  let field = |name: &str| source.and_then(|value| value.get(name));
+  let force_engine = field("forceEngine")
+    .and_then(Value::as_array)
+    .map(|engines| {
+      engines
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|name| {
+          Engine::ALL
+            .into_iter()
+            .find(|engine| engine.as_str() == name)
+        })
+        .collect::<Vec<Engine>>()
+    })
+    .unwrap_or_default();
+  InternalOptions {
+    team_id: field("teamId")
+      .and_then(Value::as_str)
+      .map(str::to_string)
+      .unwrap_or_else(|| input.team_id.clone()),
+    crawl_id: input.crawl_id.clone(),
+    priority: field("priority").and_then(Value::as_u64).map(|p| p as u32),
+    force_engine,
+    atsv: field("atsv").and_then(Value::as_bool).unwrap_or(false),
+    is_parse: field("isParse").and_then(Value::as_bool).unwrap_or(false),
+    is_pre_crawl: field("isPreCrawl")
+      .and_then(Value::as_bool)
+      .unwrap_or(false),
+    // The per-scrape robots opt-in (`ctx.checkRobotsOnScrape`) is a
+    // cloud-only flag; self-host jobs never carry it.
+    check_robots: None,
+    robots_user_agent: None,
+    unnormalized_source_url: field("unnormalizedSourceUrl")
+      .and_then(Value::as_str)
+      .map(str::to_string),
+    v1_original_format: match field("v1OriginalFormat").and_then(Value::as_str) {
+      Some("extract") => Some(V1OriginalFormat::Extract),
+      Some("json") => Some(V1OriginalFormat::Json),
+      _ => None,
+    },
+    llm_function_id: field("llmFunctionId")
+      .and_then(Value::as_str)
+      .map(str::to_string),
+    // Uploads ride `/v2/parse` requests in-memory, never queue jobs.
+    uploaded_file: None,
+  }
+}
+
+/// The spelling permutations of a URL, via the queue crate's port of
+/// `generateURLPermutations`. An unparsable URL (which the original's
+/// `new URL` would throw on) falls back to its normalized spelling alone so
+/// the visited-set guard still runs.
+fn url_permutations(normalized: &str) -> Vec<String> {
+  match Url::parse(normalized) {
+    Ok(parsed) => firecrawl_queue::crawl_store::generate_url_permutations(&parsed)
+      .into_iter()
+      .map(|url| url.to_string())
+      .collect(),
+    Err(_) => vec![normalized.to_string()],
+  }
+}
+
+/// `crawlToCrawler` reduced to its self-host core: builds the crawler from
+/// the stored crawl's options and the robots.txt fetched when it started.
+/// `job_options` are the job's own crawler options, which carry how deep in
+/// the discovery tree its page is.
+pub(crate) fn build_crawler(
+  config: &firecrawl_types::Config,
+  stored: &Value,
+  job_options: Option<&Value>,
+) -> Result<firecrawl_crawler::Crawler, bullmq::Error> {
+  let origin_url = stored
+    .get("originUrl")
+    .and_then(Value::as_str)
+    .unwrap_or_default()
+    .to_string();
+  let crawler_options = json!({
+    // Number fields pass the stored value through so int-typed
+    // `CrawlerOptions` fields keep receiving ints.
+    "limit": stored_number_value(stored, "limit", 10_000),
+    "maxDepth": stored_number_value(stored, "maxDepth", 10),
+    "maxDiscoveryDepth": stored_crawler_option(stored, "maxDiscoveryDepth", "maxDiscoveryDepth"),
+    "currentDiscoveryDepth": discovery_depth(job_options),
+    "includePaths": stored_crawler_option(stored, "includePaths", "includes")
+      .and_then(Value::as_array)
+      .cloned()
+      .unwrap_or_default(),
+    "excludePaths": stored_crawler_option(stored, "excludePaths", "excludes")
+      .and_then(Value::as_array)
+      .cloned()
+      .unwrap_or_default(),
+    "allowExternalLinks": stored_crawler_bool(stored, "allowExternalLinks")
+      || stored_crawler_bool(stored, "allowExternalContentLinks"),
+    "allowSubdomains": stored_crawler_bool(stored, "allowSubdomains"),
+    "allowBackwardCrawling": stored_crawler_bool(stored, "allowBackwardCrawling"),
+    "ignoreSitemap": stored_crawler_bool(stored, "ignoreSitemap"),
+    "sitemapOnly": stored_crawler_bool(stored, "sitemapOnly"),
+    "ignoreRobotsTxt": stored_crawler_bool(stored, "ignoreRobotsTxt"),
+    "ignoreQueryParameters": stored_crawler_bool(stored, "ignoreQueryParameters"),
+    "deduplicateSimilarURLs": stored_crawler_bool(stored, "deduplicateSimilarURLs"),
+    "regexOnFullURL": stored_crawler_bool(stored, "regexOnFullURL"),
+    "robotsUserAgent": stored_crawler_option(stored, "robotsUserAgent", "robotsUserAgent")
+      .and_then(Value::as_str),
+  });
+  let options: firecrawl_crawler::CrawlerOptions = serde_json::from_value(crawler_options)
+    .map_err(|err| retryable_error(format!("invalid crawlerOptions: {err}")))?;
+  let mut crawler = firecrawl_crawler::Crawler::new(config.clone(), origin_url, options);
+  if let Some(headers) = stored
+    .pointer("/scrapeOptions/headers")
+    .and_then(|headers| serde_json::from_value(headers.clone()).ok())
+  {
+    crawler = crawler.with_headers(&headers);
+  }
+  if let Some(robots) = stored.get("robots").and_then(Value::as_str) {
+    crawler.import_robots_txt(robots);
+  }
+  Ok(crawler)
+}
+
+/// `crawlerOptions.currentDiscoveryDepth ?? 0`.
+fn discovery_depth(options: Option<&Value>) -> u64 {
+  options
+    .and_then(|options| options.get("currentDiscoveryDepth"))
+    .and_then(Value::as_u64)
+    .unwrap_or(0)
+}
+
+/// The crawl's pacing: how many pages may run at once (`None` = no cap) and
+/// the pause between pages. A delay implies one page at a time.
+fn crawl_pacing(stored: &Value) -> (Option<u32>, Duration) {
+  let delay = stored_crawler_number(stored, "delay").unwrap_or(0.0);
+  if let Ok(delay) = Duration::try_from_secs_f64(delay)
+    && !delay.is_zero()
+  {
+    return (Some(1), delay);
+  }
+  let slots = stored
+    .get("maxConcurrency")
+    .and_then(Value::as_u64)
+    .map(|slots| u32::try_from(slots).unwrap_or(u32::MAX).max(1));
+  (slots, Duration::ZERO)
+}
+
+/// How long a page waits before asking for a crawl slot again. It grows with
+/// the backlog, so a large paced crawl keeps Redis at a few polls a second.
+fn slot_retry_delay(wait: Duration, outstanding: u64) -> Duration {
+  let spread = Duration::from_millis(outstanding.saturating_mul(200)).min(Duration::from_secs(30));
+  let spread = spread.max(Duration::from_millis(500));
+  wait.saturating_add(spread.mul_f64(rand::random::<f64>()))
+}
+
+/// `processJobInternal` + `processJob`: the BullMQ processor for the
+/// `scrape` / `single_urls` / `batch_scrape` job names, wrapped like the
+/// original — "Restore trace context if available and execute within span.
+/// The ZDR context is applied either way so nothing below records for ZDR
+/// jobs" (`withZeroDataRetention` → `withTraceContextAsync` →
+/// `withSpan("worker.scrape.process", …)`, scrape-worker.ts), plus the
+/// `jobDurationSeconds` / `recordScrapeJobFinished` metrics.
+pub(crate) async fn process_scrape_job(
+  state: &crate::WorkerState,
+  job: &bullmq::Job,
+  data: &Value,
+) -> Result<Value, bullmq::Error> {
+  let job_id = job.id();
+  let input = ScrapeJobInput::parse(data)
+    .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
+  tracing::info!(job_id, url = %input.url, crawl_id = ?input.crawl_id, "🐂 Worker taking job");
+
+  let mode = value_str_or(data, &["mode", "jobKind"], "single_urls");
+  let attributes = vec![
+    // `KeyValue` values take `&'static str` only, so the borrowed job id
+    // is cloned into an owned string like the other attributes.
+    KeyValue::new("worker.job_id", job_id.to_string()),
+    KeyValue::new("worker.mode", mode.clone()),
+    KeyValue::new("worker.team_id", input.team_id.clone()),
+    KeyValue::new(
+      "worker.crawl_id",
+      input.crawl_id.clone().unwrap_or_else(|| "none".to_string()),
+    ),
+    KeyValue::new("worker.url", input.url.clone()),
+  ];
+
+  let started = std::time::Instant::now();
+  // Cloned out so `input` can move into the wrapped body while the trace
+  // context reference lives in the wrapper future.
+  let trace_context = input.trace_context.clone();
+  let crawl_id = input.crawl_id.clone();
+  let zero_data_retention = input.zero_data_retention;
+  let outcome = Box::pin(firecrawl_telemetry::with_zero_data_retention(
+    zero_data_retention,
+    firecrawl_telemetry::with_trace_context_async(
+      trace_context.as_ref(),
+      firecrawl_telemetry::with_span_result(
+        "scrape.job",
+        attributes,
+        process_scrape_job_scoped(state, job, input),
+      ),
+    ),
+  ))
+  .await;
+  if matches!(outcome, Err(bullmq::Error::Delayed)) {
+    return outcome;
+  }
+  // However the job failed, its crawl must not wait for it. This repeats what
+  // `handle_scrape_failure` does and covers errors that never reach it.
+  if outcome.is_err()
+    && let Some(crawl_id) = crawl_id.as_deref()
+    && let Err(err) = state
+      .store
+      .add_crawl_job_done(crawl_id, job_id, false)
+      .await
+  {
+    tracing::error!(
+      ?err,
+      crawl_id,
+      job_id,
+      "Failed to declare failed crawl job as done"
+    );
+  }
+  let status = if outcome.is_ok() { "success" } else { "failed" };
+  firecrawl_telemetry::record_job_duration(&mode, status, started.elapsed().as_secs_f64());
+  outcome
+}
+
+/// The unwrapped job body (`processJobWithTracing`'s `processJob` half).
+async fn process_scrape_job_scoped(
+  state: &crate::WorkerState,
+  job: &bullmq::Job,
+  mut input: ScrapeJobInput,
+) -> Result<Value, bullmq::Error> {
+  let job_id = job.id();
+  // The stored crawl: fetched once, kept as JSON for field reads.
+  let mut stored = None;
+  if let Some(crawl_id) = input.crawl_id.as_deref() {
+    let sc = state
+      .store
+      .get_crawl(crawl_id)
+      .await
+      .map_err(|err| retryable_error(format!("{err}")))?;
+    if sc.is_none() && input.crawler_options.is_some() {
+      // Original throws "Crawl not found"; the catch path still does the
+      // failure bookkeeping, so mirror that.
+      return Err(
+        handle_scrape_failure(
+          state,
+          job_id,
+          &input,
+          ScrapeFailure::Unknown {
+            inner: "Crawl not found".to_string(),
+          },
+        )
+        .await,
+      );
+    }
+    if let Some(sc) = sc {
+      let value = serde_json::to_value(&sc).map_err(|err| retryable_error(format!("{err}")))?;
+      let cancelled = value
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+      if cancelled {
+        return Err(
+          handle_scrape_failure(state, job_id, &input, ScrapeFailure::JobCancelled).await,
+        );
+      }
+      if input.webhook.is_none() {
+        input.webhook = value
+          .get("webhook")
+          .filter(|value| !value.is_null())
+          .cloned();
+      }
+      stored = Some(value);
+    }
+  }
+
+  // Discovered and sitemap links were checked before they were queued. The
+  // start URL was not, so check it before it is fetched.
+  if input.is_source
+    && let Some(stored) = stored.as_ref()
+  {
+    let crawler = build_crawler(&state.config, stored, None)?;
+    if !crawler.is_robots_allowed(&input.url) {
+      let failure = robots_denial(&input.url);
+      return Err(handle_scrape_failure(state, job_id, &input, failure).await);
+    }
+  }
+
+  let internal = internal_options(&input, stored.as_ref());
+
+  // `delay` and `maxConcurrency`: a page whose crawl has no free slot goes
+  // back to the queue instead of blocking a worker slot.
+  let (slots, delay) = stored
+    .as_ref()
+    .map(crawl_pacing)
+    .unwrap_or((None, Duration::ZERO));
+  let paced_crawl = slots.and(input.crawl_id.clone());
+  if let (Some(slots), Some(crawl_id)) = (slots, paced_crawl.as_deref()) {
+    let lease = input
+      .options
+      .timeout
+      .map_or(DEFAULT_SLOT_LEASE, Duration::from_millis)
+      .saturating_add(SLOT_LEASE_MARGIN);
+    let wait = state
+      .redis
+      .acquire_crawl_slot(crawl_id, job_id, slots, lease)
+      .await
+      .map_err(|err| retryable_error(format!("{err}")))?;
+    if let Some(wait) = wait {
+      let outstanding = state.redis.outstanding_jobs(crawl_id).await.unwrap_or(0);
+      let retry_in = slot_retry_delay(wait, outstanding);
+      let retry_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(retry_in);
+      job
+        .move_to_delayed(u64::try_from(retry_at.as_millis()).unwrap_or(u64::MAX))
+        .await?;
+      return Err(bullmq::Error::Delayed);
+    }
+  }
+  let outcome = run_scrape(state, job_id, &input, stored.as_ref(), internal).await;
+  if let Some(crawl_id) = paced_crawl.as_deref()
+    && let Err(err) = state
+      .redis
+      .release_crawl_slot(crawl_id, job_id, delay)
+      .await
+  {
+    tracing::warn!(
+      ?err,
+      crawl_id,
+      job_id,
+      "Failed to release the crawl slot; its lease expires"
+    );
+  }
+  outcome
+}
+
+/// Lease of a crawl slot for a page without a `timeout`: longer than the
+/// engine waterfall's own five-minute deadline.
+const DEFAULT_SLOT_LEASE: Duration = Duration::from_secs(540);
+const SLOT_LEASE_MARGIN: Duration = Duration::from_secs(60);
+
+/// `new CrawlDenialError(DenialReason.ROBOTS_TXT, { robotsBlockedUrl })`.
+fn robots_denial(url: &str) -> ScrapeFailure {
+  ScrapeFailure::CrawlDenial {
+    reason: firecrawl_crawler::DenialReason::RobotsTxt
+      .message()
+      .to_string(),
+    robots_blocked_url: Some(url.to_string()),
+  }
+}
+
+/// Scrapes the page and finishes the job.
+async fn run_scrape(
+  state: &crate::WorkerState,
+  job_id: &str,
+  input: &ScrapeJobInput,
+  stored: Option<&Value>,
+  internal: InternalOptions,
+) -> Result<Value, bullmq::Error> {
+  // Per-team concurrency gate — `withSemaphore`'s coarse self-host port.
+  let limit = crate::concurrency::TeamConcurrencyLimiter::limit_for(&state.config);
+  let permit = match state
+    .concurrency
+    .acquire(&input.team_id, job_id, limit, None)
+    .await
+  {
+    Ok(permit) => permit,
+    Err(failure) => return Err(handle_scrape_failure(state, job_id, input, failure).await),
+  };
+
+  // Link discovery needs the page's HTML whatever formats were requested,
+  // like runWebScraper.ts; `finish_scrape_job` drops it again.
+  let mut options = input.options.clone();
+  if input.crawler_options.is_some() && !options.has_format("rawHtml") {
+    options
+      .formats
+      .push(firecrawl_types::options::Format::RawHtml);
+  }
+  let scrape_future = firecrawl_scrape::scrape(
+    job_id.to_string(),
+    input.url.clone(),
+    options,
+    internal,
+    &state.config,
+  );
+  let document = match scrape_future.await {
+    Ok(document) => document,
+    Err(failure) => {
+      return Err(handle_scrape_failure(state, job_id, input, failure).await);
+    }
+  };
+
+  let result = finish_scrape_job(state, job_id, input, stored, document).await;
+  drop(permit);
+  if result.is_ok() {
+    state.store.record_most_recent_success(&input.team_id).await;
+    firecrawl_telemetry::record_scrape_job_finished(&input.options, None);
+  }
+  result
+}
+
+/// The success half of `processJob`: rawHtml hygiene, redirect guarding, link
+/// discovery, crawl bookkeeping, page webhook, and the document as the job's
+/// return value (which is what crawl-logic.ts reads back via `getJobs`).
+async fn finish_scrape_job(
+  state: &crate::WorkerState,
+  job_id: &str,
+  input: &ScrapeJobInput,
+  stored: Option<&Value>,
+  mut document: Document,
+) -> Result<Value, bullmq::Error> {
+  let raw_html = document.raw_html.clone().unwrap_or_default();
+  if !input.options.has_format("rawHtml") {
+    // Original: `delete doc.rawHtml` unless the caller asked for it.
+    document.raw_html = None;
+  }
+
+  if let Some(crawl_id) = input.crawl_id.clone() {
+    // The original re-reads the crawl after scraping so a cancellation that
+    // landed mid-scrape is honored before link discovery runs.
+    let fresh = state
+      .store
+      .get_crawl(&crawl_id)
+      .await
+      .map_err(|err| retryable_error(format!("{err}")))?;
+    let stored_value = match fresh {
+      Some(sc) => Some(serde_json::to_value(&sc).map_err(|err| retryable_error(format!("{err}")))?),
+      None => stored.cloned(),
+    };
+    let Some(stored) = stored_value.as_ref() else {
+      return serde_json::to_value(&document).map_err(|err| retryable_error(format!("{err}")));
+    };
+    let cancelled = stored
+      .get("cancelled")
+      .and_then(Value::as_bool)
+      .unwrap_or(false);
+    let sitemap_only = stored_crawler_bool(stored, "sitemapOnly");
+    let ignore_query = stored_crawler_bool(stored, "ignoreQueryParameters");
+    let max_depth = stored_crawler_number(stored, "maxDepth").unwrap_or(10.0) as usize;
+
+    if input.crawler_options.is_some() && !cancelled {
+      let crawler = build_crawler(&state.config, stored, input.crawler_options.as_ref())?;
+      let max_depth = u32::try_from(max_depth).unwrap_or(u32::MAX);
+
+      // --- redirect handling (scrape-worker.ts "Was redirected" block) ------
+      let doc_url = document.metadata.url.clone();
+      let source_url = document.metadata.source_url.clone();
+      if let (Some(doc_url), Some(source_url)) = (doc_url.as_deref(), source_url.as_deref()) {
+        let normalized_doc = normalize_url(doc_url, ignore_query);
+        let normalized_source = normalize_url(source_url, ignore_query);
+        if normalized_doc != normalized_source {
+          let redirected = strip_non_route_hash(doc_url);
+          // The engine has already followed the redirect, so this can only
+          // keep a disallowed target out of the crawl.
+          if !crawler.is_robots_allowed(&redirected) {
+            let failure = robots_denial(&redirected);
+            return Err(handle_scrape_failure(state, job_id, input, failure).await);
+          }
+          // The start page may redirect anywhere; the crawl follows it.
+          let allowed = crawler.filter_url(&redirected, source_url, false).allowed;
+          if !allowed && !input.is_source {
+            let reason = format!(
+              "The URL you requested redirected to a different URL (\"{doc_url}\"), but that redirected URL is not allowed by your crawl configuration (includePaths, excludePaths, allowBackwardCrawling, or other filters). The original URL was \"{source_url}\". To include this redirected URL, adjust your crawl options to allow it."
+            );
+            return Err(
+              handle_scrape_failure(
+                state,
+                job_id,
+                input,
+                ScrapeFailure::CrawlDenial {
+                  reason,
+                  robots_blocked_url: None,
+                },
+              )
+              .await,
+            );
+          }
+
+          // Cross-domain redirect: re-point the crawl's origin, like the
+          // original's `sc.originUrl = doc.metadata.url; saveCrawl(...)`.
+          let doc_host = firecrawl_queue::crawl_store::normalize_url_only_hostname(doc_url);
+          let source_host = firecrawl_queue::crawl_store::normalize_url_only_hostname(source_url);
+          if input.is_source && doc_host != source_host {
+            let mut updated = serde_json::to_value(stored).unwrap_or(Value::Null);
+            if let Some(fields) = updated.as_object_mut() {
+              fields.insert("originUrl".to_string(), Value::String(doc_url.to_string()));
+            }
+            match serde_json::from_value::<firecrawl_queue::StoredCrawl>(updated) {
+              Ok(sc) => {
+                if let Err(err) = state.store.save_crawl(&crawl_id, &sc).await {
+                  tracing::warn!(
+                    ?err,
+                    ?crawl_id,
+                    "Failed to update origin URL after redirect"
+                  );
+                }
+              }
+              Err(err) => tracing::warn!(?err, ?crawl_id, "Stored crawl changed shape mid-crawl"),
+            }
+          }
+
+          // Prevent the redirect target from being visited again: SADD the
+          // permutation set; a short count means another job already claimed
+          // it (`RacedRedirectError`).
+          let doc_permutations = url_permutations(&normalized_doc);
+          let source_permutations = url_permutations(&normalized_source);
+          if doc_permutations != source_permutations && !doc_permutations.is_empty() {
+            let added = state
+              .redis
+              .visited_add_many(&crawl_id, &doc_permutations)
+              .await
+              .map_err(|err| retryable_error(format!("{err}")))?;
+            if added != doc_permutations.len() as u64 {
+              tracing::warn!(job_id, "🐂 Job got redirect raced, silently failing");
+              return Err(
+                handle_scrape_failure(state, job_id, input, ScrapeFailure::RacedRedirect).await,
+              );
+            }
+          }
+        }
+      }
+
+      // --- link discovery ----------------------------------------------------
+      let base_url = doc_url.or(source_url).unwrap_or_else(|| input.url.clone());
+      crawler.set_base_url(&base_url);
+      if !sitemap_only {
+        let links = crawler.extract_links_from_content(
+          &raw_html,
+          &base_url,
+          document.metadata.content_type.as_deref(),
+        );
+        let filtered =
+          crawler.filter_links_detailed(links, usize::MAX, max_depth, false, false, false);
+        tracing::debug!(job_id, links = filtered.links.len(), "Discovered links");
+        record_robots_blocked(state, &crawl_id, &filtered.robots_blocked).await;
+        enqueue_discovered_jobs(state, input, stored, &crawl_id, filtered.links).await?;
+      }
+
+      // The start page must itself pass the crawl's filters. Checked after
+      // discovery, so its links are crawled either way.
+      if input.is_source {
+        let source = strip_non_route_hash(&base_url);
+        let filtered =
+          crawler.filter_links_detailed(vec![source.clone()], 1, max_depth, false, false, true);
+        if filtered.links.is_empty() {
+          let reason = filtered.denial_reasons.get(&source).cloned().unwrap_or_else(|| {
+            format!(
+              "The source URL (\"{source}\") you provided as the starting point for this crawl is not allowed by your own crawl configuration. This can happen if your includePaths, excludePaths, maxDepth, or other filters exclude the starting URL itself. Please check your crawl configuration to ensure the starting URL is allowed."
+            )
+          });
+          let robots_blocked_url = filtered.robots_blocked.contains(&source).then_some(source);
+          let failure = ScrapeFailure::CrawlDenial {
+            reason,
+            robots_blocked_url,
+          };
+          return Err(handle_scrape_failure(state, job_id, input, failure).await);
+        }
+      }
+    }
+
+    // --- bookkeeping + page webhook -------------------------------------------
+    if let Err(err) = state
+      .store
+      .add_crawl_job_done(&crawl_id, job_id, true)
+      .await
+    {
+      // The scrape itself succeeded; a bookkeeping failure must not route it
+      // through the failure path (this port has no reconciler to repair it).
+      tracing::error!(
+        ?err,
+        ?crawl_id,
+        job_id,
+        "Failed to mark successful crawl job as done"
+      );
+    }
+
+    let team_id = stored
+      .get("team_id")
+      .and_then(Value::as_str)
+      .unwrap_or_default();
+    let document_value = serde_json::to_value(&document).unwrap_or(Value::Null);
+    let event = if input.crawler_options.is_some() {
+      WebhookEvent::CrawlPage
+    } else {
+      WebhookEvent::BatchScrapePage
+    };
+    spawn_webhook_event(
+      &state.config,
+      input.webhook.as_ref(),
+      team_id,
+      &crawl_id,
+      WebhookPayload {
+        event,
+        success: true,
+        data: Value::Array(vec![document_value]),
+        error: None,
+      },
+    );
+  }
+
+  tracing::info!(job_id, "🐂 Job done");
+  serde_json::to_value(&document).map_err(|err| retryable_error(format!("{err}")))
+}
+
+/// The discovered-links loop: lock each URL and enqueue a scrape job for it,
+/// respecting the crawl limit exactly like scrape-worker.ts.
+async fn enqueue_discovered_jobs(
+  state: &crate::WorkerState,
+  input: &ScrapeJobInput,
+  stored: &Value,
+  crawl_id: &str,
+  links: Vec<String>,
+) -> Result<(), bullmq::Error> {
+  if links.is_empty() {
+    return Ok(());
+  }
+  let crawl_limit = stored_crawler_number(stored, "limit");
+  let mut remaining_limit = match crawl_limit {
+    Some(limit) => {
+      let visited = state
+        .redis
+        .visited_unique_count(crawl_id)
+        .await
+        .map_err(|err| retryable_error(format!("{err}")))?;
+      (limit as i64).saturating_sub(visited as i64)
+    }
+    None => i64::MAX,
+  };
+  let sc = state
+    .store
+    .get_crawl(crawl_id)
+    .await
+    .map_err(|err| retryable_error(format!("{err}")))?;
+  let Some(sc) = sc else {
+    return Ok(());
+  };
+  let options_value = stored
+    .get("scrapeOptions")
+    .cloned()
+    .unwrap_or_else(|| json!({}));
+  let internal_value = stored
+    .get("internalOptions")
+    .cloned()
+    .unwrap_or_else(|| json!({}));
+  let team_id = stored
+    .get("team_id")
+    .and_then(Value::as_str)
+    .unwrap_or_default()
+    .to_string();
+  let is_crawl = stored
+    .get("crawlerOptions")
+    .map(|value| !value.is_null())
+    .unwrap_or(false);
+  // Discovered pages sit one hop deeper than the page that linked them.
+  let mut crawler_options = stored
+    .get("crawlerOptions")
+    .filter(|value| !value.is_null())
+    .cloned();
+  if let Some(fields) = crawler_options.as_mut().and_then(Value::as_object_mut) {
+    let depth = discovery_depth(input.crawler_options.as_ref()).saturating_add(1);
+    fields.insert("currentDiscoveryDepth".to_string(), json!(depth));
+  }
+
+  for link in links {
+    if remaining_limit <= 0 {
+      break;
+    }
+    let locked = state
+      .store
+      .lock_url(crawl_id, &sc, &link)
+      .await
+      .map_err(|err| retryable_error(format!("{err}")))?;
+    if !locked {
+      continue;
+    }
+    remaining_limit = remaining_limit.saturating_sub(1);
+
+    let kind = if is_crawl {
+      "single_urls"
+    } else {
+      "batch_scrape"
+    };
+    let new_job_id = match crate::enqueue_scrape_job(
+      state,
+      crate::ScrapeJobSpec {
+        kind,
+        url: &link,
+        options: &options_value,
+        internal: &internal_value,
+        team_id: &team_id,
+        crawl_id,
+        origin: input.origin.as_deref(),
+        crawler_options: crawler_options.as_ref(),
+        is_source: false,
+      },
+      20,
+    )
+    .await
+    {
+      Ok(job_id) => job_id,
+      Err(err) => {
+        tracing::error!(?err, url = %link, "Failed to add discovered scrape job");
+        continue;
+      }
+    };
+    tracing::debug!(job_id = %new_job_id, url = %link, "Added job for URL");
+  }
+  Ok(())
+}
+
+async fn record_robots_blocked(state: &crate::WorkerState, crawl_id: &str, urls: &[String]) {
+  if let Err(err) = state.store.record_robots_blocked(crawl_id, urls).await {
+    tracing::warn!(?err, crawl_id, "Failed to record robots-blocked URLs");
+  }
+}
+
+/// The catch half of `processJob`: crawl bookkeeping for the failure, the
+/// failure webhook, and the serialized error as the job's failure reason.
+pub(crate) async fn handle_scrape_failure(
+  state: &crate::WorkerState,
+  job_id: &str,
+  input: &ScrapeJobInput,
+  failure: ScrapeFailure,
+) -> bullmq::Error {
+  // recordScrapeJobFinished lands before the failure bookkeeping, exactly
+  // like the original's catch in processJobWithTracing.
+  firecrawl_telemetry::record_scrape_job_finished(&input.options, Some(&failure));
+
+  // recordError for failures that are not expected client/target outcomes —
+  // the original's `classifyRequestOutcome(500, code) !== "platform_error"`
+  // filter in nuq-worker-runner.ts (control signals and platform faults are
+  // unexpected; the rest is the site's or the caller's doing).
+  let unexpected = match failure.code() {
+    Some(code) => {
+      firecrawl_telemetry::classify_request_outcome(500, Some(code.as_str()))
+        == firecrawl_telemetry::RequestOutcome::PlatformError
+    }
+    None => true,
+  };
+  if unexpected {
+    let mut context =
+      firecrawl_telemetry::ErrorContext::new(firecrawl_telemetry::ErrorSource::Worker);
+    context.worker = Some("firecrawl-worker".to_string());
+    context.job_id = Some(job_id.to_string());
+    context.scrape_id = Some(job_id.to_string());
+    context.crawl_id = input.crawl_id.clone();
+    context.team_id = Some(input.team_id.clone());
+    context.zdr = Some(input.zero_data_retention);
+    firecrawl_telemetry::record_error(&failure, context);
+  }
+
+  match &failure {
+    ScrapeFailure::Timeout { .. } => tracing::error!(job_id, "🐂 Job timed out"),
+    ScrapeFailure::RacedRedirect => {
+      tracing::warn!(job_id, "🐂 Job got redirect raced, silently failing");
+    }
+    ScrapeFailure::JobCancelled => tracing::warn!(job_id, "🐂 Job got cancelled, silently failing"),
+    _ => tracing::error!(job_id, failure = %failure, "🐂 Job errored"),
+  }
+
+  let ignore_query = input
+    .crawler_options
+    .as_ref()
+    .map(|options| {
+      options
+        .get("ignoreQueryParameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    })
+    .unwrap_or(false);
+  let normalized = normalize_url(&input.url, ignore_query);
+
+  if let Some(crawl_id) = input.crawl_id.clone() {
+    if let ScrapeFailure::CrawlDenial {
+      robots_blocked_url: Some(url),
+      ..
+    } = &failure
+    {
+      record_robots_blocked(state, &crawl_id, std::slice::from_ref(url)).await;
+    }
+    if let Err(err) = state
+      .store
+      .add_crawl_job_done(&crawl_id, job_id, false)
+      .await
+    {
+      tracing::error!(
+        ?err,
+        ?crawl_id,
+        job_id,
+        "Failed to declare failed crawl job as done"
+      );
+    }
+    if let Err(err) = state
+      .redis
+      .visited_unique_remove(&crawl_id, &normalized)
+      .await
+    {
+      tracing::warn!(
+        ?err,
+        ?crawl_id,
+        "Failed to unmark visited URL after failure"
+      );
+    }
+    if let Err(err) = state.redis.jobs_qualified_remove(&crawl_id, job_id).await {
+      tracing::warn!(?err, ?crawl_id, "Failed to remove job from qualified set");
+    }
+
+    // "at this point we don't have a document, send a minimal payload to let
+    // users identify the errored URL" — the original's failure webhook.
+    let metadata = json!({ "metadata": { "sourceURL": input.url } });
+    let event = if input.crawler_options.is_some() {
+      WebhookEvent::CrawlPage
+    } else {
+      WebhookEvent::BatchScrapePage
+    };
+    spawn_webhook_event(
+      &state.config,
+      input.webhook.as_ref(),
+      &input.team_id,
+      &crawl_id,
+      WebhookPayload {
+        event,
+        success: false,
+        data: Value::Array(vec![metadata]),
+        error: Some(failure.message()),
+      },
+    );
+  }
+
+  job_error(serialize_failure(&failure))
+}

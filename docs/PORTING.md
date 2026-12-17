@@ -1,0 +1,54 @@
+# Upstream file coverage
+
+The reference is [Firecrawl at `182a014c39a5d240762404e0072726900a31ba31`](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31). The [file ledger](upstream-file-ledger.csv) contains one row per tracked entry in that tree, with its Git object ID, scope, status, and counterpart or evidence. The upstream repository includes server source, a native Rust core, client SDKs, test fixtures, example apps, workflows, and assets.
+
+## Claim supported by the inventory
+
+**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 215 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **143/215** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
+
+| `apps/api/src` disposition | Paths |
+| --- | ---: |
+| Rust reimplementation | 94 |
+| Replacement with a corresponding runtime role | 49 |
+| Partial implementation | 47 |
+| Identified gap | 25 |
+| **In-scope total** | **215** |
+
+A replacement can change observable behavior. For example, BullMQ on Redis replaces the NuQ backend. File coverage measures the presence of implementations. [Benchmarks and fault tests](BENCHMARKS.md) supply separate evidence about behavior.
+
+## Module boundaries
+
+| Upstream source | Rust counterpart | Material difference |
+| --- | --- | --- |
+| [v2 API](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/controllers/v2) | [Axum routes](../crates/firecrawl-server/src/routes.rs), [controllers](../crates/firecrawl-server/src/controllers.rs), [request types](../crates/firecrawl-types/src/options.rs) | Validation and some error envelopes differ. Local upload storage has a smaller extension surface. |
+| [Scrape engines and transformers](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/scraper/scrapeURL) | [Waterfall](../crates/firecrawl-scrape/src/lib.rs), [transforms](../crates/firecrawl-scrape/src/transformers.rs), [core DOM](../crates/firecrawl-core/src/html.rs) | Native HTTP, Chromium, and HTML transforms are present. Contributed cache engines and hooks have gaps. |
+| [Playwright sidecar](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/playwright-service-ts) and [Go converter](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/go-html-to-md-service) | [Rust Chromium service](../crates/firecrawl-scrape/src/browser_service.rs), [Rust Markdown converter](../crates/firecrawl-scrape/src/markdown.rs) | Chromium remains an external executable. The Rust converter has different punctuation, emphasis, and table formatting rules. |
+| [PDF engine](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/scraper/scrapeURL/engines/pdf) | [PDF engine](../crates/firecrawl-scrape/src/pdf.rs), [native parser](../crates/firecrawl-core/src/parsers/pdf.rs), [OCR](../crates/firecrawl-scrape/src/ocr.rs) | Native parsing and local OCR are present. The isolated PDF.js fallback is missing. The local extraction change retains repeated page labels and headers. |
+| [Crawler](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/scraper/WebScraper) and [crawl state](https://github.com/firecrawl/firecrawl/blob/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/lib/crawl-state-store.ts) | [Crawler](../crates/firecrawl-crawler/src/crawler.rs), [sitemap](../crates/firecrawl-crawler/src/sitemap.rs), [Redis crawl state](../crates/firecrawl-queue/src/crawl_store.rs) | Discovery and crawl state have native paths. Recovery and status behavior depend on the port’s queue model. |
+| [NuQ and worker roles](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/services/worker) | [BullMQ queue](../crates/firecrawl-queue/src/queue.rs), [worker](../crates/firecrawl-worker/src/lib.rs), [team permits](../crates/firecrawl-worker/src/concurrency.rs) | PostgreSQL/RabbitMQ and optional FoundationDB have no compatible backend. The tested team concurrency limit is process-local. |
+| [Search](https://github.com/firecrawl/firecrawl/tree/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/search) and [provider registry](https://github.com/firecrawl/firecrawl/blob/182a014c39a5d240762404e0072726900a31ba31/apps/api/src/service/llm-providers.ts) | [Search](../crates/firecrawl-search/src/lib.rs), [LLM client](../crates/firecrawl-llm/src/client.rs), [structured extraction](../crates/firecrawl-llm/src/extract.rs) | Built-in providers, extraction, and title/body handling exist. Plugin contracts and token/schema handling differ. |
+
+## Total repository inventory
+
+| Recorded status | Entries |
+| --- | ---: |
+| Reimplemented | 97 |
+| Replaced | 83 |
+| Partial | 47 |
+| Gap | 25 |
+| Rust retained | 12 |
+| Rust adapted | 3 |
+| Parallel Rust | 9 |
+| Supporting file | 338 |
+| Outside server scope | 959 |
+| **Total** | **1,573** |
+
+**Reimplemented** means a Rust counterpart serves the upstream path’s role. **Replaced** means the port uses a substitute, such as a library, service, queue, or build. **Partial** means a specific contract differs or is missing. **Gap** records a known missing behavior or interface. **Rust retained** matches upstream file content after newline normalization. **Rust adapted** identifies a changed file inside the vendored core. **Parallel Rust** identifies a role in the upstream local app that was already written in Rust. Supporting and out-of-scope entries stay visible in the ledger.
+
+The [reviewed mapping](../scripts/audit/source-map.tsv) supplies the counterpart and evidence for each source path or small related group. The [generator](../scripts/audit/upstream_inventory.py) reads the pinned Git tree directly, verifies that mapped target paths exist, compares carried-over files with upstream blobs, and checks for drift.
+
+```sh
+python scripts/audit/upstream_inventory.py ../firecrawl-original --check
+```
+
+Results apply to the pinned tree. A file count cannot establish byte-level equivalence for translated code, exhaustive runtime tests, or that outside-scope SDKs were converted.

@@ -1,0 +1,75 @@
+# Configuration
+
+The workspace reads environment variables in [Config::from_env](../crates/firecrawl-types/src/config.rs). Compose supplies additional defaults through [docker-compose.yaml](../docker-compose.yaml).
+
+## Build from source
+
+Start Redis, then use the workspace's Rust toolchain to build the API and worker.
+
+```sh
+cargo build --release --locked --bin firecrawl-api --bin firecrawl-worker
+export REDIS_URL=redis://127.0.0.1:6379
+export FIRECRAWL_LOCAL_BROWSER=auto
+```
+
+Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in separate terminals with the same environment. Built-in rendering requires an installed Chrome or Chromium. An alternative is the standalone `firecrawl-browser` binary and `PLAYWRIGHT_MICROSERVICE_URL`. Native OCR requires Poppler and Tesseract. The Compose images include the browser and OCR packages in their respective services.
+
+### Core
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `PORT` | `3002` | HTTP listen port (compose publishes it on the host) |
+| `HOST` | `localhost` (compose: `0.0.0.0`) | Bind address |
+| `REDIS_URL` | unset | Redis for BullMQ queues, crawl state |
+| `REDIS_RATE_LIMIT_URL` | unset | Checked by the admin health route; nothing is rate limited, as in self-hosted upstream |
+| `PLAYWRIGHT_MICROSERVICE_URL` | unset | Browser service endpoint (compose: `http://playwright-service:3000/scrape`) |
+| `LOGGING_LEVEL` | unset | `NONE`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE` |
+| `ENV` | unset | Environment tag (compose sets `local`) |
+
+### Concurrency
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `NUM_WORKERS_PER_QUEUE` | `8` | Jobs each worker process handles per queue |
+| `CRAWL_CONCURRENT_REQUESTS` | `10` | Sizes the browser service in compose |
+| `MAX_CONCURRENT_JOBS` | `5` | Pages one worker process scrapes at a time (`0` = no cap) |
+| `BROWSER_POOL_SIZE` | `5` | Pages the built-in browser keeps open at once |
+| `WORKER_PORT` | `3005` | Worker `/liveness` and `/metrics` port (not published) |
+
+### Feature backends
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `MODEL_NAME` | unset | LLM features (JSON extraction, summary) via an OpenAI-compatible API |
+| `OLLAMA_BASE_URL` | unset | Use Ollama instead of OpenAI |
+| `SEARXNG_ENDPOINT` / `SEARXNG_ENGINES` / `SEARXNG_CATEGORIES` | unset | SearXNG backend for `/v2/search` |
+| `BULL_AUTH_KEY` / `BULL_AUTH_KEY_PREVIOUS` | unset | Enables key-protected admin routes |
+| `PROXY_SERVER` / `PROXY_USERNAME` / `PROXY_PASSWORD` | unset | Proxy for scraping, pages in the browser included (`http://` only) |
+| `FIRECRAWL_LOCAL_BROWSER` | unset | `auto` renders JS pages in the machine's own Chrome when no browser service is set |
+| `FIRECRAWL_CHROME_PATH` | found automatically | Chrome or Chromium to use |
+| `CHROME_NO_SANDBOX` | `false` (`true` in the browser image) | Runs Chrome without its sandbox; only for containers |
+| `BLOCK_MEDIA` | unset | Block media requests in playwright-service to save proxy bandwidth |
+| `WIKIPEDIA_ENTERPRISE_USERNAME` / `WIKIPEDIA_ENTERPRISE_PASSWORD` | unset | Scrapes Wikimedia sites through their Enterprise API (free account) |
+| `RESTRICTED_COUNTRIES` | unset | ISO codes whose callers may not send `headers` or `actions` |
+| `GEOIP_COUNTRY_DB` | unset (set in the image) | Country MMDB file `RESTRICTED_COUNTRIES` needs |
+| `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for the caller's address |
+| `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs, e.g. `eng+urd` |
+| `FORCED_ENGINE_DOMAINS` | unset | JSON map of domains to the engine(s) that must scrape them |
+| `PARSE_UPLOAD_STORAGE_DRIVER` | unset | Storage driver for parse/file uploads (`local`) |
+
+### Webhooks, scrape tuning, testing, telemetry
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `SELF_HOSTED_WEBHOOK_URL` / `SELF_HOSTED_WEBHOOK_HMAC_SECRET` | unset | Webhook for finished crawl/batch jobs, HMAC-signed |
+| `ALLOW_LOCAL_WEBHOOKS` | `false` | Allow webhooks **and scrapes** to reach localhost / private addresses |
+| `SCRAPEURL_ENGINE_WATERFALL_DELAY_MS` | `0` | Delay between engine attempts in the waterfall |
+| `SCRAPE_MAX_ATTEMPTS` | `6` | Max engine attempts per scrape |
+| `SCRAPE_MAX_FEATURE_TOGGLES` / `SCRAPE_MAX_FEATURE_REMOVALS` | `3` / `3` | Retry-tracker limits for feature toggling |
+| `JOB_LOCK_EXTEND_INTERVAL` / `JOB_LOCK_EXTENSION_TIME` | `10000` / `60000` | Job lock renewal (ms) |
+| `TEST_API_KEY` | unset | Bearer key the API requires when set |
+| `TEST_SUITE_SELF_HOSTED` | `false` | Test-suite marker |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | unset | OTLP trace export |
+
+`.env.example` is the commented template; compose interpolates from a `.env`
+file next to `docker-compose.yaml`.

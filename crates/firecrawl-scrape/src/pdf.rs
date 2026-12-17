@@ -1,0 +1,499 @@
+//! The PDF engine, ported from
+//! `apps/api/src/scraper/scrapeURL/engines/pdf/index.ts` and its helpers
+//! (`pdfUtils.ts`, `pageCount.ts`, `types.ts`).
+//!
+//! This port keeps the self-host path: the browser-handoff prefetches, GCS
+//! references and the cloud OCR/pdf-parse fallback are not included. Text
+//! comes from the vendored pdf-inspector pipeline (through `firecrawl-core`),
+//! and scanned pages are read by [`crate::ocr`]. Raw (non-parsed) fetches still
+//! return the file base64-encoded inline, and the anti-bot classification
+//! (`EngineUnsuccessful` vs `PDFAntibot`) matches the original. Parsed
+//! fetches render their markdown back to HTML for the `html` format via
+//! [`crate::md_html`] — the port of `markdownToHtml.ts`.
+
+use base64::Engine as _;
+use firecrawl_types::options::{Parser, PdfMode};
+use firecrawl_types::{ProxyUsed, ScrapeFailure};
+
+use crate::download;
+use crate::meta::{FeatureFlag, ScrapeMeta};
+use crate::{EngineScrapeResult, PdfMetadataSummary};
+
+/// `PDF_DOWNLOAD_MAX_FILE_SIZE`: raw PDF fetches are capped at 50 MiB.
+pub const PDF_DOWNLOAD_MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
+
+/// `MILLISECONDS_PER_PAGE`: the processing budget one PDF page needs.
+pub const MILLISECONDS_PER_PAGE: u64 = 150;
+
+/// `PDF_SNIFF_WINDOW`: bytes inspected for the `%PDF` magic.
+pub const PDF_SNIFF_WINDOW: usize = 1024;
+
+const PDF_MAGIC: &[u8] = b"%PDF";
+
+/// `isPdfBuffer`: the `%PDF` magic must appear within the first kilobyte.
+pub fn is_pdf_buffer(buf: &[u8]) -> bool {
+  let window_len = buf.len().min(PDF_SNIFF_WINDOW);
+  buf
+    .get(..window_len)
+    .unwrap_or_default()
+    .windows(PDF_MAGIC.len())
+    .any(|window| window == PDF_MAGIC)
+}
+
+/// `reconcilePageCountWithPdfParse`: the page count can only come down to
+/// what the extractor actually processed, and a failed native detection (0)
+/// must never be raised by the extractor.
+fn reconcile_page_count(current: i32, pages_processed: Option<i32>) -> i32 {
+  match (pages_processed, current > 0) {
+    (Some(processed), true) => current.min(processed),
+    _ => current,
+  }
+}
+
+/// `shouldParsePDF`: whether the request's parsers include the PDF parser.
+/// An absent list defaults to parsing — the original prefaults `["pdf"]`.
+fn should_parse_pdf(parsers: Option<&[Parser]>) -> bool {
+  match parsers {
+    None => true,
+    Some(list) => list
+      .iter()
+      .any(|parser| matches!(parser, Parser::Pdf { .. })),
+  }
+}
+
+/// `getPDFMaxPages`: the first PDF parser entry's cap, even when it carries
+/// no `maxPages`, mirroring the original's early return. `Parser` has only
+/// the `Pdf` variant, so the first entry is always it.
+fn pdf_max_pages(parsers: Option<&[Parser]>) -> Option<u32> {
+  let list = parsers?;
+  list
+    .first()
+    .and_then(|Parser::Pdf { max_pages, .. }| *max_pages)
+}
+
+/// `getPDFMode`: the first PDF parser entry's mode, defaulting to `auto`.
+fn pdf_mode(parsers: Option<&[Parser]>) -> PdfMode {
+  match parsers.and_then(|list| list.first()) {
+    Some(Parser::Pdf { mode, .. }) => *mode,
+    None => PdfMode::Auto,
+  }
+}
+
+/// `scrapePDF`.
+pub async fn scrape_pdf(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let should_parse = should_parse_pdf(meta.options.parsers.as_deref());
+  let max_pages = pdf_max_pages(meta.options.parsers.as_deref());
+  let mode = pdf_mode(meta.options.parsers.as_deref());
+
+  if should_parse {
+    scrape_pdf_parsed(meta, max_pages, mode).await
+  } else {
+    scrape_pdf_unparsed(meta).await
+  }
+}
+
+/// Raw PDF fetch (`shouldParsePDF` false): the file comes back
+/// base64-encoded in both `html` and `markdown`, capped at
+/// [`PDF_DOWNLOAD_MAX_FILE_SIZE`].
+async fn scrape_pdf_unparsed(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let file = download::fetch_file_to_buffer(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
+  if !is_pdf_buffer(&file.bytes) {
+    return Err(not_pdf_failure(meta));
+  }
+
+  let content = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+  Ok(EngineScrapeResult {
+    url: file.url,
+    html: content.clone(),
+    markdown: Some(content),
+    status_code: file.status_code,
+    content_type: Some("application/pdf".to_string()),
+    proxy_used: ProxyUsed::Basic,
+    ..EngineScrapeResult::default()
+  })
+}
+
+/// The original's `!isPdfBuffer` branch: an engine that merely discovered the
+/// file type declines (`EngineUnsuccessful`), while the flag-mandated handler
+/// reports anti-bot so the retry loop can hand the URL to a browser engine.
+fn not_pdf_failure(meta: &ScrapeMeta) -> ScrapeFailure {
+  if meta.feature_flags.contains(&FeatureFlag::Pdf) {
+    ScrapeFailure::PdfAntibot
+  } else {
+    ScrapeFailure::EngineUnsuccessful {
+      engine: "pdf".to_string(),
+    }
+  }
+}
+
+/// Parsed PDF fetch: download to a temp file, then sniff, detect and
+/// extract. The temp file is always cleaned up, like the original's
+/// `finally` block.
+async fn scrape_pdf_parsed(
+  meta: &ScrapeMeta,
+  max_pages: Option<u32>,
+  mode: PdfMode,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let temp = download::download_file_to_temp(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
+  let result = extract_downloaded_pdf(meta, &temp, max_pages, mode).await;
+
+  if let Err(error) = tokio::fs::remove_file(&temp.path).await {
+    tracing::warn!(%error, path = %temp.path, "Failed to clean up temporary PDF file");
+  }
+  result
+}
+
+/// The sniff/detect/extract sequence of `scrapePDF`'s parse path.
+async fn extract_downloaded_pdf(
+  meta: &ScrapeMeta,
+  temp: &download::DownloadedTempFile,
+  max_pages: Option<u32>,
+  mode: PdfMode,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  // Header sniff: the download must actually be a PDF, not an HTML response
+  // dressed as one.
+  if !is_pdf_buffer(&sniff_pdf_header(&temp.path)?) {
+    return Err(not_pdf_failure(meta));
+  }
+
+  let mut total_page_count: Option<i32> = None;
+  let mut effective_page_count = 0;
+  let mut title: Option<String> = None;
+  let mut pdf_kind: Option<String> = None;
+
+  // detectPdf: classification and page count. Failures are logged and the
+  // engine falls through to extraction, exactly like the original's
+  // catch-and-warn.
+  let detect_path = temp.path.clone();
+  match tokio::task::spawn_blocking(move || {
+    firecrawl_core::parsers::pdf::detect_pdf_file(&detect_path)
+  })
+  .await
+  {
+    Ok(Ok(detection)) => {
+      total_page_count = Some(detection.page_count);
+      effective_page_count = match max_pages {
+        Some(max) if max > 0 => detection.page_count.min(max as i32),
+        _ => detection.page_count,
+      };
+      title = detection.title;
+      pdf_kind = Some(detection.pdf_type.clone());
+      if mode == PdfMode::Fast
+        && (detection.pdf_type == "Scanned" || detection.pdf_type == "ImageBased")
+      {
+        return Err(ScrapeFailure::PdfOcrRequired {
+          pdf_kind: detection.pdf_type,
+        });
+      }
+    }
+    Ok(Err(error)) => tracing::warn!(%error, "detectPdf failed"),
+    Err(join_error) => tracing::warn!(%join_error, "detectPdf task failed"),
+  }
+
+  if let Some(failure) = insufficient_time(effective_page_count, meta.options.timeout) {
+    return Err(failure);
+  }
+
+  // processPdf: the only extractor in this port (the pdf-parse fallback of
+  // the original has no equivalent here). Extraction runs on the blocking
+  // pool so a large PDF cannot stall the async runtime.
+  let mut markdown: Option<String> = None;
+  let process_path = temp.path.clone();
+  match tokio::task::spawn_blocking(move || {
+    firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)
+  })
+  .await
+  {
+    Ok(Ok(processed)) => {
+      effective_page_count = reconcile_page_count(effective_page_count, Some(processed.page_count));
+      if total_page_count.is_none() {
+        total_page_count = Some(processed.page_count);
+      }
+      // The original's Rust extraction path applies no markdown
+      // post-processing to PDF output, so neither does this one.
+      markdown = processed.markdown;
+    }
+    Ok(Err(error)) => tracing::warn!(%error, "processPdf failed"),
+    Err(join_error) => tracing::warn!(%join_error, "processPdf task failed"),
+  }
+  markdown = with_ocr(
+    meta,
+    &temp.path,
+    pdf_kind.as_deref(),
+    effective_page_count,
+    markdown,
+  )
+  .await;
+
+  Ok(EngineScrapeResult {
+    url: temp.url.clone(),
+    // `safeMarkdownToHtml(pdfResult.markdown)`: the `html` format renders
+    // the extracted markdown back to HTML (`engines/pdf/markdownToHtml.ts`);
+    // without the format the engine returns HTML empty, like the original's
+    // non-eligible `result?.html ?? ""`.
+    html: match markdown.as_deref() {
+      Some(markdown_text) if meta.options.has_format("html") => {
+        crate::md_html::markdown_to_html(markdown_text)
+      }
+      _ => String::new(),
+    },
+    markdown,
+    status_code: temp.status_code,
+    content_type: Some("application/pdf".to_string()),
+    proxy_used: ProxyUsed::Basic,
+    pdf_metadata: Some(PdfMetadataSummary {
+      num_pages: Some(effective_page_count),
+      total_pages: total_page_count,
+      title,
+    }),
+    ..EngineScrapeResult::default()
+  })
+}
+
+/// Replaces the text of a scanned PDF with what OCR reads off its pages. PDFs
+/// with a text layer, and pages OCR finds nothing on, keep what they had.
+pub(crate) async fn with_ocr(
+  meta: &ScrapeMeta,
+  path: &str,
+  pdf_kind: Option<&str>,
+  page_count: i32,
+  markdown: Option<String>,
+) -> Option<String> {
+  let has_text = markdown
+    .as_deref()
+    .is_some_and(|text| !text.trim().is_empty());
+  let scanned = matches!(pdf_kind, Some("Scanned" | "ImageBased"));
+  if has_text && !scanned {
+    return markdown;
+  }
+  let pages = u32::try_from(page_count).unwrap_or(0).max(1);
+  match crate::ocr::ocr_pdf(path, pages, &meta.ocr_languages).await {
+    Some(text) => Some(text),
+    None => markdown,
+  }
+}
+
+/// Reads the first [`PDF_SNIFF_WINDOW`] bytes of the temp file for the magic
+/// check, like the original's `open`+`read` header sniff.
+fn sniff_pdf_header(path: &str) -> Result<Vec<u8>, ScrapeFailure> {
+  use std::io::Read;
+
+  let file = std::fs::File::open(path).map_err(|error| ScrapeFailure::Unknown {
+    inner: format!("Failed to open the temporary PDF file: {error}"),
+  })?;
+  let mut header = Vec::with_capacity(PDF_SNIFF_WINDOW);
+  file
+    .take(PDF_SNIFF_WINDOW as u64)
+    .read_to_end(&mut header)
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: format!("Failed to read the temporary PDF file: {error}"),
+    })?;
+  Ok(header)
+}
+
+/// `PDFInsufficientTimeError`'s condition: the effective page count needs
+/// more than the request's timeout budget. An unset timeout is the
+/// original's `Infinity` and never triggers.
+fn insufficient_time(page_count: i32, timeout_ms: Option<u64>) -> Option<ScrapeFailure> {
+  if page_count <= 0 {
+    return None;
+  }
+  let timeout_ms = timeout_ms?;
+  let required = (page_count as u64).saturating_mul(MILLISECONDS_PER_PAGE);
+  if required > timeout_ms {
+    Some(ScrapeFailure::pdf_insufficient_time(
+      page_count as u32,
+      required.saturating_add(5_000),
+    ))
+  } else {
+    None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // ---- isPdfBuffer, ported from __tests__/isPdfBuffer.test.ts ----------
+
+  #[test]
+  fn detects_a_standard_pdf_1_4_header() {
+    assert!(is_pdf_buffer(b"%PDF-1.4 rest of file..."));
+  }
+
+  #[test]
+  fn detects_a_pdf_2_0_header() {
+    assert!(is_pdf_buffer(b"%PDF-2.0\n"));
+  }
+
+  #[test]
+  fn detects_pdf_with_a_utf8_bom_prefix() {
+    let mut buf = vec![0xef, 0xbb, 0xbf];
+    buf.extend_from_slice(b"%PDF-1.7");
+    assert!(is_pdf_buffer(&buf));
+  }
+
+  #[test]
+  fn detects_pdf_preceded_by_whitespace_and_newlines() {
+    assert!(is_pdf_buffer(b"  \n\r\n%PDF-1.5 data..."));
+  }
+
+  #[test]
+  fn detects_pdf_preceded_by_junk_bytes_within_1kb() {
+    let mut buf = vec![0u8; 500];
+    buf.extend_from_slice(b"%PDF-1.4 rest...");
+    assert!(is_pdf_buffer(&buf));
+  }
+
+  #[test]
+  fn rejects_pdf_appearing_after_the_1kb_window() {
+    let mut buf = vec![0x20; 1024];
+    buf.extend_from_slice(b"%PDF-1.4");
+    assert!(!is_pdf_buffer(&buf));
+  }
+
+  #[test]
+  fn rejects_html_content() {
+    assert!(!is_pdf_buffer(
+      b"<html><head><title>404 Not Found</title></head><body>Not Found</body></html>"
+    ));
+  }
+
+  #[test]
+  fn rejects_plain_text_and_json() {
+    assert!(!is_pdf_buffer(b"Hello, this is just a text file."));
+    assert!(!is_pdf_buffer(b"{\"error\": \"not found\"}"));
+  }
+
+  #[test]
+  fn rejects_empty_and_short_buffers() {
+    assert!(!is_pdf_buffer(&[]));
+    assert!(!is_pdf_buffer(b"%PD"));
+    assert!(!is_pdf_buffer(b"%PD\0\0\0"));
+  }
+
+  #[test]
+  fn handles_exactly_the_magic_bytes() {
+    assert!(is_pdf_buffer(b"%PDF"));
+  }
+
+  #[test]
+  fn detects_magic_ending_at_the_1kb_boundary() {
+    let mut buf = vec![0x41; 1020];
+    buf.extend_from_slice(b"%PDF");
+    assert!(is_pdf_buffer(&buf));
+  }
+
+  // ---- reconcilePageCountWithPdfParse, from pageCount.test.ts -----------
+
+  #[test]
+  fn reconcile_keeps_a_failed_detection_at_zero() {
+    assert_eq!(reconcile_page_count(0, Some(1000)), 0);
+    assert_eq!(reconcile_page_count(0, Some(3)), 0);
+  }
+
+  #[test]
+  fn reconcile_lowers_a_truncated_native_count() {
+    assert_eq!(reconcile_page_count(5000, Some(1000)), 1000);
+    assert_eq!(reconcile_page_count(300, Some(300)), 300);
+    assert_eq!(reconcile_page_count(7, Some(10)), 7);
+  }
+
+  #[test]
+  fn reconcile_leaves_the_count_alone_when_nothing_was_processed() {
+    assert_eq!(reconcile_page_count(7, None), 7);
+  }
+
+  // ---- parser option helpers, from controllers/v2/types.ts --------------
+
+  #[test]
+  fn parser_helpers_follow_the_original() {
+    assert!(should_parse_pdf(None));
+    assert!(should_parse_pdf(Some(&[Parser::Pdf {
+      mode: PdfMode::Fast,
+      max_pages: None,
+    }])));
+    assert!(!should_parse_pdf(Some(&[])));
+
+    assert_eq!(pdf_max_pages(None), None);
+    let two_entries = [
+      Parser::Pdf {
+        mode: PdfMode::Auto,
+        max_pages: Some(10),
+      },
+      Parser::Pdf {
+        mode: PdfMode::Fast,
+        max_pages: Some(999),
+      },
+    ];
+    assert_eq!(pdf_max_pages(Some(&two_entries)), Some(10));
+    // The first entry wins even when it carries no cap.
+    let first_without_cap = [
+      Parser::Pdf {
+        mode: PdfMode::Auto,
+        max_pages: None,
+      },
+      Parser::Pdf {
+        mode: PdfMode::Fast,
+        max_pages: Some(10),
+      },
+    ];
+    assert_eq!(pdf_max_pages(Some(&first_without_cap)), None);
+
+    assert_eq!(pdf_mode(None), PdfMode::Auto);
+    assert_eq!(pdf_mode(Some(&[])), PdfMode::Auto);
+    assert_eq!(pdf_mode(Some(&two_entries)), PdfMode::Auto);
+    let fast = [Parser::Pdf {
+      mode: PdfMode::Fast,
+      max_pages: None,
+    }];
+    assert_eq!(pdf_mode(Some(&fast)), PdfMode::Fast);
+  }
+
+  // ---- PDFInsufficientTimeError ------------------------------------------
+
+  #[test]
+  fn insufficient_time_matches_the_original_budget() {
+    assert!(matches!(
+      insufficient_time(10, Some(1_000)),
+      Some(ScrapeFailure::PdfInsufficientTime {
+        page_count: 10,
+        min_timeout: 6_500,
+        min_timeout_seconds: 7,
+        generous_seconds: 11,
+      })
+    ));
+    assert!(insufficient_time(5, Some(1_000)).is_none());
+    assert!(insufficient_time(10, None).is_none());
+    assert!(insufficient_time(0, Some(1)).is_none());
+    assert!(insufficient_time(-3, Some(1)).is_none());
+  }
+
+  #[test]
+  fn not_pdf_failure_classifies_like_the_original() {
+    use crate::internal::InternalOptions;
+    use firecrawl_types::ScrapeOptions;
+
+    // The .pdf path builds the flag into the meta, so a non-PDF body counts
+    // as anti-bot for the flag-mandated handler...
+    let mandated = ScrapeMeta::new(
+      "id".to_string(),
+      "https://example.com/doc.pdf".to_string(),
+      ScrapeOptions::default(),
+      InternalOptions::default(),
+    );
+    assert!(matches!(
+      not_pdf_failure(&mandated),
+      ScrapeFailure::PdfAntibot
+    ));
+
+    // ...while an engine that merely discovered the type mid-waterfall
+    // (flag stripped) declines instead.
+    let mut discovered = mandated.clone();
+    discovered.feature_flags.remove(&FeatureFlag::Pdf);
+    assert!(matches!(
+      not_pdf_failure(&discovered),
+      ScrapeFailure::EngineUnsuccessful { engine } if engine == "pdf"
+    ));
+  }
+}

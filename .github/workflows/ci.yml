@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Redis integration tests
+        run: cargo test -p firecrawl-queue --features integration --locked integration
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t firecrawl-rs:ci .
+      - run: docker build --target browser -t firecrawl-rs-browser:ci .
+      - name: The image starts and scrapes
+        run: |
+          docker network create ci
+          docker run -d --name redis --network ci redis:alpine
+          docker run -d --name api --network ci -p 3002:3002 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 firecrawl-rs:ci
+          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:3002/health
+          curl -fsS http://127.0.0.1:3002/v2/scrape -H 'content-type: application/json' -d '{"url":"https://example.com"}' | grep -q '"success":true'

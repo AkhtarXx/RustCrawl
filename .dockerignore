@@ -1,0 +1,17 @@
+# Build artifacts — keeps the builder context small and secrets out of layers.
+# Exception: target/linux-bins/ holds pre-compiled binaries for Dockerfile.fast.
+target/*
+!target/linux-bins/
+firecrawl-original/
+
+# Local environment files (never bake into images)
+.env
+.env.*
+!.env.example
+
+# VCS and editor noise
+.git/
+.gitignore
+.idea/
+.vscode/
+*.rs.bk

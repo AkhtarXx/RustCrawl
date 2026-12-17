@@ -1,0 +1,1504 @@
+//! The browser engine, ported from
+//! `apps/api/src/scraper/scrapeURL/engines/playwright/index.ts`.
+//!
+//! Two implementations serve the engine, selected the way the original picks
+//! deployments:
+//!
+//! * When `PLAYWRIGHT_MICROSERVICE_URL` is configured, the browser lives in
+//!   a separate Playwright microservice (`apps/playwright-service-ts`) and
+//!   this engine is its HTTP client. The request body follows the service's
+//!   `UrlModel` (snake_case keys, `timeout`/`headers` omitted when unset),
+//!   and the response follows the original engine's zod schema
+//!   (`content`/`pageStatusCode`/`pageError?`/`contentType?`/`url?`).
+//! * Otherwise, when a local Chrome/Chromium is discoverable, the engine
+//!   drives it directly over CDP (`chromiumoxide`), porting Firecrawl's own
+//!   built-in browser engine from `apps/local/src/browser.rs` (headless
+//!   launch in a throwaway profile, no downloads) plus the navigation,
+//!   `waitAfterLoad`, header, cookie and status handling of the TypeScript
+//!   service's `/scrape` handler in `apps/playwright-service-ts/api.ts`.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
+use chromiumoxide::cdp::browser_protocol::network::{
+  CookieParam, EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, Headers,
+  RequestId, ResourceType, Response as NetworkResponse, SetCookiesParams,
+  SetExtraHttpHeadersParams,
+};
+use chromiumoxide::cdp::browser_protocol::page::{
+  CaptureScreenshotFormat, PrintToPdfParams, Viewport as CaptureViewport,
+};
+use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::keys::get_key_definition;
+use chromiumoxide::page::ScreenshotParams;
+use firecrawl_types::net::{check_target, check_url_target};
+use futures::StreamExt;
+
+use base64::Engine as _;
+use firecrawl_types::document::{ActionsResult, JavaScriptReturn, ScrapeActionContent};
+use firecrawl_types::options::{Action, PdfFormat, ScrollDirection, Viewport};
+use firecrawl_types::{Config, ProxyUsed, ScrapeFailure};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use url::Url;
+
+use crate::EngineScrapeResult;
+use crate::browser::{BrowserPool, PageSettings};
+use crate::guard_proxy::ProxyRules;
+use crate::meta::ScrapeMeta;
+
+/// Request body for the microservice's `/scrape` route, from `UrlModel` in
+/// `apps/playwright-service-ts/api.ts`.
+#[derive(Debug, Serialize)]
+struct PlaywrightScrapeRequest<'a> {
+  url: &'a str,
+  wait_after_load: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  timeout: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  headers: Option<&'a BTreeMap<String, String>>,
+  skip_tls_verification: bool,
+}
+
+/// Response schema, from the original engine's zod object. `pageStatusCode`
+/// is required; the rest are optional (older service builds omit them).
+#[derive(Debug, Deserialize)]
+struct PlaywrightScrapeResponse {
+  content: String,
+  #[serde(rename = "pageStatusCode")]
+  page_status_code: i32,
+  #[serde(rename = "pageError", default)]
+  page_error: Option<String>,
+  #[serde(rename = "contentType", default)]
+  content_type: Option<String>,
+  #[serde(rename = "contentIsRawMarkdown", default)]
+  content_is_raw_markdown: bool,
+  #[serde(default)]
+  url: Option<String>,
+}
+
+/// `scrapeURLWithPlaywright`: the microservice HTTP client when configured,
+/// otherwise the built-in CDP engine when a local Chrome was discovered.
+pub async fn scrape_url_with_playwright(
+  meta: &ScrapeMeta,
+  config: &Config,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  // The meta-level endpoint (set via `ScrapeMeta::with_config`) wins; the
+  // deployment config is the fallback for metas built without it.
+  let microservice_url = meta
+    .playwright_url
+    .as_deref()
+    .or(config.playwright_microservice_url.as_deref());
+  if let Some(microservice_url) = microservice_url {
+    return scrape_url_with_microservice(meta, microservice_url).await;
+  }
+  // `local_browser` is decided by `ScrapeMeta::with_config`, never probed
+  // here, so metas built without deployment config fail deterministically
+  // like the original's unconfigured-engine error.
+  if meta.local_browser {
+    return scrape_url_with_local_browser(meta, config).await;
+  }
+  Err(ScrapeFailure::Unknown {
+    inner: "PLAYWRIGHT_MICROSERVICE_URL is not configured and no local Chrome/Chromium installation was found".to_string(),
+  })
+}
+
+/// The HTTP client of `apps/playwright-service-ts`, kept unchanged when the
+/// microservice deployment is configured.
+async fn scrape_url_with_microservice(
+  meta: &ScrapeMeta,
+  microservice_url: &str,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let body = PlaywrightScrapeRequest {
+    url: meta.rewritten_url_or_url(),
+    wait_after_load: meta.options.wait_for,
+    timeout: meta.options.timeout,
+    headers: meta.options.headers.as_ref(),
+    skip_tls_verification: meta.options.skip_tls_verification,
+  };
+
+  // The service address is deployment config and usually private, so it
+  // bypasses the guard; the service guards the target itself.
+  static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+  let client = CLIENT.get_or_init(reqwest::Client::new);
+  let mut request = client.post(microservice_url).json(&body);
+  if let Some(timeout) = meta.options.timeout {
+    request = request.timeout(Duration::from_millis(timeout));
+  }
+
+  let response = request
+    .send()
+    .await
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: format!("Playwright microservice request failed: {error}"),
+    })?;
+
+  let status = response.status();
+  let payload = response
+    .text()
+    .await
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: format!("Playwright microservice response failed: {error}"),
+    })?;
+
+  // `robustFetch` throws on failure statuses and malformed JSON; both are
+  // unexpected engine errors the waterfall logs and moves on from.
+  if !status.is_success() {
+    return Err(ScrapeFailure::Unknown {
+      inner: format!("Playwright microservice sent failure status {status}: {payload}"),
+    });
+  }
+  let parsed: PlaywrightScrapeResponse =
+    serde_json::from_str(&payload).map_err(|error| ScrapeFailure::Unknown {
+      inner: format!(
+        "Playwright microservice response does not match the expected schema: {error}"
+      ),
+    })?;
+
+  let mut content = parsed.content;
+  if let Some(json) = unwrap_json_content(parsed.content_type.as_deref(), &content) {
+    content = json.map_err(|error| ScrapeFailure::Unknown { inner: error })?;
+  }
+  let markdown = (parsed.content_is_raw_markdown
+    && crate::transformers::is_markdown_content_type(parsed.content_type.as_deref()))
+  .then(|| content.clone());
+
+  Ok(EngineScrapeResult {
+    // The landed URL the service reported; non-http(s) values (about:blank)
+    // fall back to the requested URL.
+    url: landed_http_url(parsed.url.as_deref())
+      .map(str::to_string)
+      .unwrap_or_else(|| meta.rewritten_url_or_url().to_string()),
+    html: content,
+    markdown,
+    status_code: parsed.page_status_code,
+    error: parsed.page_error,
+    content_type: parsed.content_type,
+    proxy_used: ProxyUsed::Basic,
+    ..EngineScrapeResult::default()
+  })
+}
+
+/// The engine-level `application/json` unwrap of
+/// `scrapeURLWithPlaywright`: `getInnerJson` when the content type carries
+/// JSON. Shared by both engine implementations.
+fn unwrap_json_content(
+  content_type: Option<&str>,
+  content: &str,
+) -> Option<Result<String, String>> {
+  content_type
+    .is_some_and(|content_type| content_type.contains("application/json"))
+    .then(|| firecrawl_core::html::get_inner_json(content).map_err(|error| error.to_string()))
+}
+
+/// `landedHttpUrl`: keep the reported URL only when it is http(s).
+fn landed_http_url(url: Option<&str>) -> Option<&str> {
+  let url = url?;
+  let parsed = url::Url::parse(url).ok()?;
+  (parsed.scheme() == "http" || parsed.scheme() == "https").then_some(url)
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping: the service's per-status messages
+// (`apps/playwright-service-ts/helpers/get_error.ts`) and the CDP
+// `net::ERR_*` codes of the original browser engine.
+// ---------------------------------------------------------------------------
+
+/// `getError`: the message table for non-2xx page statuses.
+pub(crate) fn get_error(status_code: i32) -> Option<String> {
+  if status_code < 300 {
+    return None;
+  }
+  let message = match status_code {
+    300 => "Multiple Choices",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    305 => "Use Proxy",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    309 => "Resume Incomplete",
+    310 => "Too Many Redirects",
+    311 => "Unavailable For Legal Reasons",
+    312 => "Previously Used",
+    313 => "I'm Used",
+    314 => "Switch Proxy",
+    315 => "Temporary Redirect",
+    316 => "Resume Incomplete",
+    317 => "Too Many Redirects",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    406 => "Not Acceptable",
+    407 => "Proxy Authentication Required",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    412 => "Precondition Failed",
+    413 => "Payload Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    416 => "Range Not Satisfiable",
+    417 => "Expectation Failed",
+    418 => "I'm a teapot",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Entity",
+    423 => "Locked",
+    424 => "Failed Dependency",
+    425 => "Too Early",
+    426 => "Upgrade Required",
+    428 => "Precondition Required",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    451 => "Unavailable For Legal Reasons",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+    506 => "Variant Also Negotiates",
+    507 => "Insufficient Storage",
+    508 => "Loop Detected",
+    510 => "Not Extended",
+    511 => "Network Authentication Required",
+    599 => "Network Connect Timeout Error",
+    _ => "Unknown Error",
+  };
+  Some(message.to_string())
+}
+
+/// The CDP error code inside a navigation failure, e.g. `ERR_TIMED_OUT`
+/// out of `net::ERR_TIMED_OUT at ...`.
+fn site_error_code(message: &str) -> Option<&str> {
+  let start = message.find("ERR_")?;
+  let code = message[start..]
+    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    .next()?;
+  (!code.is_empty()).then_some(code)
+}
+
+/// Map a browser failure onto the original's taxonomy: DNS failures like
+/// the fetch engine's `classifyFetchError`, certificate failures like
+/// `ScrapeFailure::ssl`, CDP load errors onto the `SiteError` table.
+fn classify_browser_error(error: String, meta: &ScrapeMeta) -> ScrapeFailure {
+  let lowered = error.to_ascii_lowercase();
+  if lowered.contains("err_name_not_resolved") || lowered.contains("dns") {
+    let hostname = Url::parse(meta.rewritten_url_or_url())
+      .ok()
+      .and_then(|parsed| parsed.host_str().map(str::to_string))
+      .unwrap_or_default();
+    return ScrapeFailure::DnsResolution { hostname };
+  }
+  if lowered.contains("cert") {
+    return ScrapeFailure::ssl(meta.options.skip_tls_verification, false);
+  }
+  match site_error_code(&error) {
+    // The guard proxy is ours; to the caller the site was unreachable.
+    Some("ERR_SOCKS_CONNECTION_FAILED") => return ScrapeFailure::site("ERR_CONNECTION_FAILED"),
+    Some(code) => return ScrapeFailure::site(code),
+    None => {}
+  }
+  ScrapeFailure::Unknown { inner: error }
+}
+
+// ---------------------------------------------------------------------------
+// The built-in engine.
+// ---------------------------------------------------------------------------
+
+/// Desktop user agent. The service generates a random `new UserAgent()`
+/// per context; this port pins the strings instead of shipping a generator.
+const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// Mobile user agent applied when the request sets `mobile` (the upstream
+/// self-host service has no mobile handling; this follows the cloud engine).
+const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+/// The service's default `timeout` when the request omits one.
+const NAVIGATION_TIMEOUT_MS: u64 = 15_000;
+
+/// What one built-in page load produced.
+struct BuiltInOutput {
+  html: String,
+  content_is_raw_markdown: bool,
+  status_code: i32,
+  content_type: Option<String>,
+  landed_url: Option<String>,
+  screenshot: Option<String>,
+  actions: Option<ActionsResult>,
+}
+
+/// The process's shared browser, sized by `BROWSER_POOL_SIZE`.
+static POOL: OnceLock<BrowserPool> = OnceLock::new();
+
+/// Stops the shared browser. Called on shutdown: statics are never dropped,
+/// so Chrome would outlive the process.
+pub async fn shutdown_browser() {
+  if let Some(pool) = POOL.get() {
+    pool.shutdown().await;
+  }
+}
+
+/// The built-in engine: load the page in a context of its own in the shared
+/// Chrome.
+async fn scrape_url_with_local_browser(
+  meta: &ScrapeMeta,
+  config: &Config,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let target = meta.rewritten_url_or_url().to_string();
+  let parsed = Url::parse(&target).map_err(|error| ScrapeFailure::Unknown {
+    inner: format!("the request URL does not parse: {error}"),
+  })?;
+
+  // The SSRF guard, like the service's `assertSafeTargetUrl`: blocked
+  // targets answer with the service's 403 page response instead of an
+  // engine failure.
+  let allow_local = config.allow_local_webhooks;
+  if let Err(reason) = check_target(&parsed, allow_local).await {
+    return Ok(ssrf_blocked_result(&target, &reason));
+  }
+  let failed = |inner: String| ScrapeFailure::Unknown { inner };
+  let rules = ProxyRules::from_config(config, &[]).map_err(failed)?;
+  let settings = PageSettings {
+    mobile: meta.options.mobile,
+    skip_tls_verification: meta.options.skip_tls_verification,
+    blocked_files: vec!["favicon.ico".to_string()],
+  };
+  let opened = POOL
+    .get_or_init(|| BrowserPool::new(config.browser_pool_size as usize))
+    .open(&rules, settings)
+    .await
+    .map_err(failed)?;
+  let page = &opened.page;
+
+  // Context setup, ported from the service's `createContext` plus its
+  // `/scrape` header plumbing (api.ts): user-agent at the page level,
+  // cookies seeded into the jar, the rest as extra HTTP headers.
+  apply_request_headers(
+    page,
+    meta.options.headers.as_ref(),
+    meta.options.mobile,
+    &parsed,
+  )
+  .await
+  .map_err(failed)?;
+
+  // The service's timeout budget: `timeout` (default 15 s) for the
+  // navigation plus the `waitAfterLoad` sleep after it.
+  let timeout_ms = meta.options.timeout.unwrap_or(NAVIGATION_TIMEOUT_MS);
+  let wait_after_load = meta.options.wait_for;
+  let budget_ms = timeout_ms.saturating_add(wait_after_load);
+  let budget = Duration::from_millis(budget_ms);
+
+  let drive = drive_page(
+    page,
+    meta,
+    &parsed,
+    allow_local,
+    Duration::from_millis(timeout_ms),
+  );
+  let outcome = tokio::time::timeout(budget, drive).await;
+
+  match outcome {
+    Ok(Ok(output)) => assemble_built_in_result(meta, output),
+    Ok(Err(failure)) => Err(failure),
+    Err(_) => Err(ScrapeFailure::Unknown {
+      inner: "the page did not finish loading in time".to_string(),
+    }),
+  }
+}
+
+/// One page load: navigate, wait, act, capture, read â€” the service's
+/// `scrapePage` plus the screenshot/action handling of the engine result.
+async fn drive_page(
+  page: &chromiumoxide::Page,
+  meta: &ScrapeMeta,
+  target: &Url,
+  allow_local: bool,
+  timeout: Duration,
+) -> Result<BuiltInOutput, ScrapeFailure> {
+  // The document watcher must be subscribed before the navigation starts so
+  // the main document's request is seen: the service reads `status()` and
+  // the Content-Type header from `page.goto`'s response, which is the
+  // navigation's document (never a subresource's).
+  let watch = DocumentWatch::start(page).await;
+  if let Err(error) = page.goto(target.as_str()).await {
+    if let Some((url, reason)) = watch.refused_url(allow_local).await {
+      return Err(ScrapeFailure::Unknown {
+        inner: format!("the page navigated to a forbidden address ({url}): {reason}"),
+      });
+    }
+    return Err(classify_browser_error(error.to_string(), meta));
+  }
+  let Some((request_id, document)) = watch.response().await else {
+    return Err(ScrapeFailure::Unknown {
+      inner: "No response received".to_string(),
+    });
+  };
+  let status_code = document.status;
+  let content_type = document.content_type;
+
+  // `waitAfterLoad` semantics of the service's `scrapePage`.
+  if meta.options.wait_for > 0 {
+    tokio::time::sleep(Duration::from_millis(meta.options.wait_for)).await;
+  }
+
+  let actions = execute_actions(page, meta, timeout).await?;
+  let screenshot = capture_format_screenshot(page, meta).await?;
+
+  // The landed URL, like the service's `page.url()`; apps/local also
+  // discards a page that navigated itself somewhere forbidden.
+  let landed_url = page.url().await.ok().flatten();
+  if let Some(landed) = landed_url.as_deref().and_then(|url| Url::parse(url).ok())
+    && let Err(reason) = check_url_target(&landed, allow_local)
+  {
+    return Err(ScrapeFailure::Unknown {
+      inner: format!("the page navigated to a forbidden address: {reason}"),
+    });
+  }
+
+  // Chromium wraps text responses in a generated HTML page. Keep the wire
+  // body for unmodified text documents so the Markdown transformer gets text.
+  let content_is_raw_markdown =
+    crate::transformers::is_markdown_content_type(content_type.as_deref())
+      && meta.options.actions.as_ref().is_none_or(Vec::is_empty)
+      && landed_url.as_deref() == Some(document.url.as_str());
+  let html = if content_is_raw_markdown {
+    document_body(page, request_id).await
+  } else {
+    extract_content(page).await
+  }
+  .map_err(|error| ScrapeFailure::Unknown { inner: error })?;
+
+  Ok(BuiltInOutput {
+    html,
+    content_is_raw_markdown,
+    status_code,
+    content_type,
+    landed_url,
+    screenshot,
+    actions,
+  })
+}
+
+pub(crate) async fn document_body(
+  page: &chromiumoxide::Page,
+  request_id: RequestId,
+) -> Result<String, String> {
+  let body = page
+    .execute(GetResponseBodyParams::new(request_id))
+    .await
+    .map_err(|error| format!("could not read the response body: {error}"))?
+    .result;
+  if !body.base64_encoded {
+    return Ok(body.body);
+  }
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(body.body)
+    .map_err(|error| format!("could not decode the response body: {error}"))?;
+  Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The main document response of a navigation, what Playwright's
+/// `page.goto` resolves to and what the service reads `status()` and the
+/// Content-Type header from (`scrapePage` in api.ts) — never a
+/// subresource's response.
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentResponse {
+  pub(crate) status: i32,
+  pub(crate) content_type: Option<String>,
+  pub(crate) url: String,
+}
+
+impl DocumentResponse {
+  /// From the CDP `Network.Response` of the document request: the
+  /// Content-Type header like the service's `allHeaders()` lookup, the
+  /// browser's mime type only as a fallback.
+  fn from_response(response: &NetworkResponse) -> Self {
+    Self {
+      status: response.status as i32,
+      url: response.url.clone(),
+      content_type: header_value(response.headers.inner(), "content-type")
+        .or_else(|| (!response.mime_type.is_empty()).then(|| response.mime_type.clone())),
+    }
+  }
+}
+
+/// One header out of a CDP `Headers` JSON value, by case-insensitive name
+/// (Chrome reports lowercased keys).
+fn header_value(headers: &serde_json::Value, name: &str) -> Option<String> {
+  headers
+    .as_object()?
+    .iter()
+    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    .and_then(|(_, value)| value.as_str())
+    .map(str::to_string)
+}
+
+/// Identifies the navigation's document response: the first document response
+/// in the main frame. `wait_for_navigation_response` hands back the last
+/// request that finished in the frame, which on most pages is a script or an
+/// image. Only the final hop of a redirect gets a response event, so this is
+/// the landed document, like what `page.goto` returns in the service.
+pub(crate) struct DocumentWatch {
+  response: watch::Receiver<Option<(RequestId, DocumentResponse)>>,
+  /// Where the navigation is heading, after the redirects seen so far.
+  url: watch::Receiver<Option<String>>,
+  tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Events travel apart from the navigation's own result, so either may be
+/// seen first. This is far more than the gap between them.
+const EVENT_LAG: Duration = Duration::from_secs(2);
+
+impl DocumentWatch {
+  /// Subscribe before the navigation begins, like apps/local's `NetWatch`.
+  pub(crate) async fn start(page: &chromiumoxide::Page) -> Self {
+    let main_frame = page.mainframe().await.ok().flatten();
+    let (response_sender, response) = watch::channel(None);
+    let (url_sender, url) = watch::channel(None);
+    let mut tasks = Vec::new();
+    if let Ok(mut events) = page.event_listener::<EventRequestWillBeSent>().await {
+      let main_frame = main_frame.clone();
+      tasks.push(tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+          if event.r#type == Some(ResourceType::Document) && event.frame_id == main_frame {
+            url_sender.send_replace(Some(event.request.url.clone()));
+          }
+        }
+      }));
+    }
+    if let Ok(mut events) = page.event_listener::<EventResponseReceived>().await {
+      tasks.push(tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+          if event.r#type == ResourceType::Document && event.frame_id == main_frame {
+            let response = DocumentResponse::from_response(&event.response);
+            response_sender.send_replace(Some((event.request_id.clone(), response)));
+            // A later one belongs to a page that navigated itself away.
+            break;
+          }
+        }
+      }));
+    }
+    Self {
+      response,
+      url,
+      tasks,
+    }
+  }
+
+  /// The document's response, with the request id its body is read by.
+  pub(crate) async fn response(&self) -> Option<(RequestId, DocumentResponse)> {
+    let mut response = self.response.clone();
+    let seen = tokio::time::timeout(EVENT_LAG, response.wait_for(Option::is_some)).await;
+    seen.ok()?.ok()?.clone()
+  }
+
+  /// After a failed navigation: the URL it was refused for and why, when the
+  /// network policy is the cause. Chrome itself only reports a failed proxy
+  /// connection.
+  pub(crate) async fn refused_url(&self, allow_local: bool) -> Option<(String, String)> {
+    // The redirect that led to the refusal may still be on its way here.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let url = self.url.borrow().clone()?;
+    let parsed = Url::parse(&url).ok()?;
+    let reason = check_target(&parsed, allow_local).await.err()?;
+    Some((url, reason))
+  }
+}
+
+impl Drop for DocumentWatch {
+  fn drop(&mut self) {
+    for task in &self.tasks {
+      task.abort();
+    }
+  }
+}
+
+/// The service's 403 answer for refused targets (`content: ''`,
+/// `pageStatusCode: 403`, `pageError`).
+fn ssrf_blocked_result(url: &str, reason: &str) -> EngineScrapeResult {
+  EngineScrapeResult {
+    url: url.to_string(),
+    html: String::new(),
+    status_code: 403,
+    error: Some(format!("Blocked insecure target URL \"{url}\": {reason}")),
+    proxy_used: ProxyUsed::Basic,
+    ..EngineScrapeResult::default()
+  }
+}
+
+/// Turn a page load into the engine result: the service's `getError` for
+/// non-2xx statuses, the original engine's JSON unwrap and landed-URL
+/// fallback.
+fn assemble_built_in_result(
+  meta: &ScrapeMeta,
+  output: BuiltInOutput,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let BuiltInOutput {
+    mut html,
+    content_is_raw_markdown,
+    status_code,
+    content_type,
+    landed_url,
+    screenshot,
+    actions,
+  } = output;
+  if let Some(json) = unwrap_json_content(content_type.as_deref(), &html) {
+    html = json.map_err(|error| ScrapeFailure::Unknown { inner: error })?;
+  }
+  let markdown = content_is_raw_markdown.then(|| html.clone());
+  Ok(EngineScrapeResult {
+    url: landed_http_url(landed_url.as_deref())
+      .map(str::to_string)
+      .unwrap_or_else(|| meta.rewritten_url_or_url().to_string()),
+    html,
+    markdown,
+    status_code,
+    error: get_error(status_code),
+    content_type,
+    screenshot,
+    actions,
+    proxy_used: ProxyUsed::Basic,
+    ..EngineScrapeResult::default()
+  })
+}
+
+/// The service's header plumbing (api.ts `/scrape`): user-agent at the page
+/// level, `Cookie` seeded into the jar (scoped to the registrable domain so
+/// it survives sibling-subdomain redirects), the rest forwarded verbatim.
+pub(crate) async fn apply_request_headers(
+  page: &chromiumoxide::Page,
+  headers: Option<&BTreeMap<String, String>>,
+  mobile: bool,
+  target: &Url,
+) -> Result<(), String> {
+  let header = |name: &str| {
+    headers.and_then(|headers| {
+      headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+    })
+  };
+
+  let user_agent = header("user-agent")
+    .or_else(|| mobile.then(|| MOBILE_USER_AGENT.to_string()))
+    .unwrap_or_else(|| DESKTOP_USER_AGENT.to_string());
+  page
+    .set_user_agent(user_agent.as_str())
+    .await
+    .map_err(|error| format!("could not set the user agent: {error}"))?;
+
+  if let Some(cookie_header) = header("cookie")
+    && let Err(error) = seed_cookies(page, &cookie_header, target).await
+  {
+    tracing::warn!(%error, "Failed to seed cookies from Cookie header");
+  }
+
+  let extra: serde_json::Map<String, serde_json::Value> = headers
+    .iter()
+    .flat_map(|headers| headers.iter())
+    .filter(|(key, _)| {
+      let lower = key.to_ascii_lowercase();
+      lower != "user-agent" && lower != "cookie"
+    })
+    .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+    .collect();
+  if !extra.is_empty() {
+    let params = SetExtraHttpHeadersParams {
+      headers: Headers::new(serde_json::Value::Object(extra)),
+    };
+    page
+      .execute(params)
+      .await
+      .map_err(|error| format!("could not set the extra HTTP headers: {error}"))?;
+  }
+  Ok(())
+}
+
+/// The registrable-domain scoping of api.ts: the last two labels when the
+/// host has more than two (`example.com` out of `app.example.com`), else
+/// the host itself.
+fn cookie_domain_for(host: &str) -> String {
+  let mut tail: Vec<&str> = host.split('.').rev().take(2).collect();
+  if host.split('.').count() > 2 {
+    tail.reverse();
+    tail.join(".")
+  } else {
+    host.to_string()
+  }
+}
+
+/// Seed the cookie jar like api.ts does: each `Cookie` header pair becomes
+/// a domain cookie (`.example.com`, path `/`), scoped broadly enough to
+/// survive sibling-subdomain redirects.
+async fn seed_cookies(
+  page: &chromiumoxide::Page,
+  cookie_header: &str,
+  target: &Url,
+) -> Result<(), String> {
+  let host = target
+    .host_str()
+    .map(cookie_domain_for)
+    .unwrap_or_else(|| target.as_str().to_string());
+  let mut cookies: Vec<CookieParam> = Vec::new();
+  for pair in cookie_header
+    .split(';')
+    .map(str::trim)
+    .filter(|pair| !pair.is_empty())
+  {
+    let Some((name, value)) = pair.split_once('=') else {
+      continue;
+    };
+    let cookie = CookieParam::builder()
+      .name(name.trim().to_string())
+      .value(value.trim().to_string())
+      .domain(format!(".{host}"))
+      .path("/".to_string())
+      .build();
+    match cookie {
+      Ok(cookie) => cookies.push(cookie),
+      Err(error) => tracing::warn!(%error, "skipping an unparsable cookie pair"),
+    }
+  }
+  if cookies.is_empty() {
+    return Ok(());
+  }
+  // `Page::set_cookies` refuses while the page is still about:blank.
+  page
+    .execute(SetCookiesParams::new(cookies))
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Read the rendered DOM, porting how apps/local extracts it: open shadow
+/// roots flattened into their hosts, else the `documentElement.outerHTML`
+/// evaluation that is `Page::content`.
+const FLATTEN_SHADOW_DOM: &str = r#"(() => {
+  let has = false;
+  for (const el of document.querySelectorAll('*')) { if (el.shadowRoot) { has = true; break; } }
+  if (!has) return null;
+  const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','source','track','wbr']);
+  const SKIP = new Set(['script','style','noscript','template','svg']);
+  const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const escA = s => s.replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+  const ser = n => {
+    if (n.nodeType === 3) return esc(n.nodeValue);
+    if (n.nodeType !== 1) return '';
+    const t = n.localName;
+    if (SKIP.has(t)) return '';
+    let a = '';
+    for (const at of n.attributes) a += ' ' + at.name + '="' + escA(at.value) + '"';
+    if (VOID.has(t)) return '<' + t + a + '>';
+    let inner = '';
+    if (n.shadowRoot) for (const c of n.shadowRoot.childNodes) inner += ser(c);
+    for (const c of n.childNodes) inner += ser(c);
+    return '<' + t + a + '>' + inner + '</' + t + '>';
+  };
+  return '<!doctype html>' + ser(document.documentElement);
+})()"#;
+
+pub(crate) async fn extract_content(page: &chromiumoxide::Page) -> Result<String, String> {
+  // The flattening IIFE must run as an expression. `Page::evaluate` routes
+  // function-looking scripts to `Runtime.callFunctionOn`, which rejects an
+  // IIFE ("Given expression does not evaluate to a function") on current
+  // Chrome — the evaluation would always error and the flattening would
+  // silently never happen, leaving shadow-root content unread.
+  let flattened = match page.evaluate_expression(FLATTEN_SHADOW_DOM).await {
+    Ok(value) => value.into_value::<Option<String>>().ok().flatten(),
+    Err(_) => None,
+  };
+  match flattened {
+    Some(html) => Ok(html),
+    None => page
+      .content()
+      .await
+      .map_err(|error| format!("could not read the page: {error}")),
+  }
+}
+
+// ------------------------------ screenshots --------------------------------
+
+/// The screenshot parameters for a capture: JPEG at the requested quality
+/// when one is given (Playwright's `type: 'jpeg'` semantics), PNG
+/// otherwise; `fullPage` and the requested viewport clip.
+fn screenshot_params(
+  full_page: bool,
+  quality: Option<u8>,
+  viewport: Option<&Viewport>,
+) -> ScreenshotParams {
+  let mut builder = ScreenshotParams::builder();
+  builder = match quality {
+    Some(quality) => builder
+      .format(CaptureScreenshotFormat::Jpeg)
+      .quality(i64::from(quality)),
+    None => builder.format(CaptureScreenshotFormat::Png),
+  };
+  builder = builder.full_page(full_page);
+  if let Some(viewport) = viewport {
+    builder = builder.clip(CaptureViewport {
+      x: 0.0,
+      y: 0.0,
+      width: f64::from(viewport.width),
+      height: f64::from(viewport.height),
+      scale: 1.0,
+    });
+  }
+  builder.build()
+}
+
+/// Capture one screenshot as a `data:` URI.
+async fn capture_screenshot(
+  page: &chromiumoxide::Page,
+  full_page: bool,
+  quality: Option<u8>,
+  viewport: Option<&Viewport>,
+) -> Result<String, String> {
+  let params = screenshot_params(full_page, quality, viewport);
+  let bytes = page
+    .screenshot(params)
+    .await
+    .map_err(|error| error.to_string())?;
+  let kind = if quality.is_some() { "jpeg" } else { "png" };
+  let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+  Ok(format!("data:image/{kind};base64,{data}"))
+}
+
+/// The `screenshot` format's capture, from the request's format entry.
+async fn capture_format_screenshot(
+  page: &chromiumoxide::Page,
+  meta: &ScrapeMeta,
+) -> Result<Option<String>, ScrapeFailure> {
+  let Some(firecrawl_types::options::Format::Screenshot {
+    full_page,
+    quality,
+    viewport,
+  }) = meta.options.format_of_type("screenshot")
+  else {
+    return Ok(None);
+  };
+  let captured = capture_screenshot(page, *full_page, *quality, viewport.as_ref())
+    .await
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: format!("could not capture the screenshot: {error}"),
+    })?;
+  Ok(Some(captured))
+}
+
+// -------------------------------- actions ----------------------------------
+
+/// The minimal action set of the built-in engine: `wait`, `click`,
+/// `screenshot`, `write`, `press`, `scroll`, `scrape`, `executeJavascript`
+/// and `pdf` (`Page.printToPDF`). Upstream runs actions in the cloud
+/// fire-engine only; the built-in engine ports the semantics onto CDP.
+async fn execute_actions(
+  page: &chromiumoxide::Page,
+  meta: &ScrapeMeta,
+  timeout: Duration,
+) -> Result<Option<ActionsResult>, ScrapeFailure> {
+  let Some(actions) = meta.options.actions.as_ref() else {
+    return Ok(None);
+  };
+  let action_error = |message: String| ScrapeFailure::Unknown {
+    inner: format!("browser action failed: {message}"),
+  };
+  let mut result = ActionsResult::default();
+  for action in actions {
+    match action {
+      Action::Wait {
+        milliseconds,
+        selector,
+      } => match (milliseconds, selector) {
+        (Some(milliseconds), None) => {
+          tokio::time::sleep(Duration::from_millis(*milliseconds)).await;
+        }
+        (None, Some(selector)) => {
+          wait_for_selector(page, selector, timeout)
+            .await
+            .map_err(action_error)?;
+        }
+        _ => {}
+      },
+      Action::Click { selector, all } => {
+        click(page, selector, *all).await.map_err(action_error)?;
+      }
+      Action::Screenshot {
+        full_page,
+        quality,
+        viewport,
+      } => {
+        let shot = capture_screenshot(page, *full_page, *quality, viewport.as_ref())
+          .await
+          .map_err(action_error)?;
+        result.screenshots.push(shot);
+      }
+      Action::Write { text } => {
+        type_text(page, text).await.map_err(action_error)?;
+      }
+      Action::Press { key } => {
+        press_key(page, key).await.map_err(action_error)?;
+      }
+      Action::Scroll {
+        direction,
+        selector,
+      } => {
+        scroll(page, *direction, selector.as_deref())
+          .await
+          .map_err(action_error)?;
+      }
+      Action::Scrape => {
+        let url = page.url().await.ok().flatten().unwrap_or_default();
+        let html = page
+          .content()
+          .await
+          .map_err(|error| action_error(error.to_string()))?;
+        result.scrapes.push(ScrapeActionContent { url, html });
+      }
+      Action::ExecuteJavascript { script } => {
+        // Expression-first, with chromiumoxide's own fallback for statements
+        // that are bare function declarations: an IIFE evaluates directly
+        // (where `Page::evaluate`'s function detection would misroute it to
+        // `Runtime.callFunctionOn`), while `() => 42` still gets called and
+        // returns 42, like Playwright's `page.evaluate`.
+        let evaluate = |script: &str| {
+          let mut params = EvaluateParams::from(script);
+          params.eval_as_function_fallback = Some(true);
+          page.evaluate(params)
+        };
+        let mut evaluated = evaluate(script).await;
+        // A script written as a function body does not parse on its own, so
+        // nothing of it has run yet.
+        if let Err(error) = &evaluated
+          && error.to_string().contains("Illegal return")
+        {
+          evaluated = evaluate(&format!("(() => {{ {script}\n}})()")).await;
+        }
+        let value = evaluated
+          .ok()
+          .and_then(|evaluation| evaluation.into_value::<serde_json::Value>().ok());
+        let (kind, value) = match value {
+          Some(value) => (javascript_kind(&value), value),
+          None => ("undefined".to_string(), serde_json::Value::Null),
+        };
+        result
+          .javascript_returns
+          .push(JavaScriptReturn { kind, value });
+      }
+      Action::Pdf {
+        landscape,
+        scale,
+        format,
+      } => {
+        let (paper_width, paper_height) = pdf_paper_size(*format);
+        let params = PrintToPdfParams {
+          landscape: Some(*landscape),
+          scale: Some(*scale),
+          paper_width: Some(paper_width),
+          paper_height: Some(paper_height),
+          ..PrintToPdfParams::default()
+        };
+        let bytes = page
+          .pdf(params)
+          .await
+          .map_err(|error| action_error(error.to_string()))?;
+        result
+          .pdfs
+          .push(base64::engine::general_purpose::STANDARD.encode(bytes));
+      }
+    }
+  }
+  Ok(Some(result))
+}
+
+/// `waitForSelector` semantics of the service's `scrapePage`: poll until the
+/// selector appears, fail when the timeout expires.
+pub(crate) async fn wait_for_selector(
+  page: &chromiumoxide::Page,
+  selector: &str,
+  timeout: Duration,
+) -> Result<(), String> {
+  let started = std::time::Instant::now();
+  loop {
+    if page.find_element(selector).await.is_ok() {
+      return Ok(());
+    }
+    if started.elapsed() >= timeout {
+      return Err(format!("Required selector not found: {selector}"));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+}
+
+/// `click`: one element, or every match with `all: true`; a click that
+/// triggers a navigation waits (bounded) for it to settle.
+async fn click(page: &chromiumoxide::Page, selector: &str, all: bool) -> Result<(), String> {
+  let elements = if all {
+    page.find_elements(selector).await
+  } else {
+    page
+      .find_element(selector)
+      .await
+      .map(|element| vec![element])
+  };
+  let elements = elements.map_err(|error| format!("element not found ({selector}): {error}"))?;
+  for element in elements {
+    element.click().await.map_err(|error| error.to_string())?;
+    // A click may trigger a navigation; give it a bounded window to settle.
+    let _ = tokio::time::timeout(Duration::from_secs(2), page.wait_for_navigation()).await;
+  }
+  Ok(())
+}
+
+/// CDP key events for one key press, mirroring chromiumoxide's own
+/// `PageInner::press_key` (which the public API only exposes on elements).
+async fn press_key(page: &chromiumoxide::Page, key: &str) -> Result<(), String> {
+  let definition = get_key_definition(key).ok_or_else(|| format!("Key not found: {key}"))?;
+  let mut builder = DispatchKeyEventParams::builder();
+  // Text-carrying keys fire KeyDown, bare modifiers RawKeyDown
+  // (puppeteer's distinction, kept by chromiumoxide).
+  let down_type = if let Some(text) = definition.text {
+    builder = builder.text(text);
+    DispatchKeyEventType::KeyDown
+  } else if definition.key.len() == 1 {
+    builder = builder.text(definition.key);
+    DispatchKeyEventType::KeyDown
+  } else {
+    DispatchKeyEventType::RawKeyDown
+  };
+  builder = builder
+    .key(definition.key)
+    .code(definition.code)
+    .windows_virtual_key_code(definition.key_code)
+    .native_virtual_key_code(definition.key_code);
+  let down = builder
+    .clone()
+    .r#type(down_type)
+    .build()
+    .map_err(|error| error.to_string())?;
+  let up = builder
+    .r#type(DispatchKeyEventType::KeyUp)
+    .build()
+    .map_err(|error| error.to_string())?;
+  page
+    .execute(down)
+    .await
+    .map_err(|error| error.to_string())?;
+  page.execute(up).await.map_err(|error| error.to_string())?;
+  Ok(())
+}
+
+/// `write`: type the text into the focused element, one key event pair per
+/// character, like Playwright's `keyboard.type`.
+async fn type_text(page: &chromiumoxide::Page, text: &str) -> Result<(), String> {
+  for character in text.chars() {
+    let builder = DispatchKeyEventParams::builder()
+      .key(character.to_string())
+      .text(character.to_string());
+    let down = builder
+      .clone()
+      .r#type(DispatchKeyEventType::KeyDown)
+      .build()
+      .map_err(|error| error.to_string())?;
+    let up = builder
+      .r#type(DispatchKeyEventType::KeyUp)
+      .build()
+      .map_err(|error| error.to_string())?;
+    page
+      .execute(down)
+      .await
+      .map_err(|error| error.to_string())?;
+    page.execute(up).await.map_err(|error| error.to_string())?;
+  }
+  Ok(())
+}
+
+/// `scroll`: scroll an element into view when a selector is given, else
+/// scroll the page by one viewport in the requested direction.
+async fn scroll(
+  page: &chromiumoxide::Page,
+  direction: ScrollDirection,
+  selector: Option<&str>,
+) -> Result<(), String> {
+  let script = match selector {
+    Some(selector) => {
+      let encoded = serde_json::to_string(selector).map_err(|error| error.to_string())?;
+      format!(
+        "(() => {{ const el = document.querySelector({encoded}); if (!el) return false; el.scrollIntoView(); return true; }})()"
+      )
+    }
+    None => format!(
+      "(() => {{ window.scrollBy(0, window.innerHeight * {}); return true; }})()",
+      match direction {
+        ScrollDirection::Down => "1",
+        ScrollDirection::Up => "-1",
+      }
+    ),
+  };
+  let scrolled = page
+    .evaluate_expression(script)
+    .await
+    .ok()
+    .and_then(|value| value.into_value::<bool>().ok())
+    .ok_or("the scroll script failed to run".to_string())?;
+  if !scrolled {
+    return Err("the scroll target was not found".to_string());
+  }
+  Ok(())
+}
+
+/// The JS `typeof`-style tag recorded for an `executeJavascript` return:
+/// derived from the serialized value (the cloud engine records the CDP
+/// remote-object type).
+fn javascript_kind(value: &serde_json::Value) -> String {
+  match value {
+    serde_json::Value::Null => "undefined".to_string(),
+    serde_json::Value::Bool(_) => "boolean".to_string(),
+    serde_json::Value::Number(_) => "number".to_string(),
+    serde_json::Value::String(_) => "string".to_string(),
+    serde_json::Value::Array(_) | serde_json::Value::Object(_) => "object".to_string(),
+  }
+}
+
+/// Paper size in inches for the `pdf` action, per the `format` field.
+fn pdf_paper_size(format: PdfFormat) -> (f64, f64) {
+  match format {
+    PdfFormat::A0 => (33.1, 46.8),
+    PdfFormat::A1 => (23.4, 33.1),
+    PdfFormat::A2 => (16.5, 23.4),
+    PdfFormat::A3 => (11.7, 16.5),
+    PdfFormat::A4 => (8.27, 11.69),
+    PdfFormat::A5 => (5.83, 8.27),
+    PdfFormat::A6 => (4.13, 5.83),
+    PdfFormat::Letter => (8.5, 11.0),
+    PdfFormat::Legal => (8.5, 14.0),
+    PdfFormat::Tabloid => (11.0, 17.0),
+    PdfFormat::Ledger => (17.0, 11.0),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::internal::InternalOptions;
+  use firecrawl_types::ScrapeOptions;
+  use std::collections::BTreeMap;
+
+  async fn scrape_text_fixture(
+    engine: crate::meta::Engine,
+    content_type: &'static str,
+    body: &'static str,
+  ) -> Result<firecrawl_types::Document, ScrapeFailure> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind fixture");
+    let url = format!(
+      "http://{}/plain.txt",
+      listener.local_addr().expect("address")
+    );
+    let server = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.expect("accept request");
+      let mut request = Vec::new();
+      while !request.ends_with(b"\r\n\r\n") {
+        assert!(socket.read_buf(&mut request).await.expect("read request") > 0);
+      }
+      let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      socket
+        .write_all(response.as_bytes())
+        .await
+        .expect("write fixture");
+    });
+
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = true;
+    config.playwright_microservice_url = None;
+    config.proxy_server = None;
+    let result = crate::scrape(
+      "browser-text-test".to_string(),
+      url,
+      ScrapeOptions {
+        timeout: Some(15_000),
+        ..ScrapeOptions::default()
+      },
+      InternalOptions {
+        force_engine: vec![engine],
+        ..InternalOptions::default()
+      },
+      &config,
+    )
+    .await;
+    server.await.expect("fixture response");
+    result
+  }
+
+  const RAW_MARKDOWN: &str = "# Report\n\n| Key | Value |\n| --- | --- |\n| foo_bar | 日本語 |\n\n```rs\nlet a = [1, 2];\n```\n";
+
+  #[tokio::test]
+  async fn fetch_preserves_raw_markdown_through_the_scrape_pipeline() {
+    let document = scrape_text_fixture(crate::meta::Engine::Fetch, "text/x-markdown", RAW_MARKDOWN)
+      .await
+      .expect("scrape Markdown over HTTP");
+    assert_eq!(document.markdown.as_deref(), Some(RAW_MARKDOWN));
+  }
+
+  #[tokio::test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  async fn built_in_browser_preserves_raw_text_through_the_scrape_pipeline() {
+    let plain = "Plain *text* with <tags> and & symbols.\nSecond line.";
+    let plain_result =
+      scrape_text_fixture(crate::meta::Engine::Playwright, "text/plain", plain).await;
+    let markdown_result = scrape_text_fixture(
+      crate::meta::Engine::Playwright,
+      "text/markdown",
+      RAW_MARKDOWN,
+    )
+    .await;
+    shutdown_browser().await;
+
+    let plain_document = plain_result.expect("scrape plain text with built-in browser");
+    assert_eq!(plain_document.markdown.as_deref(), Some(plain));
+    let markdown_document = markdown_result.expect("scrape Markdown with built-in browser");
+    assert_eq!(markdown_document.markdown.as_deref(), Some(RAW_MARKDOWN));
+  }
+
+  #[test]
+  fn request_serializes_like_the_service_expects() {
+    let headers = BTreeMap::from([("X-Test".to_string(), "1".to_string())]);
+    let body = PlaywrightScrapeRequest {
+      url: "https://example.com",
+      wait_after_load: 500,
+      timeout: Some(15_000),
+      headers: Some(&headers),
+      skip_tls_verification: true,
+    };
+    let json = serde_json::to_value(&body).expect("serialize request");
+    assert_eq!(
+      json.get("url"),
+      Some(&serde_json::json!("https://example.com"))
+    );
+    assert_eq!(json.get("wait_after_load"), Some(&serde_json::json!(500)));
+    assert_eq!(json.get("timeout"), Some(&serde_json::json!(15_000)));
+    assert_eq!(
+      json.get("skip_tls_verification"),
+      Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+      json.get("headers"),
+      Some(&serde_json::json!({"X-Test": "1"}))
+    );
+  }
+
+  #[test]
+  fn request_omits_unset_fields_like_json_stringify() {
+    let body = PlaywrightScrapeRequest {
+      url: "https://example.com",
+      wait_after_load: 0,
+      timeout: None,
+      headers: None,
+      skip_tls_verification: false,
+    };
+    let json = serde_json::to_value(&body).expect("serialize request");
+    let object = json.as_object().expect("object");
+    assert!(!object.contains_key("timeout"));
+    assert!(!object.contains_key("headers"));
+  }
+
+  #[test]
+  fn response_parses_the_microservice_schema() {
+    let parsed: PlaywrightScrapeResponse = serde_json::from_str(
+      r#"{"content":"<html></html>","pageStatusCode":200,"contentType":"text/html; charset=utf-8","url":"https://example.com/"}"#,
+    )
+    .expect("parse full response");
+    assert_eq!(parsed.content, "<html></html>");
+    assert_eq!(parsed.page_status_code, 200);
+    assert_eq!(parsed.page_error, None);
+    assert_eq!(
+      parsed.content_type.as_deref(),
+      Some("text/html; charset=utf-8")
+    );
+
+    // Older service builds send only the required fields.
+    let minimal: PlaywrightScrapeResponse =
+      serde_json::from_str(r#"{"content":"x","pageStatusCode":500}"#).expect("parse minimal");
+    assert_eq!(minimal.page_status_code, 500);
+    assert!(minimal.url.is_none());
+    assert!(minimal.content_type.is_none());
+  }
+
+  #[test]
+  fn landed_url_only_accepts_http_s() {
+    assert_eq!(
+      landed_http_url(Some("https://example.com/a")),
+      Some("https://example.com/a")
+    );
+    assert_eq!(
+      landed_http_url(Some("http://example.com")),
+      Some("http://example.com")
+    );
+    assert_eq!(landed_http_url(Some("about:blank")), None);
+    assert_eq!(landed_http_url(Some("not a url")), None);
+    assert_eq!(landed_http_url(None), None);
+  }
+
+  #[tokio::test]
+  async fn missing_microservice_url_fails_like_the_original() {
+    let meta = ScrapeMeta::new(
+      "id".to_string(),
+      "https://example.com".to_string(),
+      ScrapeOptions::default(),
+      InternalOptions::default(),
+    );
+    let config = Config {
+      playwright_microservice_url: None,
+      ..Config::from_env()
+    };
+    let failure = scrape_url_with_playwright(&meta, &config)
+      .await
+      .expect_err("engine must fail without a microservice URL");
+    assert!(
+      matches!(failure, ScrapeFailure::Unknown { ref inner } if inner.contains("PLAYWRIGHT_MICROSERVICE_URL"))
+    );
+  }
+
+  #[test]
+  fn get_error_matches_the_service_table() {
+    assert_eq!(get_error(200), None);
+    assert_eq!(get_error(299), None);
+    assert_eq!(get_error(404).as_deref(), Some("Not Found"));
+    assert_eq!(get_error(418).as_deref(), Some("I'm a teapot"));
+    assert_eq!(get_error(429).as_deref(), Some("Too Many Requests"));
+    assert_eq!(
+      get_error(311).as_deref(),
+      Some("Unavailable For Legal Reasons")
+    );
+    assert_eq!(
+      get_error(599).as_deref(),
+      Some("Network Connect Timeout Error")
+    );
+    assert_eq!(get_error(598).as_deref(), Some("Unknown Error"));
+  }
+
+  #[test]
+  fn cdp_error_codes_are_extracted_for_site_errors() {
+    assert_eq!(
+      site_error_code("net::ERR_TIMED_OUT at https://example.com"),
+      Some("ERR_TIMED_OUT")
+    );
+    assert_eq!(
+      site_error_code("net::ERR_NAME_NOT_RESOLVED"),
+      Some("ERR_NAME_NOT_RESOLVED")
+    );
+    assert_eq!(site_error_code("no error here"), None);
+  }
+
+  #[test]
+  fn browser_failures_map_onto_the_error_taxonomy() {
+    let meta = ScrapeMeta::new(
+      "id".to_string(),
+      "https://example.com".to_string(),
+      ScrapeOptions::default(),
+      InternalOptions::default(),
+    );
+    assert!(matches!(
+      classify_browser_error("net::ERR_NAME_NOT_RESOLVED".to_string(), &meta),
+      ScrapeFailure::DnsResolution { hostname, .. } if hostname == "example.com"
+    ));
+    assert!(matches!(
+      classify_browser_error("net::ERR_CERT_AUTHORITY_INVALID".to_string(), &meta),
+      ScrapeFailure::Ssl { .. }
+    ));
+    assert!(matches!(
+      classify_browser_error("net::ERR_TIMED_OUT".to_string(), &meta),
+      ScrapeFailure::Site { error_code, .. } if error_code == "ERR_TIMED_OUT"
+    ));
+    assert!(matches!(
+      classify_browser_error("the tab exploded".to_string(), &meta),
+      ScrapeFailure::Unknown { .. }
+    ));
+  }
+
+  #[test]
+  fn screenshot_params_follow_quality_and_viewport() {
+    let jpeg = screenshot_params(true, Some(80), None);
+    assert!(
+      jpeg
+        .cdp_params
+        .format
+        .is_some_and(|format| { format == CaptureScreenshotFormat::Jpeg })
+    );
+    assert_eq!(jpeg.cdp_params.quality, Some(80));
+    assert_eq!(jpeg.full_page, Some(true));
+
+    let png = screenshot_params(
+      false,
+      None,
+      Some(&Viewport {
+        width: 1280,
+        height: 800,
+      }),
+    );
+    assert!(
+      png
+        .cdp_params
+        .format
+        .is_some_and(|format| { format == CaptureScreenshotFormat::Png })
+    );
+    assert_eq!(png.full_page, Some(false));
+    assert!(
+      png
+        .cdp_params
+        .clip
+        .as_ref()
+        .is_some_and(|clip| clip.width == 1280.0 && clip.height == 800.0)
+    );
+  }
+
+  #[test]
+  fn cookie_domains_scope_like_the_service() {
+    assert_eq!(cookie_domain_for("app.example.com"), "example.com");
+    assert_eq!(cookie_domain_for("example.com"), "example.com");
+    assert_eq!(cookie_domain_for("localhost"), "localhost");
+  }
+
+  #[test]
+  fn ssrf_blocks_answer_with_the_service_403_shape() {
+    let result = ssrf_blocked_result("http://127.0.0.1:8080/", "127.0.0.1 is a private address");
+    assert_eq!(result.status_code, 403);
+    assert_eq!(result.html, "");
+    assert!(
+      result
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("Blocked insecure target URL"))
+    );
+  }
+
+  #[test]
+  fn javascript_returns_record_the_serialized_kind() {
+    assert_eq!(javascript_kind(&serde_json::json!("x")), "string");
+    assert_eq!(javascript_kind(&serde_json::json!(1)), "number");
+    assert_eq!(javascript_kind(&serde_json::json!(true)), "boolean");
+    assert_eq!(javascript_kind(&serde_json::json!({})), "object");
+    assert_eq!(javascript_kind(&serde_json::Value::Null), "undefined");
+  }
+
+  #[test]
+  fn pdf_action_paper_sizes_come_from_the_format() {
+    assert_eq!(pdf_paper_size(PdfFormat::Letter), (8.5, 11.0));
+    assert_eq!(pdf_paper_size(PdfFormat::A4), (8.27, 11.69));
+    assert_eq!(pdf_paper_size(PdfFormat::Legal), (8.5, 14.0));
+  }
+}

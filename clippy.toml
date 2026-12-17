@@ -1,0 +1,7 @@
+# Matches the deny-level clippy lints in the workspace Cargo.toml. Unit tests
+# follow the firecrawl-types house style (assert_eq! with expect/unwrap as
+# test scaffolding), which is standard practice — allow it there only.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

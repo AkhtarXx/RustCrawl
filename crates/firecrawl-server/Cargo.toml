@@ -1,0 +1,75 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-server"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+# Port of the Firecrawl HTTP API (`apps/api/src/routes/`, `controllers/` and
+# `index.ts`): axum 0.8 routes, the shared.ts middleware surface (auth, rate
+# limiting, job-id validation, request timing, the wrap-style error catcher),
+# and the v2 response envelopes.
+
+[[bin]]
+name = "firecrawl-api"
+path = "src/main.rs"
+
+[dependencies]
+firecrawl-types = { path = "../firecrawl-types" }
+firecrawl-scrape = { path = "../firecrawl-scrape" }
+firecrawl-queue = { path = "../firecrawl-queue" }
+firecrawl-crawler = { path = "../firecrawl-crawler" }
+firecrawl-llm = { path = "../firecrawl-llm" }
+firecrawl-search = { path = "../firecrawl-search" }
+firecrawl-telemetry = { path = "../firecrawl-telemetry" }
+firecrawl-worker = { path = "../firecrawl-worker" }
+
+# Crate-local override of the workspace axum dependency: the parse endpoints
+# need the `multipart` extractor (`multer`) and the crawl status stream needs
+# the WebSocket upgrade, neither of which the workspace feature set enables.
+# Kept at the same 0.8 line with the same default-features setting so the
+# dependency resolves to the same crate version.
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+  "query",
+  "matched-path",
+  "multipart",
+  "ws",
+] }
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hmac.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = [
+  "env-filter",
+  "fmt",
+  "std",
+] }
+url.workspace = true
+uuid.workspace = true
+maxminddb = "0.34"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

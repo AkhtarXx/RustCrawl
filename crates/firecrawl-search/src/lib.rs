@@ -1,0 +1,722 @@
+//! The self-hosted search path, ported from the v2 pipeline of the original:
+//! `controllers/v2/search.ts` → `search/execute.ts` → `search/v2/index.ts`
+//! (the provider dispatch) → `search/v2/searxng.ts` (the SearXNG backend)
+//! and `search/v2/ddgsearch.ts` (the DuckDuckGo backend), with the query
+//! building of `lib/search-query-builder.ts` and the operator enforcement
+//! of `search/operators.ts`.
+//!
+//! The provider registry mirrors `service/search-providers.ts` and
+//! `search/providers.ts` exactly: SearXNG (priority 50, enabled iff
+//! `SEARXNG_ENDPOINT` is set) is preferred, and DuckDuckGo (priority 0,
+//! enabled: () => true) is the always-on fallback — so search works with
+//! no configuration at all, and a configured-but-empty SearXNG falls
+//! through to DuckDuckGo like upstream.
+//!
+//! Per-result scraping (`search/scrape.ts`, run when the request carries
+//! `scrapeOptions.formats`) is **not wired up**: this crate returns the plain
+//! result list, which is exactly what the original returns when
+//! `scrapeOptions` is absent. Billing, enterprise modes, US-only routing and
+//! extension-service hooks are also out of scope for the self-hosted path.
+
+use std::future::Future;
+
+use firecrawl_types::{Config, ScrapeFailure};
+
+mod ddg;
+pub mod operators;
+pub mod query;
+pub mod request;
+pub mod response;
+mod searxng;
+
+pub use operators::{
+  OperatorPlan, QueryOperators, matches_domains, matches_query_operators, parse_query_operators,
+  plan_operator_query, site_hostnames,
+};
+pub use query::{
+  CategoryMap, CategoryOption, DEFAULT_RESEARCH_SITES, DomainFilterOptions, QueryBuilderResult,
+  build_search_query, get_category_from_url, has_category,
+};
+pub use request::{SearchCategory, SearchRequest, SearchSource};
+pub use response::{ImageSearchResult, NewsSearchResult, SearchResponse, WebSearchResult};
+
+use ddg::{DdgOptions, ddg_search};
+use searxng::{SearxngOptions, SearxngQuery, searxng_search};
+
+/// Runs one v2 search request through the provider chain.
+///
+/// Ported from the `searchController` → `executeSearch` chain. Returns the
+/// `data` payload of the v2 response envelope: `{ web: [...] }` when a
+/// backend answered, `{}` when none did, and an empty `web` array when
+/// results came back but operator filtering dropped them all.
+pub async fn search(
+  config: &Config,
+  request: &SearchRequest,
+) -> Result<SearchResponse, ScrapeFailure> {
+  Ok(
+    execute_search(request, |query: SearchQuery| {
+      provider_dispatch(config, query)
+    })
+    .await,
+  )
+}
+
+/// The query handed to the search dispatch, porting the fields of
+/// `SearchQuery` from `service/search-providers.ts` that the self-hosted
+/// path uses.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SearchQuery {
+  pub query: String,
+  pub num_results: u32,
+  pub tbs: Option<String>,
+  pub filter: Option<String>,
+  pub lang: Option<String>,
+  pub country: Option<String>,
+  pub location: Option<String>,
+  pub safe: Option<bool>,
+  pub timeout: u64,
+  pub include_domains: Vec<String>,
+  pub exclude_domains: Vec<String>,
+}
+
+/// The provider dispatch, ported from `search/v2/index.ts` with the two
+/// built-in providers of `search/providers.ts` in `coreSearchProviderSpecs`
+/// order: searxng (priority 50, enabled iff `SEARXNG_ENDPOINT`) before
+/// duckduckgo (priority 0, `enabled: () => true`). A provider that yields
+/// no results lets the next one run; backend errors never surface because
+/// the original's try/catch answers with an empty response and both
+/// backends already swallow their own errors the same way.
+async fn provider_dispatch(config: &Config, query: SearchQuery) -> SearchResponse {
+  if let Some(response) = searxng_provider(config, &query).await {
+    return response;
+  }
+  if let Some(response) = duckduckgo_provider(config, &query).await {
+    return response;
+  }
+  SearchResponse::default()
+}
+
+/// The searxng provider of `search/providers.ts`: `filterWebByDomains`
+/// applies the include/exclude constraints SearXNG may not enforce, and a
+/// provider with no results returns null so the dispatcher keeps trying.
+async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<SearchResponse> {
+  config.searxng_endpoint.as_ref()?;
+  tracing::info!("Using searxng search");
+  let answer = searxng_search(
+    config,
+    SearxngQuery {
+      query: query.query.clone(),
+      options: SearxngOptions {
+        num_results: query.num_results,
+        tbs: query.tbs.clone(),
+        filter: query.filter.clone(),
+        lang: query.lang.clone(),
+        country: query.country.clone(),
+        location: query.location.clone(),
+        safe: query.safe,
+        page: None,
+      },
+    },
+  )
+  .await;
+  let web = filter_web_by_domains(answer.web.unwrap_or_default(), query);
+  (!web.is_empty()).then(|| SearchResponse::with_web(web))
+}
+
+/// The duckduckgo provider of `search/providers.ts`: always enabled, so
+/// search works with no backend configured at all.
+async fn duckduckgo_provider(config: &Config, query: &SearchQuery) -> Option<SearchResponse> {
+  tracing::info!("Using DuckDuckGo search");
+  let answer = ddg_search(
+    &query.query,
+    &DdgOptions {
+      num_results: query.num_results,
+      tbs: query.tbs.clone(),
+      lang: query.lang.clone(),
+      country: query.country.clone(),
+      location: query.location.clone(),
+      test_suite_self_hosted: config.test_suite_self_hosted,
+      timeout: query.timeout,
+    },
+  )
+  .await;
+  let web = filter_web_by_domains(answer.web.unwrap_or_default(), query);
+  (!web.is_empty()).then(|| SearchResponse::with_web(web))
+}
+
+/// `filterWebByDomains` from `search/providers.ts`: keep only results whose
+/// URL matches the include/exclude domain constraints.
+fn filter_web_by_domains(
+  results: Vec<WebSearchResult>,
+  query: &SearchQuery,
+) -> Vec<WebSearchResult> {
+  results
+    .into_iter()
+    .filter(|result| {
+      matches_domains(
+        Some(&result.url),
+        &query.include_domains,
+        &query.exclude_domains,
+      )
+    })
+    .collect()
+}
+
+/// Ports the self-hosted slice of `executeSearch`: buffer 2× the limit, plan
+/// operator enforcement, build the query with categories and domain filters,
+/// dispatch, keep operator matches (renumbering positions when anything
+/// drops), stamp result categories, and truncate every group to the limit.
+async fn execute_search<F, Fut>(request: &SearchRequest, search_dispatch: F) -> SearchResponse
+where
+  F: Fn(SearchQuery) -> Fut,
+  Fut: Future<Output = SearchResponse> + Send,
+{
+  let limit = request.limit;
+  let num_results_buffer = limit.saturating_mul(2);
+  // execute.ts only dispatches when a core search source (web/images/news)
+  // was requested; the schema-constrained source enum holds no other types.
+  let has_core_sources = request.sources.iter().any(|source| {
+    matches!(
+      source,
+      SearchSource::Web { .. } | SearchSource::Images | SearchSource::News { .. }
+    )
+  });
+  tracing::info!("Searching for results");
+
+  let operator_plan = plan_operator_query(&request.query);
+  // execute.ts maps object categories onto the query builder's CategoryOption,
+  // keeping research/pdf/developer/gov and dropping anything else. The HTTP
+  // schema only admits the pdf category.
+  let query_categories: Option<Vec<CategoryOption>> =
+    request.categories.as_ref().map(|categories| {
+      categories
+        .iter()
+        .filter_map(|category| match category.kind.as_str() {
+          "research" | "pdf" | "developer" | "gov" => Some(CategoryOption::WithSites {
+            kind: category.kind.clone(),
+            sites: category.sites.clone(),
+          }),
+          _ => None,
+        })
+        .collect()
+    });
+  let built = build_search_query(
+    &operator_plan.query,
+    query_categories.as_deref(),
+    &DomainFilterOptions {
+      include_domains: request.include_domains.as_deref(),
+      exclude_domains: request.exclude_domains.as_deref(),
+    },
+  );
+
+  let mut response = if has_core_sources {
+    let include_domains = match request.include_domains.as_deref() {
+      Some(domains) if !domains.is_empty() => domains.to_vec(),
+      _ => site_hostnames(&operator_plan.operators.sites),
+    };
+    let mut exclude_domains: Vec<String> = request.exclude_domains.clone().unwrap_or_default();
+    exclude_domains.extend(
+      operator_plan
+        .operators
+        .excluded_sites
+        .iter()
+        .filter(|site| !site.contains('/'))
+        .cloned(),
+    );
+    // Relaxed queries ask for more results because the pipeline enforces
+    // inurl:/intitle: itself: Math.max(2 * limit, Math.min(5 * limit, 100)).
+    let num_results = if operator_plan.relaxed {
+      num_results_buffer.max(limit.saturating_mul(5).min(100))
+    } else {
+      num_results_buffer
+    };
+    search_dispatch(SearchQuery {
+      query: built.query.clone(),
+      num_results,
+      tbs: request.tbs.clone(),
+      filter: request.filter.clone(),
+      lang: Some(request.lang.clone()),
+      country: request.country.clone(),
+      location: request.location.clone(),
+      safe: request.safe,
+      timeout: request.timeout,
+      include_domains,
+      exclude_domains,
+    })
+    .await
+  } else {
+    SearchResponse::default()
+  };
+
+  response.web = keep_operator_matches(response.web.take(), &operator_plan);
+  response.news = keep_operator_matches(response.news.take(), &operator_plan);
+  response.images = keep_operator_matches(response.images.take(), &operator_plan);
+
+  // Category stamping from execute.ts: web results always resolve, news
+  // results only with a URL.
+  if let Some(web) = response.web.as_mut()
+    && !web.is_empty()
+  {
+    for result in web.iter_mut() {
+      if result.category.is_none() {
+        result.category = get_category_from_url(&result.url, &built.category_map);
+      }
+    }
+  }
+  if let Some(news) = response.news.as_mut()
+    && !news.is_empty()
+  {
+    for result in news.iter_mut() {
+      if result.category.is_none() {
+        result.category = result
+          .url
+          .as_deref()
+          .filter(|url| !url.is_empty())
+          .and_then(|url| get_category_from_url(url, &built.category_map));
+      }
+    }
+  }
+
+  let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+  truncate_group(&mut response.web, limit);
+  truncate_group(&mut response.news, limit);
+  truncate_group(&mut response.images, limit);
+
+  response
+}
+
+/// Ports `keepOperatorMatches`: keep only results matching the query's
+/// operators and, when anything was dropped, renumber positions 1-indexed.
+/// When nothing drops, the original array is returned untouched (positions
+/// stay unset for a backend that never set them).
+fn keep_operator_matches<T: OperatorMatch>(
+  results: Option<Vec<T>>,
+  plan: &OperatorPlan,
+) -> Option<Vec<T>> {
+  let results = results?;
+  let kept: Vec<T> = results
+    .iter()
+    .filter(|result| matches_query_operators(result.operator_url(), result.operator_title(), plan))
+    .cloned()
+    .collect();
+  if kept.len() == results.len() {
+    return Some(results);
+  }
+  Some(
+    kept
+      .into_iter()
+      .enumerate()
+      .map(|(index, result)| {
+        result.with_position(u32::try_from(index).ok().and_then(|i| i.checked_add(1)))
+      })
+      .collect(),
+  )
+}
+
+fn truncate_group<T>(group: &mut Option<Vec<T>>, limit: usize) {
+  if let Some(items) = group
+    && items.len() > limit
+  {
+    items.truncate(limit);
+  }
+}
+
+/// Read access to the fields `matchesQueryOperators` reads (`{url, title}`),
+/// plus position mutation for the renumbering in `keepOperatorMatches`.
+trait OperatorMatch: Clone {
+  fn operator_url(&self) -> Option<&str>;
+  fn operator_title(&self) -> Option<&str>;
+  fn with_position(self, position: Option<u32>) -> Self;
+}
+
+impl OperatorMatch for WebSearchResult {
+  fn operator_url(&self) -> Option<&str> {
+    Some(self.url.as_str())
+  }
+
+  fn operator_title(&self) -> Option<&str> {
+    Some(self.title.as_str())
+  }
+
+  fn with_position(mut self, position: Option<u32>) -> Self {
+    self.position = position;
+    self
+  }
+}
+
+impl OperatorMatch for NewsSearchResult {
+  fn operator_url(&self) -> Option<&str> {
+    self.url.as_deref()
+  }
+
+  fn operator_title(&self) -> Option<&str> {
+    self.title.as_deref()
+  }
+
+  fn with_position(mut self, position: Option<u32>) -> Self {
+    self.position = position;
+    self
+  }
+}
+
+impl OperatorMatch for ImageSearchResult {
+  fn operator_url(&self) -> Option<&str> {
+    self.url.as_deref()
+  }
+
+  fn operator_title(&self) -> Option<&str> {
+    self.title.as_deref()
+  }
+
+  fn with_position(mut self, position: Option<u32>) -> Self {
+    self.position = position;
+    self
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // Cases ported from search/execute.test.ts and search/v2/index.test.ts.
+  // The backend closure stands in for the provider dispatch exactly the way
+  // the original's tests mock search(); no network is involved.
+
+  fn web_result(url: &str) -> WebSearchResult {
+    WebSearchResult::new(url.to_string(), "Result".to_string(), String::new())
+  }
+
+  fn news_result(url: &str, title: &str) -> NewsSearchResult {
+    NewsSearchResult {
+      url: Some(url.to_string()),
+      title: Some(title.to_string()),
+      snippet: Some(String::new()),
+      ..NewsSearchResult::default()
+    }
+  }
+
+  fn image_result(url: &str, title: &str) -> ImageSearchResult {
+    ImageSearchResult {
+      url: Some(url.to_string()),
+      title: Some(title.to_string()),
+      ..ImageSearchResult::default()
+    }
+  }
+
+  fn relaxed_query_request() -> SearchRequest {
+    SearchRequest {
+      query: "inurl:earnings Contoso site:finance.example".to_string(),
+      ..SearchRequest::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn relaxed_queries_send_plain_terms_and_enforce_inurl_on_results() {
+    let response = execute_search(&relaxed_query_request(), |query: SearchQuery| async move {
+      assert_eq!(query.query, "earnings Contoso site:finance.example");
+      assert_eq!(query.include_domains, vec!["finance.example".to_string()]);
+      assert_eq!(query.num_results, 50);
+      SearchResponse::with_web(vec![
+        web_result(
+          "https://www.finance.example/2026/07/29/contoso-ctso-q4-earnings-report-2026.html",
+        ),
+        web_result("https://www.finance.example/quotes/CTSO"),
+        web_result("https://www.stocks.example/stocks/xnas/ctso/earnings"),
+        web_result(
+          "https://www.finance.example/2026/04/29/contoso-ctso-q3-earnings-report-2026.html",
+        ),
+      ])
+    })
+    .await;
+    assert_eq!(
+      response.web,
+      Some(vec![
+        WebSearchResult {
+          position: Some(1),
+          ..web_result(
+            "https://www.finance.example/2026/07/29/contoso-ctso-q4-earnings-report-2026.html"
+          )
+        },
+        WebSearchResult {
+          position: Some(2),
+          ..web_result(
+            "https://www.finance.example/2026/04/29/contoso-ctso-q3-earnings-report-2026.html"
+          )
+        },
+      ])
+    );
+  }
+
+  #[tokio::test]
+  async fn leaves_an_empty_web_array_when_operators_filter_everything_out() {
+    let response = execute_search(&relaxed_query_request(), |_query: SearchQuery| async move {
+      SearchResponse::with_web(vec![web_result("https://www.finance.example/quotes/CTSO")])
+    })
+    .await;
+    assert_eq!(response.web, Some(Vec::new()));
+  }
+
+  #[tokio::test]
+  async fn applies_intitle_and_site_to_news_results() {
+    let request = SearchRequest {
+      query: "\"Acme\" intitle:Acme site:news.example".to_string(),
+      tbs: Some("qdr:w".to_string()),
+      sources: vec![SearchSource::News {
+        tbs: None,
+        lang: None,
+        country: None,
+        location: None,
+      }],
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |query: SearchQuery| async move {
+      assert_eq!(query.query, "\"Acme\" Acme site:news.example");
+      assert_eq!(query.include_domains, vec!["news.example".to_string()]);
+      assert_eq!(query.tbs, Some("qdr:w".to_string()));
+      SearchResponse {
+        news: Some(vec![
+          news_result(
+            "https://www.news.example/aktuell/wirtschaft/a.html",
+            "Acme: Quarterly results - News",
+          ),
+          news_result(
+            "https://www.forum.example/r/insurance/comments/1/acme/",
+            "Acme denied claim",
+          ),
+          news_result(
+            "https://www.news.example/agenturmeldungen/dpa/b.html",
+            "Local team wins again - News",
+          ),
+        ]),
+        ..SearchResponse::default()
+      }
+    })
+    .await;
+    let urls = response
+      .news
+      .map(|items| {
+        items
+          .into_iter()
+          .filter_map(|item| item.url)
+          .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+    assert_eq!(
+      urls,
+      vec!["https://www.news.example/aktuell/wirtschaft/a.html".to_string()]
+    );
+  }
+
+  #[tokio::test]
+  async fn enforces_site_alone_on_news_results() {
+    let request = SearchRequest {
+      query: "Acme site:news.example".to_string(),
+      sources: vec![SearchSource::News {
+        tbs: None,
+        lang: None,
+        country: None,
+        location: None,
+      }],
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |query: SearchQuery| async move {
+      assert_eq!(query.query, "Acme site:news.example");
+      SearchResponse {
+        news: Some(vec![
+          news_result("https://www.news.example/aktuell/a.html", "A"),
+          news_result("https://www.acmecare.example/en/blog.html", "B"),
+        ]),
+        ..SearchResponse::default()
+      }
+    })
+    .await;
+    let urls = response
+      .news
+      .map(|items| {
+        items
+          .into_iter()
+          .filter_map(|item| item.url)
+          .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+    assert_eq!(
+      urls,
+      vec!["https://www.news.example/aktuell/a.html".to_string()]
+    );
+  }
+
+  #[tokio::test]
+  async fn enforces_site_on_image_results() {
+    let request = SearchRequest {
+      query: "Acme site:news.example".to_string(),
+      sources: vec![SearchSource::Images],
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |_query: SearchQuery| async move {
+      SearchResponse {
+        images: Some(vec![
+          image_result("https://www.news.example/a.html", "A"),
+          image_result("https://other.example/b.html", "B"),
+        ]),
+        ..SearchResponse::default()
+      }
+    })
+    .await;
+    let kept = response.images.unwrap_or_default();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+      kept.first().and_then(|item| item.url.as_deref()),
+      Some("https://www.news.example/a.html")
+    );
+    assert_eq!(kept.first().and_then(|item| item.position), Some(1));
+  }
+
+  #[tokio::test]
+  async fn passes_results_through_without_touching_positions() {
+    let request = SearchRequest {
+      query: "firecrawl".to_string(),
+      ..SearchRequest::default()
+    };
+    let web = vec![
+      web_result("https://example.com/"),
+      web_result("https://firecrawl.dev/"),
+    ];
+    let response = execute_search(&request, |_query: SearchQuery| {
+      let results = web.clone();
+      async move { SearchResponse::with_web(results) }
+    })
+    .await;
+    assert_eq!(response.web, Some(web));
+  }
+
+  #[tokio::test]
+  async fn skips_the_search_backend_without_core_sources() {
+    let request = SearchRequest {
+      query: "firecrawl".to_string(),
+      sources: Vec::new(),
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |_query: SearchQuery| async move {
+      SearchResponse::with_web(vec![web_result("https://example.com/")])
+    })
+    .await;
+    assert_eq!(response, SearchResponse::default());
+  }
+
+  #[tokio::test]
+  async fn stamps_categories_from_the_requested_pdf_category() -> Result<(), serde_json::Error> {
+    let request: SearchRequest =
+      serde_json::from_str(r#"{"query": "manual", "categories": ["pdf"]}"#)?;
+    let response = execute_search(&request, |_query: SearchQuery| async move {
+      SearchResponse::with_web(vec![
+        web_result("https://example.com/paper.pdf"),
+        web_result("https://example.com/page"),
+      ])
+    })
+    .await;
+    let web = response.web.unwrap_or_default();
+    assert_eq!(
+      web.first().and_then(|result| result.category.as_deref()),
+      Some("pdf")
+    );
+    assert_eq!(
+      web.get(1).and_then(|result| result.category.as_deref()),
+      None
+    );
+    // The GitHub category is hardcoded in getCategoryFromUrl.
+    assert_eq!(
+      get_category_from_url("https://github.com/x/y", &query::CategoryMap::new()),
+      Some("github".to_string())
+    );
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn truncates_groups_to_the_request_limit() {
+    let request = SearchRequest {
+      query: "firecrawl".to_string(),
+      limit: 1,
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |_query: SearchQuery| async move {
+      SearchResponse::with_web(vec![
+        web_result("https://example.com/"),
+        web_result("https://firecrawl.dev/"),
+      ])
+    })
+    .await;
+    let web = response.web.unwrap_or_default();
+    assert_eq!(web.len(), 1);
+    assert_eq!(
+      web.first().map(|result| result.url.as_str()),
+      Some("https://example.com/")
+    );
+  }
+
+  /// A fully-populated query for provider tests.
+  fn plain_query() -> SearchQuery {
+    SearchQuery {
+      query: "firecrawl".to_string(),
+      num_results: 5,
+      tbs: None,
+      filter: None,
+      lang: Some("en".to_string()),
+      country: Some("us".to_string()),
+      location: None,
+      safe: None,
+      timeout: 5_000,
+      include_domains: Vec::new(),
+      exclude_domains: Vec::new(),
+    }
+  }
+
+  #[tokio::test]
+  async fn searxng_is_skipped_without_an_endpoint_like_providers_ts() {
+    // `enabled: () => Boolean(config.SEARXNG_ENDPOINT)`: the provider
+    // returns null — the dispatcher's signal to keep trying.
+    let mut config = Config::from_env();
+    config.searxng_endpoint = None;
+    let query = plain_query();
+    assert!(searxng_provider(&config, &query).await.is_none());
+  }
+
+  #[test]
+  fn domain_filters_apply_to_provider_results() {
+    // filterWebByDomains from search/providers.ts.
+    let query = SearchQuery {
+      include_domains: vec!["example.com".to_string()],
+      exclude_domains: vec!["blocked.example".to_string()],
+      ..plain_query()
+    };
+    let web = filter_web_by_domains(
+      vec![
+        web_result("https://example.com/"),
+        web_result("https://firecrawl.dev/"),
+        web_result("https://blocked.example/"),
+      ],
+      &query,
+    );
+    assert_eq!(web.len(), 1);
+    assert_eq!(
+      web.first().map(|result| result.url.as_str()),
+      Some("https://example.com/")
+    );
+  }
+
+  #[tokio::test]
+  async fn the_query_carries_the_request_timeout() {
+    // The SearchQuery handed to providers carries `timeout`, which
+    // providers.ts forwards to ddgSearch.
+    let request = SearchRequest {
+      query: "firecrawl".to_string(),
+      timeout: 7_500,
+      ..SearchRequest::default()
+    };
+    let response = execute_search(&request, |query: SearchQuery| async move {
+      assert_eq!(query.timeout, 7_500);
+      SearchResponse::default()
+    })
+    .await;
+    assert_eq!(response, SearchResponse::default());
+  }
+}

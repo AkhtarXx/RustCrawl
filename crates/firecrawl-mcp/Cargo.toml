@@ -1,0 +1,41 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-mcp"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+# Port of the npm `firecrawl-mcp` server (firecrawl/firecrawl-mcp-server):
+# a stdio MCP server whose five `firecrawl_*` tools proxy the Firecrawl v2
+# HTTP API, the way `firecrawl-local mcp` wraps it (apps/local/README.md).
+
+[features]
+# The workspace tracing-subscriber is built default-off; main.rs needs the
+# std + fmt + env-filter layers to log to stderr (stdout carries the MCP
+# protocol). Same forwarding pattern as firecrawl-core's `telemetry` feature.
+default = [
+  "tracing-subscriber/env-filter",
+  "tracing-subscriber/fmt",
+  "tracing-subscriber/std",
+]
+
+[dependencies]
+firecrawl-types = { path = "../firecrawl-types" }
+reqwest = { workspace = true }
+rmcp = { workspace = true, features = ["schemars"] }
+schemars = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[bin]]
+name = "firecrawl-mcp"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-llm"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[dependencies]
+firecrawl-types = { path = "../firecrawl-types" }
+futures.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

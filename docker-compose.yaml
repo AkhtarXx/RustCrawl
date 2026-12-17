@@ -1,0 +1,204 @@
+name: firecrawl
+
+x-common-service: &common-service
+  # Built once for both the api and worker services; they share this image.
+  # If you do not want compose to build the image, pre-build it yourself
+  # (docker build -t firecrawl-rs:local .) and comment out the build: statement.
+  build:
+    context: .
+    args:
+      OCR_PACKAGES: ${OCR_PACKAGES:-}
+  image: firecrawl-rs:local
+  restart: unless-stopped
+
+  ulimits:
+    nofile:
+      soft: 65535
+      hard: 65535
+  networks:
+    - backend
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+      compress: "true"
+
+x-common-env: &common-env
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  REDIS_RATE_LIMIT_URL: ${REDIS_RATE_LIMIT_URL:-${REDIS_URL:-redis://redis:6379}}
+  PLAYWRIGHT_MICROSERVICE_URL: ${PLAYWRIGHT_MICROSERVICE_URL:-http://playwright-service:3000/scrape}
+  NUM_WORKERS_PER_QUEUE: ${NUM_WORKERS_PER_QUEUE:-8}
+  CRAWL_CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-10}
+  MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-5}
+  BROWSER_POOL_SIZE: ${BROWSER_POOL_SIZE:-5}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  MODEL_NAME: ${MODEL_NAME:-}
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+  BULL_AUTH_KEY: ${BULL_AUTH_KEY:-}
+  TEST_API_KEY: ${TEST_API_KEY:-}
+  SELF_HOSTED_WEBHOOK_URL: ${SELF_HOSTED_WEBHOOK_URL:-}
+  SELF_HOSTED_WEBHOOK_HMAC_SECRET: ${SELF_HOSTED_WEBHOOK_HMAC_SECRET:-}
+  ALLOW_LOCAL_WEBHOOKS: ${ALLOW_LOCAL_WEBHOOKS:-}
+  BULL_AUTH_KEY_PREVIOUS: ${BULL_AUTH_KEY_PREVIOUS:-}
+  FORCED_ENGINE_DOMAINS: ${FORCED_ENGINE_DOMAINS:-}
+  WIKIPEDIA_ENTERPRISE_USERNAME: ${WIKIPEDIA_ENTERPRISE_USERNAME:-}
+  WIKIPEDIA_ENTERPRISE_PASSWORD: ${WIKIPEDIA_ENTERPRISE_PASSWORD:-}
+  RESTRICTED_COUNTRIES: ${RESTRICTED_COUNTRIES:-}
+  EXPRESS_TRUST_PROXY: ${EXPRESS_TRUST_PROXY:-}
+  OCR_LANGUAGES: ${OCR_LANGUAGES:-}
+  PARSE_UPLOAD_STORAGE_DRIVER: ${PARSE_UPLOAD_STORAGE_DRIVER:-}
+  PARSE_UPLOAD_REF_SECRET: ${PARSE_UPLOAD_REF_SECRET:-}
+  PARSE_UPLOAD_PUBLIC_BASE_URL: ${PARSE_UPLOAD_PUBLIC_BASE_URL:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
+  LOGGING_LEVEL: ${LOGGING_LEVEL:-}
+  PROXY_SERVER: ${PROXY_SERVER:-}
+  PROXY_USERNAME: ${PROXY_USERNAME:-}
+  PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+  SEARXNG_ENDPOINT: ${SEARXNG_ENDPOINT:-}
+  SEARXNG_ENGINES: ${SEARXNG_ENGINES:-}
+  SEARXNG_CATEGORIES: ${SEARXNG_CATEGORIES:-}
+
+services:
+  playwright-service:
+    # The Rust browser service. Upstream's ghcr.io/firecrawl/playwright-service
+    # speaks the same protocol and can stand in for it.
+    build:
+      context: .
+      target: browser
+    image: firecrawl-rs-browser:local
+    # Reaps the helper processes Chromium leaves behind
+    init: true
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      PROXY_SERVER: ${PROXY_SERVER:-}
+      PROXY_USERNAME: ${PROXY_USERNAME:-}
+      PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+      ALLOW_LOCAL_WEBHOOKS: ${ALLOW_LOCAL_WEBHOOKS:-}
+      BLOCK_MEDIA: ${BLOCK_MEDIA:-}
+      # How many pages may be open at once
+      MAX_CONCURRENT_PAGES: ${CRAWL_CONCURRENT_REQUESTS:-10}
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Resource limits for Docker Compose (not Swarm)
+    cpus: 2.0
+    mem_limit: 4G
+    memswap_limit: 4G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+
+  api:
+    <<: *common-service
+    environment:
+      <<: *common-env
+      HOST: "0.0.0.0"
+      PORT: ${INTERNAL_PORT:-3002}
+      ENV: local
+    depends_on:
+      redis:
+        condition: service_healthy
+      playwright-service:
+        condition: service_started
+    ports:
+      - "${PORT:-3002}:${INTERNAL_PORT:-3002}"
+    command: ["/usr/local/bin/firecrawl-api"]
+    # Resource limits for Docker Compose (not Swarm)
+    # Increase if you have more CPU cores/RAM available
+    cpus: 4.0
+    mem_limit: 8G
+    memswap_limit: 8G
+
+  # Upstream runs its workers inside the api container (harness --start-docker);
+  # this port ships a dedicated firecrawl-worker binary, so workers get their
+  # own service from the same image.
+  worker:
+    <<: *common-service
+    environment:
+      <<: *common-env
+      # Liveness endpoint of the worker process; not published to the host
+      WORKER_PORT: ${WORKER_PORT:-3005}
+    depends_on:
+      redis:
+        condition: service_healthy
+      playwright-service:
+        condition: service_started
+    command: ["/usr/local/bin/firecrawl-worker"]
+    # Resource limits for Docker Compose (not Swarm)
+    cpus: 4.0
+    mem_limit: 8G
+    memswap_limit: 8G
+
+  # The queue runs on Redis via BullMQ in this port, so Redis is the only
+  # stateful dependency.
+  redis:
+    # NOTE: If you want to use Valkey (open source) instead of Redis (source available),
+    # uncomment the Valkey statement and comment out the Redis statement.
+    # Using Valkey with Firecrawl is untested and not guaranteed to work. Use with caution.
+    image: redis:alpine
+    # image: valkey/valkey:alpine
+
+    networks:
+      - backend
+    command: redis-server --bind 0.0.0.0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+        compress: "true"
+
+  # The Rust port runs the job queue on Redis (BullMQ), so PostgreSQL is NOT
+  # required. Kept commented for parity with upstream compose in case a storage
+  # layer that needs Postgres lands later.
+  # nuq-postgres:
+  #   # NOTE: If you don't want to build the image locally,
+  #   # comment out the build: statement and uncomment the image: statement
+  #   # image: ghcr.io/firecrawl/nuq-postgres:latest
+  #   build: ../firecrawl-original/apps/nuq-postgres
+  #   environment:
+  #     POSTGRES_USER: ${POSTGRES_USER:-postgres}
+  #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+  #     POSTGRES_DB: ${POSTGRES_DB:-postgres}
+  #   healthcheck:
+  #     test:
+  #       [
+  #         "CMD-SHELL",
+  #         "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-postgres}",
+  #       ]
+  #     interval: 5s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 5s
+  #   networks:
+  #     - backend
+  #   logging:
+  #     driver: "json-file"
+  #     options:
+  #       max-size: "10m"
+  #       max-file: "3"
+  #       compress: "true"
+
+networks:
+  backend:
+    driver: bridge

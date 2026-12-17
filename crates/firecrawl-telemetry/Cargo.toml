@@ -1,0 +1,42 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-telemetry"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[dependencies]
+firecrawl-core = { path = "../firecrawl-core", features = ["telemetry"] }
+firecrawl-types = { path = "../firecrawl-types" }
+
+# The workspace pins opentelemetry 0.33 with `trace` features only; this crate
+# additionally needs the logs API/export paths (crate-local feature additions,
+# same versions as the workspace pins).
+opentelemetry = { workspace = true, features = ["logs"] }
+opentelemetry-otlp = { workspace = true, features = ["logs"] }
+opentelemetry_sdk = { workspace = true, features = ["logs"] }
+
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber = { workspace = true, features = [
+  "env-filter",
+  "fmt",
+  "registry",
+] }
+
+[dev-dependencies]
+# In-memory OTel exporters for the span/log emission tests
+# (`opentelemetry_sdk::trace::InMemorySpanExporter` etc. need `testing`).
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+futures.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

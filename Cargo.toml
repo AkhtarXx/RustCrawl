@@ -1,0 +1,121 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+authors = ["Firecrawl Rust contributors"]
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+repository = "https://github.com/firecrawl/firecrawl"
+version = "0.1.0"
+
+[workspace.dependencies]
+# --- core (vendored) ---------------------------------------------------------
+anydoc = "0.2.5"
+pdf-inspector = "1.21.0"
+psl = "2.1.140"
+roxmltree = "0.20.0"
+texting_robots = "0.2.2"
+# Transitive dep of pdf-inspector. Pinned because tinyvec 1.13.0 fails to
+# compile (https://github.com/Lokathor/tinyvec/issues/225).
+tinyvec = ">=1.12, <1.13"
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
+
+# --- shared ------------------------------------------------------------------
+kuchikiki = "0.8.9-speedreader"
+regex = "1.11.2"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
+thiserror = "2"
+tracing = "0.1"
+url = "2.5.9"
+
+# --- async runtime / HTTP ----------------------------------------------------
+tokio = "1.48.0"
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
+  "http2",
+  "gzip",
+  "brotli",
+  "zstd",
+  "deflate",
+  "charset",
+  "json",
+  "stream",
+  "cookies",
+  "query",
+] }
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+  "query",
+] }
+futures = "0.3"
+bytes = "1"
+
+# --- content processing ------------------------------------------------------
+htmd = "0.7"
+encoding_rs = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+
+# --- telemetry ---------------------------------------------------------------
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "registry",
+] }
+opentelemetry = { version = "0.33.1", default-features = false, features = [
+  "trace",
+] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
+  "trace",
+  "http-proto",
+  "reqwest-blocking-client",
+] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
+  "trace",
+] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+rustls = { version = "0.23", default-features = false, features = [
+  "aws-lc-rs",
+  "prefer-post-quantum",
+  "std",
+  "tls12",
+] }
+rayon = "1.12.0"
+
+# --- interfaces --------------------------------------------------------------
+clap = { version = "4", features = ["derive", "env"] }
+rmcp = { version = "3.13", features = ["server", "transport-io"] }
+tower = { version = "0.5", features = ["limit", "buffer"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+
+# --- queue / redis -----------------------------------------------------------
+# Published as `bullmq-official`, imported as `bullmq` — same Lua scripts and
+# Redis data structures as the Node.js BullMQ the original API used.
+bullmq = { package = "bullmq-official", version = "1.5" }
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
+
+# --- internal crates ----------------------------------------------------------
+firecrawl-core = { path = "crates/firecrawl-core" }
+firecrawl-types = { path = "crates/firecrawl-types" }
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+large_futures = "warn"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+lto = true
+strip = "debuginfo"

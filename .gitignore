@@ -1,0 +1,36 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Cargo.lock is intentionally NOT ignored: this workspace ships binaries
+# (firecrawl-api, firecrawl-worker, firecrawl-cli, firecrawl-mcp) and the
+# Docker image builds with `cargo build --locked`, so the lockfile is
+# committed.
+
+# Environment files may contain secrets; the example file stays tracked
+.env
+.env.*
+!.env.example
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Generated audit output and local infrastructure tooling
+__pycache__/
+/results.json
+/OVERNIGHT-REPORT.md
+/CONVENTIONS.md
+/Dockerfile.local
+/scripts/colab-build.ipynb
+/scripts/colab-build.ipynb.txt
+/scripts/fast-rebuild.sh
+/scripts/fcorig-override.yaml
+/scripts/morning-push.ps1
+/scripts/parity-test.ps1
+/scripts/run-local.ps1
+/scripts/smoke-test.ps1
+/scripts/parity/compare.py
+/scripts/parity/e2e.sh

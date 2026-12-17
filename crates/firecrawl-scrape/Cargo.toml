@@ -1,0 +1,36 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-scrape"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[dependencies]
+firecrawl-core.workspace = true
+firecrawl-llm = { path = "../firecrawl-llm" }
+firecrawl-types.workspace = true
+
+base64.workspace = true
+bytes.workspace = true
+chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"] }
+encoding_rs.workspace = true
+futures.workspace = true
+htmd.workspace = true
+psl.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+texting_robots.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "net", "fs", "io-util", "process", "sync"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

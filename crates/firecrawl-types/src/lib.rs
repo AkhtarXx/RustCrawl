@@ -1,0 +1,18 @@
+//! Shared types for the Firecrawl Rust port: configuration, the scrape error
+//! taxonomy, request/response shapes and URL handling.
+//!
+//! Ports `apps/api/src/config.ts`, `lib/error.ts`,
+//! `scraper/scrapeURL/error.ts` and `controllers/v2/types.ts`.
+
+pub mod config;
+pub mod document;
+pub mod error;
+pub mod jsnum;
+pub mod net;
+pub mod options;
+pub mod url;
+
+pub use config::Config;
+pub use document::{Document, DocumentMetadata, ProxyUsed};
+pub use error::{ErrorCode, ScrapeFailure};
+pub use options::ScrapeOptions;

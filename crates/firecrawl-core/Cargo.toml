@@ -1,0 +1,67 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-core"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+# Vendored from firecrawl/firecrawl apps/api/native/crates/firecrawl-core with
+# the Node (NAPI) boundary and TypeScript-binding layers removed: this port
+# calls the same cleaning/parsing code directly from Rust.
+
+[features]
+default = []
+telemetry = [
+  "dep:opentelemetry",
+  "dep:opentelemetry-otlp",
+  "dep:opentelemetry_sdk",
+  "dep:rayon",
+  "dep:reqwest",
+  "dep:rustls",
+  "dep:tokio",
+  "dep:tracing-opentelemetry",
+  "dep:tracing-subscriber",
+  "tokio/rt",
+  "tracing-subscriber/env-filter",
+  "tracing-subscriber/fmt",
+]
+
+[dependencies]
+anydoc.workspace = true
+kuchikiki.workspace = true
+pdf-inspector.workspace = true
+psl.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+texting_robots.workspace = true
+tinyvec.workspace = true
+tracing.workspace = true
+url.workspace = true
+zip.workspace = true
+
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Property-based tests of the telemetry module (`telemetry/properties.rs`).
+# The package name is `hegeltest`; the library it provides is `hegel`.
+# The `serde_json` feature enables the `hegel::extras::serde_json` generator.
+hegeltest = { version = "0.54.6", features = ["serde_json"] }
+# InMemorySpanExporter for the telemetry tests needs the `testing` feature.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

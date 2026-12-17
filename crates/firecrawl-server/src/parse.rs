@@ -1,0 +1,2319 @@
+//! The `/v2/parse` endpoint family, ported from
+//! `apps/api/src/controllers/v2/parse.ts` (`parseController`,
+//! `parseMultipartPayloadMiddleware`, `detectUploadedFileKind`,
+//! `getSupportedParseFileTypes`, `getSyntheticFilename`,
+//! `getParseForceEngine`, `getUnsupportedParseOptionError`),
+//! `apps/api/src/controllers/v2/parse-formats.ts` +
+//! `apps/api/src/lib/parse-formats.ts` (+ the tables of
+//! `lib/document-formats.ts` and `lib/image-formats.ts`),
+//! `apps/api/src/controllers/v2/parse-upload.ts` (the `local` storage
+//! driver from `service/defaults.ts`'s `memoryUploads`, the `uploadRef`
+//! HMAC scheme, the unparsed-upload Redis quota), `apps/api/src/lib/parseApi.ts`
+//! (`parseApi`), and the parse-payload middleware of
+//! `apps/api/src/routes/v2.ts` (`parseUploadMiddleware`,
+//! `parsePayloadMiddleware`, the 50 MB multer cap).
+//!
+//! Self-host scope: image OCR has no engine in this port (the scrape crate
+//! registers no image-capable engine, matching a deployment without
+//! FirePDF), so `isImageOcrEnabled()` is the constant [`IMAGE_OCR_ENABLED`]
+//! and image uploads answer the original's unsupported-file response. The
+//! GCS storage driver is cloud-only: `PARSE_UPLOAD_STORAGE_DRIVER=gcs`
+//! disables the staged-upload routes with the storage guard's 404.
+//!
+//! Billing, agent interop, cost tracking, spans and the team concurrency
+//! semaphore of the original parse flow are hosted-service concerns;
+//! self-host runs the unmetered defaults (`unmeteredBilling`,
+//! `noLimits`), so the port proceeds straight to the scrape pipeline with
+//! `internal.is_parse = true` and `internal.uploaded_file` set.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use axum::extract::multipart::{Multipart, MultipartError};
+use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Json;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use firecrawl_scrape::internal::{InternalOptions, UploadedFile, UploadedFileKind};
+use firecrawl_scrape::meta::Engine;
+use firecrawl_types::document::True;
+use firecrawl_types::options::{Format, ScrapeOptions};
+use firecrawl_types::{Config, Document};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::Sha256;
+use uuid::Uuid;
+
+use crate::country::{ClientIp, check_country};
+use crate::middleware::{ApiError, AppJson, constant_time_eq, error_contact, main_redis};
+use crate::responses::{
+  ParseFormat, ParseFormatsData, ParseFormatsResponse, ParseUploadStoredResponse,
+  ParseUploadUrlData, ParseUploadUrlResponse, ScrapeResponse,
+};
+use crate::state::{AppState, TEAM_ID};
+
+/// `PARSE_UPLOAD_MAX_BYTES` from `controllers/v2/parse-upload.ts`.
+pub const PARSE_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// `PARSE_UPLOAD_TTL_MS`: staged uploads expire after ten minutes.
+const PARSE_UPLOAD_TTL_MS: i64 = 10 * 60 * 1000;
+/// `PARSE_UPLOAD_UNPARSED_LIMIT`: outstanding un-parsed uploads per team.
+const PARSE_UPLOAD_UNPARSED_LIMIT: i64 = 10;
+/// `PARSE_UPLOAD_UNPARSED_WINDOW_MS`: the quota's rolling window (24h).
+const PARSE_UPLOAD_UNPARSED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// `PARSE_UPLOAD_UNPARSED_TTL_SECONDS`: the Redis key's expiry (25h).
+const PARSE_UPLOAD_UNPARSED_TTL_SECONDS: i64 = 25 * 60 * 60;
+
+/// `isImageOcrEnabled()` from `lib/image-ocr-gate.ts`: true only where an
+/// enabled non-cache engine with the image capability is registered. This
+/// port has no image engine, so image OCR — and therefore the image branch
+/// of [`detect_uploaded_file_kind`] — is always off.
+pub const IMAGE_OCR_ENABLED: bool = false;
+
+/// `PDF_EXTENSIONS` / `PDF_CONTENT_TYPES` from `lib/parse-formats.ts`.
+const PDF_EXTENSIONS: [&str; 1] = [".pdf"];
+const PDF_CONTENT_TYPES: [&str; 1] = ["application/pdf"];
+/// `HTML_EXTENSIONS` / `HTML_CONTENT_TYPES` from `lib/parse-formats.ts`.
+const HTML_EXTENSIONS: [&str; 3] = [".html", ".htm", ".xhtml"];
+const HTML_CONTENT_TYPES: [&str; 2] = ["text/html", "application/xhtml+xml"];
+
+/// `DOCUMENT_CONTENT_TYPE_TO_EXTENSION` from `lib/document-formats.ts`.
+/// PDF is intentionally absent — it has its own engine.
+const DOCUMENT_CONTENT_TYPE_TO_EXTENSION: &[(&str, &str)] = &[
+  (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".docx",
+  ),
+  ("application/vnd.ms-word.document.macroenabled.12", ".docm"),
+  ("application/msword", ".doc"),
+  (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xlsx",
+  ),
+  ("application/vnd.ms-excel", ".xls"),
+  ("application/vnd.ms-excel.sheet.macroenabled.12", ".xlsm"),
+  (
+    "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+    ".xlsb",
+  ),
+  (
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".pptx",
+  ),
+  ("application/vnd.ms-powerpoint", ".ppt"),
+  (
+    "application/vnd.ms-powerpoint.presentation.macroenabled.12",
+    ".pptm",
+  ),
+  ("application/vnd.oasis.opendocument.text", ".odt"),
+  ("application/vnd.oasis.opendocument.spreadsheet", ".ods"),
+  ("application/vnd.oasis.opendocument.presentation", ".odp"),
+  ("application/rtf", ".rtf"),
+  ("text/rtf", ".rtf"),
+  ("application/epub+zip", ".epub"),
+  ("text/csv", ".csv"),
+];
+
+/// `IMAGE_CONTENT_TYPE_TO_EXTENSION` from `lib/image-formats.ts`.
+const IMAGE_CONTENT_TYPE_TO_EXTENSION: &[(&str, &str)] = &[
+  ("image/png", ".png"),
+  ("image/jpeg", ".jpg"),
+  ("image/jpg", ".jpg"),
+  ("image/pjpeg", ".jpg"),
+  ("image/tiff", ".tif"),
+  ("image/x-tiff", ".tif"),
+  ("image/gif", ".gif"),
+  ("image/bmp", ".bmp"),
+  ("image/x-ms-bmp", ".bmp"),
+  ("image/jp2", ".jp2"),
+  ("image/jpx", ".jp2"),
+  ("image/j2k", ".jp2"),
+  ("image/j2c", ".jp2"),
+  ("image/x-j2c", ".jp2"),
+  ("image/webp", ".webp"),
+  ("image/avif", ".avif"),
+];
+
+/// `IMAGE_EXTENSION_ALIASES` from `lib/image-formats.ts`.
+const IMAGE_EXTENSION_ALIASES: &[(&str, &str)] = &[
+  (".jpeg", ".jpg"),
+  (".tiff", ".tif"),
+  (".jpx", ".jp2"),
+  (".jpf", ".jp2"),
+  (".j2k", ".jp2"),
+  (".j2c", ".jp2"),
+];
+
+// ---------------------------------------------------------------------------
+// Small helpers shared with the original's controllers.
+// ---------------------------------------------------------------------------
+
+/// `new Date(ms).toISOString()` for millisecond timestamps.
+fn iso_ms(ms: i64) -> String {
+  chrono::DateTime::from_timestamp(
+    ms.div_euclid(1000),
+    u32::try_from(ms.rem_euclid(1000))
+      .unwrap_or(0)
+      .saturating_mul(1_000_000),
+  )
+  .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+  .unwrap_or_default()
+}
+
+fn now_ms() -> i64 {
+  chrono::Utc::now().timestamp_millis()
+}
+
+/// `path.extname` (POSIX): the extension of the final path segment with the
+/// leading dot, empty when there is none.
+fn extname(filename: &str) -> &str {
+  let base_start = filename
+    .rfind('/')
+    .map(|index| index.saturating_add(1))
+    .unwrap_or(0);
+  let base = filename.get(base_start..).unwrap_or_default();
+  match base.rfind('.') {
+    Some(0) | None => "",
+    Some(dot_index) => base.get(dot_index..).unwrap_or_default(),
+  }
+}
+
+/// `encodeURIComponent`: percent-encode every byte except the unreserved
+/// set and `!`, `*`, `'`, `(`, `)`.
+fn encode_uri_component(value: &str) -> String {
+  let mut encoded = String::new();
+  for byte in value.as_bytes() {
+    if byte.is_ascii_alphanumeric()
+      || matches!(
+        byte,
+        b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+      )
+    {
+      encoded.push(*byte as char);
+    } else {
+      encoded.push_str(&format!("%{byte:02X}"));
+    }
+  }
+  encoded
+}
+
+/// `mediaType` extraction: the content type before any `;` parameters.
+fn media_type(content_type: &str) -> &str {
+  content_type.split(';').next().unwrap_or_default().trim()
+}
+
+/// `documentExtensionFromContentType` over the local table.
+fn document_extension_for_content_type(content_type: &str) -> Option<&'static str> {
+  let media = media_type(content_type).to_ascii_lowercase();
+  DOCUMENT_CONTENT_TYPE_TO_EXTENSION
+    .iter()
+    .find(|(known, _)| *known == media)
+    .map(|(_, extension)| *extension)
+}
+
+/// `imageExtensionFromContentType` over the local table.
+fn image_extension_for_content_type(content_type: &str) -> Option<&'static str> {
+  let media = media_type(content_type).to_ascii_lowercase();
+  IMAGE_CONTENT_TYPE_TO_EXTENSION
+    .iter()
+    .find(|(known, _)| *known == media)
+    .map(|(_, extension)| *extension)
+}
+
+// ---------------------------------------------------------------------------
+// detectUploadedFileKind / getSupportedParseFileTypes / listParseFormats.
+// ---------------------------------------------------------------------------
+
+/// `detectUploadedFileKind` from `controllers/v2/parse.ts`: how a parse
+/// upload classifies, in the original's pdf → document → image → html
+/// precedence. `None` is the unsupported-file answer.
+pub fn detect_uploaded_file_kind(
+  filename: &str,
+  content_type: Option<&str>,
+  image_ocr_enabled: bool,
+) -> Option<UploadedFileKind> {
+  let filename = filename.to_ascii_lowercase();
+  let extension = extname(&filename);
+  let normalized_type = content_type.unwrap_or_default().to_ascii_lowercase();
+
+  let is_pdf = PDF_EXTENSIONS.contains(&extension)
+    || PDF_CONTENT_TYPES
+      .iter()
+      .any(|known| normalized_type == *known || normalized_type.starts_with(&format!("{known};")));
+
+  if is_pdf {
+    return Some(UploadedFileKind::Pdf);
+  }
+
+  let is_document = DOCUMENT_CONTENT_TYPE_TO_EXTENSION
+    .iter()
+    .any(|(_, mapped)| *mapped == extension)
+    || document_extension_for_content_type(&normalized_type).is_some();
+
+  if is_document {
+    return Some(UploadedFileKind::Document);
+  }
+
+  // Image uploads are OCR'd through FirePDF where the deployment has image
+  // OCR on (lib/image-ocr-gate.ts); otherwise they stay unsupported.
+  let is_image = image_ocr_enabled
+    && (IMAGE_EXTENSION_ALIASES
+      .iter()
+      .any(|(alias, _)| *alias == extension)
+      || IMAGE_CONTENT_TYPE_TO_EXTENSION
+        .iter()
+        .any(|(_, mapped)| *mapped == extension)
+      || image_extension_for_content_type(&normalized_type).is_some());
+
+  if is_image {
+    return Some(UploadedFileKind::Image);
+  }
+
+  let is_html = HTML_EXTENSIONS.contains(&extension)
+    || HTML_CONTENT_TYPES
+      .iter()
+      .any(|known| normalized_type.contains(known));
+
+  if is_html {
+    return Some(UploadedFileKind::Html);
+  }
+
+  None
+}
+
+/// `groupByExtension` from `lib/parse-formats.ts`: one entry per extension,
+/// first-occurrence order, mime types in table order, aliases appended to
+/// the canonical extension's entry.
+fn group_by_extension(
+  kind: &'static str,
+  available: bool,
+  table: &[(&str, &str)],
+  aliases: &[(&str, &str)],
+) -> Vec<ParseFormat> {
+  let mut formats: Vec<ParseFormat> = Vec::new();
+  for (mime_type, extension) in table {
+    match formats.iter_mut().find(|format| {
+      format
+        .extensions
+        .first()
+        .is_some_and(|first| first.as_str() == *extension)
+    }) {
+      Some(format) => format.mime_types.push(mime_type.to_string()),
+      None => formats.push(ParseFormat {
+        format: extension.strip_prefix('.').unwrap_or(extension).to_string(),
+        kind,
+        extensions: vec![extension.to_string()],
+        mime_types: vec![mime_type.to_string()],
+        available,
+      }),
+    }
+  }
+  for (alias, extension) in aliases {
+    if let Some(format) = formats.iter_mut().find(|format| {
+      format
+        .extensions
+        .first()
+        .is_some_and(|first| first.as_str() == *extension)
+    }) {
+      format.extensions.push(alias.to_string());
+    }
+  }
+  formats
+}
+
+/// `listParseFormats` from `lib/parse-formats.ts`: every upload type
+/// `/v2/parse` accepts, built from the same constants the classification
+/// validates against. Image formats are only `available` where image OCR
+/// is enabled.
+pub fn list_parse_formats(image_ocr_enabled: bool) -> Vec<ParseFormat> {
+  let mut formats = vec![
+    ParseFormat {
+      format: "html".to_string(),
+      kind: "document",
+      extensions: HTML_EXTENSIONS.iter().map(|ext| ext.to_string()).collect(),
+      mime_types: HTML_CONTENT_TYPES
+        .iter()
+        .map(|mime| mime.to_string())
+        .collect(),
+      available: true,
+    },
+    ParseFormat {
+      format: "pdf".to_string(),
+      kind: "document",
+      extensions: PDF_EXTENSIONS.iter().map(|ext| ext.to_string()).collect(),
+      mime_types: PDF_CONTENT_TYPES
+        .iter()
+        .map(|mime| mime.to_string())
+        .collect(),
+      available: true,
+    },
+  ];
+  formats.extend(group_by_extension(
+    "document",
+    true,
+    DOCUMENT_CONTENT_TYPE_TO_EXTENSION,
+    &[],
+  ));
+  formats.extend(group_by_extension(
+    "image",
+    image_ocr_enabled,
+    IMAGE_CONTENT_TYPE_TO_EXTENSION,
+    IMAGE_EXTENSION_ALIASES,
+  ));
+  formats
+}
+
+/// `getSupportedParseFileTypes` from `controllers/v2/parse.ts`: the
+/// available formats' extensions, comma-joined.
+pub fn get_supported_parse_file_types(image_ocr_enabled: bool) -> String {
+  list_parse_formats(image_ocr_enabled)
+    .iter()
+    .filter(|format| format.available)
+    .flat_map(|format| format.extensions.iter())
+    .cloned()
+    .collect::<Vec<String>>()
+    .join(", ")
+}
+
+/// `getSyntheticFilename` from `controllers/v2/parse.ts`: the upload's file
+/// name, with a kind-specific default extension when it carries none.
+fn get_synthetic_filename(file: &UploadedFile) -> String {
+  if !extname(&file.filename).is_empty() {
+    return file.filename.clone();
+  }
+  match file.kind {
+    UploadedFileKind::Pdf => format!("{}.pdf", file.filename),
+    UploadedFileKind::Document => format!("{}.docx", file.filename),
+    UploadedFileKind::Image => format!(
+      "{}{}",
+      file.filename,
+      image_extension_for_content_type(file.content_type.as_deref().unwrap_or(""))
+        .unwrap_or(".png")
+    ),
+    UploadedFileKind::Html => format!("{}.html", file.filename),
+  }
+}
+
+/// The synthetic URL parse jobs scrape instead of a real one:
+/// `https://parse.firecrawl.dev/uploads/<encoded filename>`.
+fn get_synthetic_url(file: &UploadedFile) -> String {
+  format!(
+    "https://parse.firecrawl.dev/uploads/{}",
+    encode_uri_component(&get_synthetic_filename(file))
+  )
+}
+
+/// `getUnsupportedParseOptionError` from `controllers/v2/parse.ts`. The
+/// proxy check is not re-implemented: the v2 request schema only accepts
+/// `auto` | `basic`, so the original's other-value guard cannot fire.
+fn get_unsupported_parse_option_error(options: &ScrapeOptions) -> Option<&'static str> {
+  if options
+    .actions
+    .as_ref()
+    .is_some_and(|actions| !actions.is_empty())
+  {
+    return Some("Parse uploads do not support actions.");
+  }
+  if options.has_format("screenshot") {
+    return Some("Parse uploads do not support screenshot output.");
+  }
+  if options.wait_for > 0 {
+    return Some("Parse uploads do not support waitFor.");
+  }
+  if options.location.is_some() {
+    return Some("Parse uploads do not support location overrides.");
+  }
+  if options.mobile {
+    return Some("Parse uploads do not support mobile rendering.");
+  }
+  None
+}
+
+/// `parseApi` from `lib/parseApi.ts`, re-exported by `exports/util.ts`:
+/// strips the `fc-` prefix older API keys carried and re-inserts the dashes
+/// of the uuidv4 shape over the first 32 characters.
+pub fn parse_api(api: &str) -> String {
+  let Some(stripped) = api.strip_prefix("fc-") else {
+    return api.to_string();
+  };
+  let chars: Vec<char> = stripped.chars().collect();
+  if chars.len() < 32 {
+    return stripped.to_string();
+  }
+  let mut dashed = String::new();
+  for (index, char) in chars.iter().take(32).enumerate() {
+    if matches!(index, 8 | 12 | 16 | 20) {
+      dashed.push('-');
+    }
+    dashed.push(*char);
+  }
+  dashed.extend(chars.iter().skip(32));
+  dashed
+}
+
+// ---------------------------------------------------------------------------
+// The local storage driver — memoryUploads() from service/defaults.ts.
+// ---------------------------------------------------------------------------
+
+/// One staged upload, from `LocalUploadRecord` in `service/defaults.ts`.
+/// The filename and content type ride along like the original's record (the
+/// driver's `read` hands back only the bytes — the uploadRef payload is the
+/// source of record for names), so they are kept for fidelity.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct LocalUploadRecord {
+  buffer: Option<Vec<u8>>,
+  filename: String,
+  content_type: Option<String>,
+  team_id: String,
+  expires_at: i64,
+  max_bytes: u64,
+}
+
+/// The in-memory store of the `local` driver — single-instance by design
+/// (`memoryUploads` in `service/defaults.ts`).
+static LOCAL_UPLOADS: OnceLock<Mutex<HashMap<String, LocalUploadRecord>>> = OnceLock::new();
+
+fn local_uploads() -> &'static Mutex<HashMap<String, LocalUploadRecord>> {
+  LOCAL_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `cleanupExpired`: drop records past their expiry.
+fn cleanup_expired(map: &mut HashMap<String, LocalUploadRecord>, now: i64) {
+  map.retain(|_, record| now <= record.expires_at);
+}
+
+/// The name of the configured storage driver: `local` by default
+/// (`PARSE_UPLOAD_STORAGE_DRIVER` unset or "local"), `gcs` on cloud
+/// deployments — this port has no GCS driver, so `gcs` disables the staged
+/// upload routes via the storage guard.
+fn driver_name(config: &Config) -> &'static str {
+  match config.parse_upload_storage_driver.as_deref() {
+    Some("gcs") => "gcs",
+    _ => "local",
+  }
+}
+
+/// Whether the local (in-memory) driver is the one in charge — i.e. whether
+/// `driver.receiveUpload` exists in the original's terms.
+fn local_driver_enabled(config: &Config) -> bool {
+  driver_name(config) == "local"
+}
+
+/// A staged-upload reference, ported from `StoredUploadRef` in
+/// `service/modules.ts`.
+#[derive(Debug, Clone)]
+pub struct StoredUploadRef {
+  pub upload_id: String,
+  pub team_id: String,
+  pub object_path: String,
+  pub max_bytes: u64,
+}
+
+/// The refusal shape of the driver's `receiveUpload` / `prepareUpload`.
+struct StorageRefusal {
+  status: StatusCode,
+  code: &'static str,
+  message: &'static str,
+}
+
+impl From<StorageRefusal> for ApiError {
+  fn from(refusal: StorageRefusal) -> Self {
+    ApiError::Coded {
+      status: refusal.status,
+      code: refusal.code,
+      message: refusal.message.to_string(),
+    }
+  }
+}
+
+/// `parseLocalUploadStorageGuard`'s driver + the driver's `receiveUpload`:
+/// stage the PUT body under the prepared record.
+fn receive_local_upload(upload_id: &str, team_id: &str, body: &[u8]) -> Result<(), StorageRefusal> {
+  let now = now_ms();
+  let Ok(mut map) = local_uploads().lock() else {
+    return Err(StorageRefusal {
+      status: StatusCode::INTERNAL_SERVER_ERROR,
+      code: "UNKNOWN_ERROR",
+      message: "Upload storage is unavailable.",
+    });
+  };
+  cleanup_expired(&mut map, now);
+  let record = map
+    .get_mut(upload_id)
+    .filter(|record| record.team_id == team_id);
+  let Some(record) = record else {
+    return Err(StorageRefusal {
+      status: StatusCode::NOT_FOUND,
+      code: "NOT_FOUND",
+      message: "Upload URL not found or expired.",
+    });
+  };
+  if body.len() as u64 > record.max_bytes {
+    return Err(StorageRefusal {
+      status: StatusCode::BAD_REQUEST,
+      code: "BAD_REQUEST",
+      message: "Uploaded file exceeds maximum size of 50MB.",
+    });
+  }
+  record.buffer = Some(body.to_vec());
+  Ok(())
+}
+
+/// The driver's `read`: the staged bytes, or the original's thrown messages.
+fn read_local_upload(stored: &StoredUploadRef) -> Result<Vec<u8>, String> {
+  let now = now_ms();
+  let Ok(mut map) = local_uploads().lock() else {
+    return Err("Upload storage is unavailable.".to_string());
+  };
+  cleanup_expired(&mut map, now);
+  const NOT_AVAILABLE: &str = "Uploaded file is not available. Upload the file before parsing.";
+  let record = map
+    .get(&stored.upload_id)
+    .filter(|record| record.team_id == stored.team_id)
+    .ok_or(NOT_AVAILABLE.to_string())?;
+  let buffer = record.buffer.clone().ok_or(NOT_AVAILABLE.to_string())?;
+  if buffer.len() as u64 > stored.max_bytes {
+    return Err("Uploaded file exceeds maximum size of 50MB.".to_string());
+  }
+  Ok(buffer)
+}
+
+/// The driver's `delete`: drop the record; missing objects are ignored.
+fn delete_local_upload(upload_id: &str) {
+  let Ok(mut map) = local_uploads().lock() else {
+    return;
+  };
+  cleanup_expired(&mut map, now_ms());
+  map.remove(upload_id);
+}
+
+/// `prepareUpload`'s commit step: register the record the client will PUT
+/// bytes into. Runs after the quota reservation, like the original's
+/// `prepared.commit()` ordering.
+fn commit_local_upload(
+  upload_id: &str,
+  filename: &str,
+  content_type: Option<&str>,
+  team_id: &str,
+  expires_at: i64,
+  max_bytes: u64,
+) {
+  let Ok(mut map) = local_uploads().lock() else {
+    return;
+  };
+  cleanup_expired(&mut map, now_ms());
+  map.insert(
+    upload_id.to_string(),
+    LocalUploadRecord {
+      buffer: None,
+      filename: filename.to_string(),
+      content_type: content_type.map(str::to_string),
+      team_id: team_id.to_string(),
+      expires_at,
+      max_bytes,
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The uploadRef scheme — signUploadRef / verifyUploadRef from parse-upload.ts.
+// ---------------------------------------------------------------------------
+
+/// `PARSE_UPLOAD_REF_SECRET` (config.ts reads it trimmed; empty = unset).
+fn ref_secret() -> Option<String> {
+  match std::env::var("PARSE_UPLOAD_REF_SECRET") {
+    Ok(value) => {
+      let trimmed = value.trim();
+      (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+    Err(_) => None,
+  }
+}
+
+/// `PARSE_UPLOAD_PUBLIC_BASE_URL` (config.ts; empty = unset).
+fn public_base_url_env() -> Option<String> {
+  match std::env::var("PARSE_UPLOAD_PUBLIC_BASE_URL") {
+    Ok(value) => {
+      let trimmed = value.trim();
+      (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+    Err(_) => None,
+  }
+}
+
+/// `ParseUploadRefPayload` from `controllers/v2/parse-upload.ts`, in the
+/// field order the original's `JSON.stringify` signs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UploadRefPayload {
+  v: u8,
+  driver: String,
+  upload_id: String,
+  team_id: String,
+  object_path: String,
+  filename: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  content_type: Option<String>,
+  expires_at: i64,
+  max_bytes: u64,
+}
+
+/// `base64UrlEncode(HMAC-SHA256(secret, message))` — Node's
+/// `createHmac("sha256", secret).update(message).digest("base64url")`.
+fn hmac_sha256_base64url(secret: &str, message: &str) -> Result<String, String> {
+  let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+    .map_err(|error| format!("Failed to initialize the uploadRef HMAC: {error}"))?;
+  mac.update(message.as_bytes());
+  Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+/// `signUploadRef`: `<base64url(payload JSON)>.<base64url(HMAC)>`.
+fn sign_upload_ref_with_secret(secret: &str, payload: &UploadRefPayload) -> Result<String, String> {
+  let encoded_payload =
+    URL_SAFE_NO_PAD.encode(serde_json::to_string(payload).map_err(|error| error.to_string())?);
+  let signature = hmac_sha256_base64url(secret, &encoded_payload)?;
+  Ok(format!("{encoded_payload}.{signature}"))
+}
+
+fn sign_upload_ref(payload: &UploadRefPayload) -> Result<String, String> {
+  let secret = ref_secret().ok_or("PARSE_UPLOAD_REF_SECRET is required for parse upload refs.")?;
+  sign_upload_ref_with_secret(&secret, payload)
+}
+
+/// `verifyUploadRef`: the two-part format, a constant-time signature check,
+/// the strict payload parse, and the expiry check. Errors carry the exact
+/// messages the original throws.
+fn verify_upload_ref_with_secret(
+  secret: &str,
+  upload_ref: &str,
+) -> Result<UploadRefPayload, String> {
+  let parts: Vec<&str> = upload_ref.split('.').collect();
+  let (encoded_payload, signature): (&str, &str) = match parts.as_slice() {
+    [encoded, signature] => (*encoded, *signature),
+    _ => return Err("Invalid uploadRef format.".to_string()),
+  };
+  if encoded_payload.is_empty() || signature.is_empty() {
+    return Err("Invalid uploadRef format.".to_string());
+  }
+
+  let expected = hmac_sha256_base64url(secret, encoded_payload)?;
+  if signature.len() != expected.len()
+    || !constant_time_eq(signature.as_bytes(), expected.as_bytes())
+  {
+    return Err("Invalid uploadRef signature.".to_string());
+  }
+
+  let decoded = URL_SAFE_NO_PAD
+    .decode(encoded_payload.as_bytes())
+    .map_err(|_| "Invalid uploadRef format.".to_string())?;
+  let payload_json =
+    String::from_utf8(decoded).map_err(|_| "Invalid uploadRef format.".to_string())?;
+  let payload: UploadRefPayload =
+    serde_json::from_str(&payload_json).map_err(|_| "Invalid uploadRef format.".to_string())?;
+
+  // The strictObject field constraints the original's zod enforces.
+  if payload.v != 1
+    || payload.driver.is_empty()
+    || payload.upload_id.is_empty()
+    || payload.team_id.is_empty()
+    || payload.object_path.is_empty()
+    || payload.filename.is_empty()
+    || payload.expires_at <= 0
+    || payload.max_bytes == 0
+    || payload.max_bytes > PARSE_UPLOAD_MAX_BYTES
+  {
+    return Err("Invalid uploadRef format.".to_string());
+  }
+
+  if now_ms() > payload.expires_at {
+    return Err("uploadRef has expired.".to_string());
+  }
+
+  Ok(payload)
+}
+
+fn verify_upload_ref(upload_ref: &str) -> Result<UploadRefPayload, String> {
+  let secret = ref_secret().ok_or("PARSE_UPLOAD_REF_SECRET is required for parse upload refs.")?;
+  verify_upload_ref_with_secret(&secret, upload_ref)
+}
+
+// ---------------------------------------------------------------------------
+// The unparsed-upload quota — reserveUnparsedUploadRef / releaseUnparsedUploadRef.
+// ---------------------------------------------------------------------------
+
+fn unparsed_uploads_key(team_id: &str) -> String {
+  format!("parse-upload-refs:{team_id}")
+}
+
+/// `reserveUnparsedUploadRef`: the original's Lua script over a per-team
+/// sorted set — trim entries older than the window, refuse when the set is
+/// at the limit, otherwise add the upload and refresh the expiry.
+async fn reserve_unparsed_upload_ref(
+  config: &Config,
+  team_id: &str,
+  upload_id: &str,
+) -> Result<(), ApiError> {
+  let Some(manager) = main_redis(config).await else {
+    return Err(ApiError::Internal {
+      message: error_contact(&Uuid::now_v7().to_string()),
+    });
+  };
+  let mut connection = manager.clone();
+  let now = now_ms();
+  let cutoff = now.saturating_sub(PARSE_UPLOAD_UNPARSED_WINDOW_MS);
+  // The original's script (parse-upload.ts lines 174-193).
+  let script = r#"
+    redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", ARGV[1])
+    local count = redis.call("ZCARD", KEYS[1])
+    if count >= tonumber(ARGV[3]) then
+      redis.call("EXPIRE", KEYS[1], tonumber(ARGV[5]))
+      return count
+    end
+    redis.call("ZADD", KEYS[1], ARGV[2], ARGV[4])
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[5]))
+    return -1
+  "#;
+  let result: i64 = redis::cmd("EVAL")
+    .arg(script)
+    .arg(1)
+    .arg(unparsed_uploads_key(team_id))
+    .arg(cutoff)
+    .arg(now)
+    .arg(PARSE_UPLOAD_UNPARSED_LIMIT)
+    .arg(upload_id)
+    .arg(PARSE_UPLOAD_UNPARSED_TTL_SECONDS)
+    .query_async(&mut connection)
+    .await
+    .map_err(|error| {
+      tracing::error!(%error, "Failed to reserve unparsed upload ref");
+      ApiError::Internal {
+        message: error_contact(&Uuid::now_v7().to_string()),
+      }
+    })?;
+  if result != -1 {
+    return Err(ApiError::Coded {
+      status: StatusCode::TOO_MANY_REQUESTS,
+      code: "PARSE_UPLOAD_UNPARSED_LIMIT_REACHED",
+      message: "Too many unparsed uploads. Parse or wait for existing upload references before minting more.".to_string(),
+    });
+  }
+  Ok(())
+}
+
+/// `releaseUnparsedUploadRef`: the original's pipeline of ZREMRANGEBYSCORE,
+/// ZREM and EXPIRE. Any command failure errors; callers warn and let the
+/// key's TTL reclaim a leaked reservation.
+async fn release_unparsed_upload_ref(
+  config: &Config,
+  team_id: &str,
+  upload_id: &str,
+) -> Result<(), String> {
+  let Some(manager) = main_redis(config).await else {
+    return Err("Redis connection is unavailable.".to_string());
+  };
+  let mut connection = manager.clone();
+  let cutoff = now_ms().saturating_sub(PARSE_UPLOAD_UNPARSED_WINDOW_MS);
+  let key = unparsed_uploads_key(team_id);
+  let commands: [(&'static str, Vec<String>); 3] = [
+    (
+      "ZREMRANGEBYSCORE",
+      vec!["-inf".to_string(), cutoff.to_string()],
+    ),
+    ("ZREM", vec![upload_id.to_string()]),
+    (
+      "EXPIRE",
+      vec![PARSE_UPLOAD_UNPARSED_TTL_SECONDS.to_string()],
+    ),
+  ];
+  for (name, args) in commands {
+    let mut request = redis::cmd(name);
+    request.arg(&key);
+    for arg in args {
+      request.arg(arg);
+    }
+    let _: () = request
+      .query_async(&mut connection)
+      .await
+      .map_err(|error| format!("Redis pipeline command failed ({name}): {error}"))?;
+  }
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Filename / path helpers from parse-upload.ts.
+// ---------------------------------------------------------------------------
+
+/// `sanitizeFilename`: the basename with every character outside
+/// `[a-zA-Z0-9._-]` replaced by `_`, or `upload` when nothing remains.
+fn sanitize_filename(filename: &str) -> String {
+  let base = filename.rsplit('/').next().unwrap_or_default();
+  let sanitized: String = base
+    .chars()
+    .map(|char| {
+      if char.is_ascii_alphanumeric() || matches!(char, '.' | '_' | '-') {
+        char
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  if sanitized.is_empty() {
+    "upload".to_string()
+  } else {
+    sanitized
+  }
+}
+
+/// `makeObjectPath`: `parse-uploads/<team>/<uploadId>/<sanitized filename>`.
+fn make_object_path(team_id: &str, upload_id: &str, filename: &str) -> String {
+  format!(
+    "parse-uploads/{team_id}/{upload_id}/{}",
+    sanitize_filename(filename)
+  )
+}
+
+/// `buildPublicBaseUrl`: the configured base URL (trailing slash dropped)
+/// or the request's own base.
+fn build_public_base_url(_headers: &HeaderMap, request_base: &str) -> String {
+  match public_base_url_env() {
+    Some(configured) => configured.trim_end_matches('/').to_string(),
+    None => request_base.to_string(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The parse-payload extraction — parsePayloadMiddleware (routes/v2.ts) plus
+// parseMultipartPayloadMiddleware and parseUploadRefPayloadMiddleware.
+// ---------------------------------------------------------------------------
+
+/// The multer `fileSize` limit rendered like the original's
+/// LIMIT_FILE_SIZE branch of `parseUploadMiddleware`.
+fn uploaded_file_too_large() -> ApiError {
+  ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "BAD_REQUEST",
+    message: "Uploaded file exceeds maximum size of 50MB.".to_string(),
+  }
+}
+
+/// The multer fallback for malformed multipart requests.
+fn multipart_error(error: &MultipartError) -> ApiError {
+  let message = error.to_string();
+  ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "BAD_REQUEST",
+    message: if message.is_empty() {
+      "Invalid multipart form-data request.".to_string()
+    } else {
+      message
+    },
+  }
+}
+
+/// `parseMultipartPayloadMiddleware`: consume the `file` field (one file at
+/// most, the 50 MB multer cap enforced while streaming), the `options` JSON
+/// string field, and classify the file. Returns the upload plus the parsed
+/// options object.
+async fn parse_multipart(mut multipart: Multipart) -> Result<(UploadedFile, Value), ApiError> {
+  let mut file: Option<(String, Option<String>, Vec<u8>)> = None;
+  let mut options_raw: Option<String> = None;
+
+  while let Some(mut field) = multipart
+    .next_field()
+    .await
+    .map_err(|error| multipart_error(&error))?
+  {
+    if field.file_name().is_some() {
+      // multer's `.single("file")`: exactly one file, on the `file` field —
+      // anything else is `LIMIT_UNEXPECTED_FILE` ("Unexpected field").
+      if file.is_some() || field.name() != Some("file") {
+        return Err(ApiError::Coded {
+          status: StatusCode::BAD_REQUEST,
+          code: "BAD_REQUEST",
+          message: "Unexpected field".to_string(),
+        });
+      }
+      let filename = field.file_name().unwrap_or_default().to_string();
+      let content_type = field.content_type().map(str::to_string);
+      let mut data: Vec<u8> = Vec::new();
+      while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|error| multipart_error(&error))?
+      {
+        if data.len() as u64 >= PARSE_UPLOAD_MAX_BYTES {
+          return Err(uploaded_file_too_large());
+        }
+        data.extend_from_slice(&chunk);
+      }
+      if data.len() as u64 > PARSE_UPLOAD_MAX_BYTES {
+        return Err(uploaded_file_too_large());
+      }
+      file = Some((filename, content_type, data));
+    } else if field.name() == Some("options") {
+      // multer collects repeated text fields as an array; the original's
+      // `typeof rawOptions !== "string"` check rejects that.
+      if options_raw.is_some() {
+        return Err(ApiError::Coded {
+          status: StatusCode::BAD_REQUEST,
+          code: "BAD_REQUEST",
+          message: "The 'options' field must be a JSON string.".to_string(),
+        });
+      }
+      options_raw = Some(
+        field
+          .text()
+          .await
+          .map_err(|error| multipart_error(&error))?,
+      );
+    }
+    // Other text fields land in the original's req.body, which the
+    // middleware reads only for `options` — dropped.
+  }
+
+  let Some((filename, content_type, data)) = file else {
+    return Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "BAD_REQUEST",
+      message: "Missing file upload. Send multipart/form-data with a 'file' field and optional 'options' JSON string.".to_string(),
+    });
+  };
+
+  // The `options` field must parse to a JSON object.
+  let mut options_payload = Value::Object(Map::new());
+  if let Some(raw) = options_raw.as_deref() {
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "BAD_REQUEST",
+      message: "Invalid JSON in the 'options' field. Provide a valid JSON string.".to_string(),
+    })?;
+    if !parsed.is_object() {
+      return Err(ApiError::Coded {
+        status: StatusCode::BAD_REQUEST,
+        code: "BAD_REQUEST",
+        message: "The 'options' field must parse to a JSON object.".to_string(),
+      });
+    }
+    options_payload = parsed;
+  }
+
+  let kind = detect_uploaded_file_kind(&filename, content_type.as_deref(), IMAGE_OCR_ENABLED)
+    .ok_or_else(|| ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "UNSUPPORTED_FILE_TYPE",
+      message: format!(
+        "Unsupported upload type. Supported file extensions: {}",
+        get_supported_parse_file_types(IMAGE_OCR_ENABLED)
+      ),
+    })?;
+
+  Ok((
+    UploadedFile {
+      // `file.originalname || "upload"`.
+      filename: if filename.is_empty() {
+        "upload".to_string()
+      } else {
+        filename
+      },
+      content_type,
+      kind,
+      data,
+    },
+    options_payload,
+  ))
+}
+
+/// The missing-file refusal of `parsePayloadMiddleware`'s JSON branch.
+fn missing_file_upload() -> ApiError {
+  ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "BAD_REQUEST",
+    message: "Missing file upload. Send multipart/form-data with a 'file' field, or JSON with an 'uploadRef'.".to_string(),
+  }
+}
+
+/// The `parseUploadRefPayloadMiddleware` flow: verify the ref, check team
+/// ownership, resolve the staged bytes and classify them. Returns the
+/// upload, the remaining options (the body minus `uploadRef`), and the
+/// staged reference whose cleanup runs after the response — the original
+/// registers it on `res.once("finish")`. Takes the config and the ref by
+/// value: this future is awaited inside [`ParseUpload`]'s `FromRequest`
+/// impl, whose future must be `Send` for every request lifetime, and
+/// rustc cannot prove that through reference-capturing `async fn` futures
+/// (the auto-trait leakage limitation).
+async fn resolve_upload_ref_body(
+  config: Config,
+  upload_ref: String,
+  options: Value,
+) -> Result<(UploadedFile, Value, StoredUploadRef), ApiError> {
+  let bad_request = |message: String| ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "BAD_REQUEST",
+    message,
+  };
+
+  let payload = verify_upload_ref(&upload_ref).map_err(bad_request)?;
+
+  if payload.team_id != TEAM_ID {
+    return Err(ApiError::Coded {
+      status: StatusCode::FORBIDDEN,
+      code: "FORBIDDEN",
+      message: "uploadRef does not belong to the authenticated team.".to_string(),
+    });
+  }
+
+  // resolveUploadRef: the configured driver must match the ref's.
+  if payload.driver != driver_name(&config) {
+    return Err(bad_request(
+      "uploadRef does not match configured upload storage.".to_string(),
+    ));
+  }
+
+  let stored = StoredUploadRef {
+    upload_id: payload.upload_id.clone(),
+    team_id: payload.team_id.clone(),
+    object_path: payload.object_path.clone(),
+    max_bytes: payload.max_bytes,
+  };
+
+  let buffer = read_local_upload(&stored).map_err(bad_request)?;
+
+  let kind = detect_uploaded_file_kind(
+    &payload.filename,
+    payload.content_type.as_deref(),
+    IMAGE_OCR_ENABLED,
+  );
+  let Some(kind) = kind else {
+    // Eligibility changed between minting and parsing (e.g. image OCR was
+    // switched off): discard the object and its quota reservation instead
+    // of stranding both, like the original.
+    delete_local_upload(&stored.upload_id);
+    if let Err(error) =
+      release_unparsed_upload_ref(&config, &payload.team_id, &stored.upload_id).await
+    {
+      tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to release rejected parse upload");
+    }
+    return Err(bad_request("Unsupported upload type.".to_string()));
+  };
+
+  Ok((
+    UploadedFile {
+      filename: payload.filename.clone(),
+      content_type: payload.content_type.clone(),
+      kind,
+      data: buffer,
+    },
+    options,
+    stored,
+  ))
+}
+
+/// The resolved `/v2/parse` request payload: the classified upload, the
+/// request options, and — for the `uploadRef` flow — the staged reference
+/// to clean up once the response is built.
+#[derive(Debug)]
+pub struct ParseUpload {
+  pub file: UploadedFile,
+  pub options: Value,
+  pub cleanup: Option<StoredUploadRef>,
+}
+
+impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
+  type Rejection = ApiError;
+
+  /// `parsePayloadMiddleware` from `routes/v2.ts`: multipart bodies go
+  /// through the multer path; anything else must be JSON carrying an
+  /// `uploadRef` (express's `bodyParser.json` only parses JSON content
+  /// types — other bodies arrive empty and answer the missing-file 400).
+  async fn from_request(req: Request, state: &std::sync::Arc<AppState>) -> Result<Self, ApiError> {
+    let content_type = req
+      .headers()
+      .get(header::CONTENT_TYPE)
+      .and_then(|value| value.to_str().ok())
+      .unwrap_or_default()
+      .to_string();
+
+    if content_type
+      .to_ascii_lowercase()
+      .contains("multipart/form-data")
+    {
+      let multipart = Multipart::from_request(req, state)
+        .await
+        .map_err(|rejection| {
+          let message = rejection.body_text();
+          ApiError::Coded {
+            status: StatusCode::BAD_REQUEST,
+            code: "BAD_REQUEST",
+            message: if message.is_empty() {
+              "Invalid multipart form-data request.".to_string()
+            } else {
+              message
+            },
+          }
+        })?;
+      let (file, options) = parse_multipart(multipart).await?;
+      return Ok(Self {
+        file,
+        options,
+        cleanup: None,
+      });
+    }
+
+    // The bodyParser.json path: only `application/json` bodies parse.
+    if !media_type(&content_type).eq_ignore_ascii_case("application/json") {
+      return Err(missing_file_upload());
+    }
+
+    let body_bytes = axum::body::to_bytes(
+      req.into_body(),
+      10 * 1024 * 1024, // bodyParser.json({ limit: "10mb" })
+    )
+    .await
+    .map_err(|_| ApiError::Plain {
+      status: StatusCode::PAYLOAD_TOO_LARGE,
+      message: "Request body is too large".to_string(),
+    })?;
+    let body: Value =
+      serde_json::from_slice(body_bytes.as_ref()).map_err(|_| ApiError::InvalidJson)?;
+
+    let upload_ref = body
+      .get("uploadRef")
+      .and_then(Value::as_str)
+      .filter(|value| !value.is_empty())
+      .map(str::to_string);
+    let Some(upload_ref) = upload_ref else {
+      return Err(missing_file_upload());
+    };
+
+    // `const { uploadRef, ...options } = body`.
+    let mut options = body;
+    if let Value::Object(map) = &mut options {
+      map.remove("uploadRef");
+    }
+
+    // Clone the config out of the state borrow before awaiting: the
+    // `FromRequest` future must be `Send` for every request lifetime, so it
+    // must not hold the `&AppState` (or config borrows through it) across
+    // the await.
+    let config = state.config.clone();
+    let (file, options, stored) = resolve_upload_ref_body(config, upload_ref, options).await?;
+    Ok(Self {
+      file,
+      options,
+      cleanup: Some(stored),
+    })
+  }
+}
+
+/// The staged-upload cleanup the original runs on response finish: delete
+/// the stored object, then release the unparsed-upload quota reservation.
+/// Takes the config by value so the returned future is `Send` for every
+/// caller lifetime (the handler must be `Send` universally).
+async fn cleanup_staged_upload(config: Config, stored: StoredUploadRef) {
+  delete_local_upload(&stored.upload_id);
+  if let Err(error) = release_unparsed_upload_ref(&config, &stored.team_id, &stored.upload_id).await
+  {
+    tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to clean up parse upload");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v2/parse — parseController.
+// ---------------------------------------------------------------------------
+
+/// `parseRequestSchemaBase` from `controllers/v2/types.ts`: the scrape
+/// options flattened next to the parse-specific fields (the `file` rides
+/// separately through the extractor).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseRequest {
+  #[serde(default = "default_origin")]
+  pub origin: String,
+  #[serde(default)]
+  pub zero_data_retention: Option<bool>,
+  #[serde(default)]
+  pub integration: Option<Value>,
+  #[serde(flatten)]
+  pub options: ScrapeOptions,
+}
+
+fn default_origin() -> String {
+  "api".to_string()
+}
+
+/// The parse-request refinements: the scrape-option refinements, the
+/// `waitFor` bound, and the parse-only rawBase64 refusal.
+fn validate_parse_options(options: &ScrapeOptions) -> Result<(), ApiError> {
+  if let Err(message) = options.validate() {
+    return Err(ApiError::BadRequest { message });
+  }
+  if let Some(timeout) = options.timeout
+    && options.wait_for > timeout / 2
+  {
+    return Err(ApiError::BadRequest {
+      message: "waitFor must not exceed half of timeout".to_string(),
+    });
+  }
+  if options
+    .formats
+    .iter()
+    .any(|format| matches!(format, Format::RawBase64))
+  {
+    return Err(ApiError::BadRequest {
+      message: "The rawBase64 format is not supported for parse uploads".to_string(),
+    });
+  }
+  Ok(())
+}
+
+/// `getParseForceEngine` from `controllers/v2/parse.ts`: the engine a kind
+/// pins. Image uploads have no engine in this port, so they answer the
+/// unsupported-file 400 with the OCR-off extension list (the original's
+/// `getSupportedParseFileTypes(false)` fallback).
+fn get_parse_force_engine(kind: UploadedFileKind) -> Result<Engine, ApiError> {
+  match kind {
+    UploadedFileKind::Pdf => Ok(Engine::Pdf),
+    UploadedFileKind::Document => Ok(Engine::Document),
+    UploadedFileKind::Html => Ok(Engine::Fetch),
+    UploadedFileKind::Image => Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "UNSUPPORTED_FILE_TYPE",
+      message: format!(
+        "Unsupported upload type. Supported file extensions: {}",
+        get_supported_parse_file_types(false)
+      ),
+    }),
+  }
+}
+
+/// `parseController`: validate the options, pin the engine, and run the
+/// scrape pipeline in-process (`processJobInternal` with `skipNuq`) on the
+/// synthetic URL with the uploaded bytes attached.
+pub async fn parse_controller(
+  State(state): State<std::sync::Arc<AppState>>,
+  ip: ClientIp,
+  upload: ParseUpload,
+) -> Result<Json<ScrapeResponse>, ApiError> {
+  let ParseUpload {
+    file,
+    options,
+    cleanup,
+  } = upload;
+
+  let job_id = Uuid::now_v7().to_string();
+  let outcome = match check_country(&state, &ip, &options) {
+    Ok(()) => run_parse(state.clone(), file, options, job_id).await,
+    Err(refused) => Err(refused),
+  };
+
+  // The original cleans the staged upload up when the response finishes —
+  // on the error paths too.
+  if let Some(stored) = cleanup {
+    cleanup_staged_upload(state.config.clone(), stored).await;
+  }
+
+  let (mut document, request) = outcome?;
+
+  // rawHtml is dropped unless the request asked for it.
+  if !request.options.has_format("rawHtml") {
+    document.raw_html = None;
+  }
+
+  // The response document's metadata records the (never-limited) self-host
+  // concurrency outcome: `concurrencyLimited: false`, no queue duration.
+  document.metadata.concurrency_limited = Some(false);
+  document.metadata.concurrency_queue_duration_ms = None;
+
+  Ok(Json(ScrapeResponse {
+    success: True,
+    warning: None,
+    data: document,
+    scrape_id: None,
+  }))
+}
+
+async fn run_parse(
+  state: std::sync::Arc<AppState>,
+  file: UploadedFile,
+  options: Value,
+  job_id: String,
+) -> Result<(Document, ParseRequest), ApiError> {
+  let request: ParseRequest =
+    serde_json::from_value(options).map_err(|error| ApiError::BadRequest {
+      message: error.to_string(),
+    })?;
+  validate_parse_options(&request.options)?;
+
+  if let Some(message) = get_unsupported_parse_option_error(&request.options) {
+    return Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "PARSE_UNSUPPORTED_OPTIONS",
+      message: message.to_string(),
+    });
+  }
+
+  let engine = get_parse_force_engine(file.kind)?;
+
+  // `processJobInternal` runs the scrape in-process (the original's
+  // skipNuq path); the job's scrapeOptions carry `maxAge: 0` and
+  // `storeInCache: false`, cache knobs this port's ScrapeOptions does not
+  // carry — no cache engine exists in self-host.
+  let synthetic_url = get_synthetic_url(&file);
+  let internal = InternalOptions {
+    team_id: TEAM_ID.to_string(),
+    unnormalized_source_url: Some(file.filename.clone()),
+    force_engine: vec![engine],
+    is_parse: true,
+    uploaded_file: Some(file),
+    ..InternalOptions::default()
+  };
+
+  let document = firecrawl_scrape::scrape(
+    job_id.clone(),
+    synthetic_url,
+    request.options.clone(),
+    internal,
+    &state.config,
+  )
+  .await
+  .map_err(|failure| ApiError::Scrape {
+    failure,
+    job_id: Some(job_id),
+  })?;
+
+  Ok((document, request))
+}
+
+// ---------------------------------------------------------------------------
+// GET /v2/parse/formats — parseFormatsController.
+// ---------------------------------------------------------------------------
+
+/// The formats list, with the original's `Cache-Control` header.
+pub async fn parse_formats_controller() -> (
+  [(axum::http::HeaderName, axum::http::HeaderValue); 1],
+  Json<ParseFormatsResponse>,
+) {
+  (
+    [(
+      header::CACHE_CONTROL,
+      axum::http::HeaderValue::from_static("private, max-age=3600"),
+    )],
+    Json(ParseFormatsResponse {
+      success: True,
+      data: ParseFormatsData {
+        formats: list_parse_formats(IMAGE_OCR_ENABLED),
+      },
+    }),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// POST /v2/parse/upload-url — parseUploadUrlController.
+// ---------------------------------------------------------------------------
+
+/// `uploadInitSchema` bounds.
+const MAX_FILENAME_CHARS: usize = 512;
+const MAX_CONTENT_TYPE_CHARS: usize = 255;
+
+/// `parseUploadUrlController`: validate the init request, mint the signed
+/// uploadRef, prepare the local target, reserve the unparsed-upload quota,
+/// commit the staged record, and answer the upload target.
+pub async fn parse_upload_url_controller(
+  State(state): State<std::sync::Arc<AppState>>,
+  headers: HeaderMap,
+  AppJson(body): AppJson<Value>,
+) -> Result<Json<ParseUploadUrlResponse>, ApiError> {
+  let bad_request = |message: String| ApiError::BadRequest { message };
+
+  // uploadInitSchema: filename required, contentType and the declared size
+  // optional.
+  let Some(filename) = body.get("filename").and_then(Value::as_str) else {
+    return Err(bad_request("Invalid upload init request.".to_string()));
+  };
+  let content_type = match body.get("contentType") {
+    None | Some(Value::Null) => None,
+    Some(value) => Some(
+      value
+        .as_str()
+        .ok_or_else(|| bad_request("Invalid upload init request.".to_string()))?,
+    ),
+  };
+  let declared_size_bytes = match body.get("declaredSizeBytes") {
+    None | Some(Value::Null) => None,
+    Some(value) => Some(
+      value
+        .as_f64()
+        .ok_or_else(|| bad_request("Invalid upload init request.".to_string()))?,
+    ),
+  };
+
+  if filename.is_empty() || filename.chars().count() > MAX_FILENAME_CHARS {
+    return Err(bad_request(format!(
+      "filename must be a string of 1 to {MAX_FILENAME_CHARS} characters"
+    )));
+  }
+  if let Some(content_type) = content_type
+    && (content_type.is_empty() || content_type.chars().count() > MAX_CONTENT_TYPE_CHARS)
+  {
+    return Err(bad_request(format!(
+      "contentType must be a string of 1 to {MAX_CONTENT_TYPE_CHARS} characters"
+    )));
+  }
+  if let Some(size) = declared_size_bytes
+    && (size.fract() != 0.0 || size <= 0.0 || size > PARSE_UPLOAD_MAX_BYTES as f64)
+  {
+    return Err(bad_request(format!(
+      "declaredSizeBytes must be a positive integer of at most {PARSE_UPLOAD_MAX_BYTES}"
+    )));
+  }
+
+  let image_ocr_enabled = IMAGE_OCR_ENABLED;
+  if detect_uploaded_file_kind(filename, content_type, image_ocr_enabled).is_none() {
+    return Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "UNSUPPORTED_FILE_TYPE",
+      message: format!(
+        "Unsupported upload type. Supported file extensions include {}, or matching supported MIME types.",
+        get_supported_parse_file_types(image_ocr_enabled)
+      ),
+    });
+  }
+
+  if ref_secret().is_none() {
+    return Err(ApiError::Coded {
+      status: StatusCode::SERVICE_UNAVAILABLE,
+      code: "PARSE_UPLOAD_REF_SECRET_MISSING",
+      message: "Parse upload references are not configured.".to_string(),
+    });
+  }
+
+  // The GCS driver is cloud-only: with it configured there is no local
+  // driver to prepare a target with, so the staged-upload surface is
+  // disabled (the storage guard's body).
+  if !local_driver_enabled(&state.config) {
+    return Err(ApiError::Coded {
+      status: StatusCode::NOT_FOUND,
+      code: "NOT_FOUND",
+      message: "Local parse upload storage is disabled.".to_string(),
+    });
+  }
+
+  let upload_id = Uuid::now_v7().to_string();
+  let expires_at = now_ms().saturating_add(PARSE_UPLOAD_TTL_MS);
+  let sanitized_filename = sanitize_filename(filename);
+  let object_path = make_object_path(TEAM_ID, &upload_id, &sanitized_filename);
+  let payload = UploadRefPayload {
+    v: 1,
+    driver: driver_name(&state.config).to_string(),
+    upload_id: upload_id.clone(),
+    team_id: TEAM_ID.to_string(),
+    object_path,
+    filename: sanitized_filename.clone(),
+    content_type: content_type.map(str::to_string),
+    expires_at,
+    max_bytes: PARSE_UPLOAD_MAX_BYTES,
+  };
+  let upload_ref = match sign_upload_ref(&payload) {
+    Ok(signed) => signed,
+    Err(message) => {
+      tracing::error!(%message, "Failed to sign the parse uploadRef");
+      return Err(ApiError::Internal {
+        message: error_contact(&Uuid::now_v7().to_string()),
+      });
+    }
+  };
+
+  // prepareUpload: the local driver points the client at the API's own PUT
+  // route with the signed ref in the query string.
+  let base = build_public_base_url(&headers, &crate::controllers::request_base(&headers));
+  let upload_url = format!(
+    "{base}/v2/parse/upload/{upload_id}?uploadRef={}",
+    encode_uri_component(&upload_ref)
+  );
+  let mut target_headers = std::collections::BTreeMap::new();
+  target_headers.insert(
+    "Content-Type".to_string(),
+    content_type
+      .unwrap_or("application/octet-stream")
+      .to_string(),
+  );
+
+  // Reserve the quota before committing the record; the reservation rolls
+  // back if the commit fails (the in-memory commit cannot).
+  reserve_unparsed_upload_ref(&state.config, TEAM_ID, &upload_id).await?;
+  commit_local_upload(
+    &upload_id,
+    &sanitized_filename,
+    content_type,
+    TEAM_ID,
+    expires_at,
+    PARSE_UPLOAD_MAX_BYTES,
+  );
+
+  Ok(Json(ParseUploadUrlResponse {
+    success: True,
+    data: ParseUploadUrlData {
+      upload_url,
+      upload_ref,
+      method: "PUT".to_string(),
+      headers: target_headers,
+      fields: None,
+      expires_at: iso_ms(expires_at),
+      max_size_bytes: PARSE_UPLOAD_MAX_BYTES,
+    },
+  }))
+}
+
+// ---------------------------------------------------------------------------
+// PUT /v2/parse/upload/:uploadId — parseLocalUploadController.
+// ---------------------------------------------------------------------------
+
+/// The `uploadRef` query parameter of the PUT route.
+#[derive(Debug, Deserialize)]
+pub struct ParseUploadPutQuery {
+  #[serde(rename = "uploadRef", default)]
+  pub upload_ref: Option<String>,
+}
+
+/// `parseLocalUploadStorageGuard` + `express.raw({ type: "*/*", limit:
+/// "50mb" })` + `parseLocalUploadController`: verify the ref against the
+/// route, then stage the raw body.
+pub async fn parse_local_upload_controller(
+  State(state): State<std::sync::Arc<AppState>>,
+  Path(upload_id): Path<String>,
+  Query(query): Query<ParseUploadPutQuery>,
+  req: Request,
+) -> Result<Json<ParseUploadStoredResponse>, ApiError> {
+  // parseLocalUploadStorageGuard.
+  if !local_driver_enabled(&state.config) {
+    return Err(ApiError::Coded {
+      status: StatusCode::NOT_FOUND,
+      code: "NOT_FOUND",
+      message: "Local parse upload storage is disabled.".to_string(),
+    });
+  }
+
+  // express.raw's 50mb limit, rendered like the original's 413 handler.
+  let body = axum::body::to_bytes(req.into_body(), PARSE_UPLOAD_MAX_BYTES as usize)
+    .await
+    .map_err(|_| ApiError::Plain {
+      status: StatusCode::PAYLOAD_TOO_LARGE,
+      message: "Request body is too large".to_string(),
+    })?;
+
+  let upload_ref = query.upload_ref.unwrap_or_default();
+  let payload = verify_upload_ref(&upload_ref).map_err(|message| ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "BAD_REQUEST",
+    message,
+  })?;
+
+  if payload.driver != driver_name(&state.config) || payload.upload_id != upload_id {
+    return Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "BAD_REQUEST",
+      message: "uploadRef does not match this upload URL.".to_string(),
+    });
+  }
+
+  receive_local_upload(&payload.upload_id, &payload.team_id, &body)?;
+
+  Ok(Json(ParseUploadStoredResponse { success: True }))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use axum::Router;
+  use axum::routing::post;
+  use serde_json::json;
+  use tower::ServiceExt;
+
+  const TEST_SECRET: &str = "test-upload-ref-secret";
+
+  fn upload_ref_payload() -> UploadRefPayload {
+    UploadRefPayload {
+      v: 1,
+      driver: "local".to_string(),
+      upload_id: "0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3".to_string(),
+      team_id: TEAM_ID.to_string(),
+      object_path: "parse-uploads/b/0193/x.pdf".to_string(),
+      filename: "x.pdf".to_string(),
+      content_type: Some("application/pdf".to_string()),
+      expires_at: now_ms().saturating_add(60_000),
+      max_bytes: PARSE_UPLOAD_MAX_BYTES,
+    }
+  }
+
+  // ---- classification / formats (detectUploadedFileKind, listParseFormats)
+
+  #[test]
+  fn detection_matches_the_original_precedence() {
+    assert_eq!(
+      detect_uploaded_file_kind("a.pdf", None, false),
+      Some(UploadedFileKind::Pdf)
+    );
+    assert_eq!(
+      detect_uploaded_file_kind("a", Some("application/pdf"), false),
+      Some(UploadedFileKind::Pdf)
+    );
+    assert_eq!(
+      detect_uploaded_file_kind("a.docx", None, false),
+      Some(UploadedFileKind::Document)
+    );
+    assert_eq!(
+      detect_uploaded_file_kind("a", Some("text/csv"), false),
+      Some(UploadedFileKind::Document)
+    );
+    // Images are only eligible with OCR on.
+    assert_eq!(detect_uploaded_file_kind("a.png", None, false), None);
+    assert_eq!(
+      detect_uploaded_file_kind("a.png", None, true),
+      Some(UploadedFileKind::Image)
+    );
+    assert_eq!(
+      detect_uploaded_file_kind("a.html", None, false),
+      Some(UploadedFileKind::Html)
+    );
+    assert_eq!(
+      detect_uploaded_file_kind("a", Some("application/xhtml+xml"), false),
+      Some(UploadedFileKind::Html)
+    );
+    assert_eq!(detect_uploaded_file_kind("a.mp4", None, false), None);
+  }
+
+  #[test]
+  fn supported_extensions_list_matches_the_available_formats() {
+    assert_eq!(
+      get_supported_parse_file_types(IMAGE_OCR_ENABLED),
+      ".html, .htm, .xhtml, .pdf, .docx, .docm, .doc, .xlsx, .xls, .xlsm, .xlsb, .pptx, .ppt, .pptm, .odt, .ods, .odp, .rtf, .epub, .csv"
+    );
+    // With OCR on, the image extensions join the list.
+    assert!(get_supported_parse_file_types(true).contains(".png"));
+    assert!(get_supported_parse_file_types(true).contains(".jpeg"));
+  }
+
+  #[test]
+  fn formats_list_groups_and_orders_like_list_parse_formats() {
+    let formats = list_parse_formats(true);
+    let names: Vec<&str> = formats.iter().map(|f| f.format.as_str()).collect();
+    assert_eq!(
+      names,
+      vec![
+        "html", "pdf", "docx", "docm", "doc", "xlsx", "xls", "xlsm", "xlsb", "pptx", "ppt", "pptm",
+        "odt", "ods", "odp", "rtf", "epub", "csv", "png", "jpg", "tif", "gif", "bmp", "jp2",
+        "webp", "avif"
+      ]
+    );
+    // .rtf carries both mime types and appears once.
+    let rtf = formats.iter().find(|f| f.format == "rtf");
+    assert!(matches!(rtf, Some(format) if format.mime_types == ["application/rtf", "text/rtf"]));
+    // The .jpg entry collects its aliases.
+    let jpg = formats.iter().find(|f| f.format == "jpg");
+    assert!(matches!(jpg, Some(format) if format.extensions == [".jpg", ".jpeg"]));
+    // Image availability follows the OCR gate.
+    assert!(formats.iter().any(|f| f.format == "png" && f.available));
+    assert!(
+      !list_parse_formats(false)
+        .iter()
+        .any(|f| f.format == "png" && f.available)
+    );
+  }
+
+  // ---- synthetic names / helpers ------------------------------------------
+
+  #[test]
+  fn synthetic_filename_adds_the_kind_default_extension() {
+    let file = |filename: &str, kind: UploadedFileKind| UploadedFile {
+      filename: filename.to_string(),
+      content_type: None,
+      kind,
+      data: Vec::new(),
+    };
+    assert_eq!(
+      get_synthetic_filename(&file("report.pdf", UploadedFileKind::Pdf)),
+      "report.pdf"
+    );
+    assert_eq!(
+      get_synthetic_filename(&file("report", UploadedFileKind::Pdf)),
+      "report.pdf"
+    );
+    assert_eq!(
+      get_synthetic_filename(&file("report", UploadedFileKind::Document)),
+      "report.docx"
+    );
+    assert_eq!(
+      get_synthetic_filename(&file("report", UploadedFileKind::Html)),
+      "report.html"
+    );
+    assert_eq!(
+      get_synthetic_url(&file("my file.pdf", UploadedFileKind::Pdf)),
+      "https://parse.firecrawl.dev/uploads/my%20file.pdf"
+    );
+  }
+
+  #[test]
+  fn encode_uri_component_matches_js() {
+    assert_eq!(encode_uri_component("a b.pdf"), "a%20b.pdf");
+    assert_eq!(encode_uri_component("report(1).pdf"), "report(1).pdf");
+    assert_eq!(encode_uri_component("héllo.pdf"), "h%C3%A9llo.pdf");
+  }
+
+  #[test]
+  fn sanitize_filename_and_object_path() {
+    assert_eq!(sanitize_filename("dir/../my file: x.pdf"), "my_file__x.pdf");
+    assert_eq!(sanitize_filename(""), "upload");
+    assert_eq!(
+      make_object_path("team-1", "u1", "a b.pdf"),
+      "parse-uploads/team-1/u1/a_b.pdf"
+    );
+  }
+
+  #[test]
+  fn unsupported_parse_options_follow_the_original_messages() {
+    assert_eq!(
+      get_unsupported_parse_option_error(&ScrapeOptions::default()),
+      None
+    );
+
+    let actions = ScrapeOptions {
+      actions: Some(vec![firecrawl_types::options::Action::Click {
+        selector: "#x".to_string(),
+        all: false,
+      }]),
+      ..ScrapeOptions::default()
+    };
+    assert_eq!(
+      get_unsupported_parse_option_error(&actions),
+      Some("Parse uploads do not support actions.")
+    );
+
+    let screenshot = ScrapeOptions {
+      formats: vec![Format::Screenshot {
+        full_page: false,
+        quality: None,
+        viewport: None,
+      }],
+      ..ScrapeOptions::default()
+    };
+    assert_eq!(
+      get_unsupported_parse_option_error(&screenshot),
+      Some("Parse uploads do not support screenshot output.")
+    );
+
+    let wait = ScrapeOptions {
+      wait_for: 100,
+      ..ScrapeOptions::default()
+    };
+    assert_eq!(
+      get_unsupported_parse_option_error(&wait),
+      Some("Parse uploads do not support waitFor.")
+    );
+
+    let location = ScrapeOptions {
+      location: Some(firecrawl_types::options::Location {
+        country: Some("US".to_string()),
+        languages: None,
+      }),
+      ..ScrapeOptions::default()
+    };
+    assert_eq!(
+      get_unsupported_parse_option_error(&location),
+      Some("Parse uploads do not support location overrides.")
+    );
+
+    let mobile = ScrapeOptions {
+      mobile: true,
+      ..ScrapeOptions::default()
+    };
+    assert_eq!(
+      get_unsupported_parse_option_error(&mobile),
+      Some("Parse uploads do not support mobile rendering.")
+    );
+  }
+
+  #[test]
+  fn parse_api_normalizes_fc_prefixed_keys() {
+    assert_eq!(
+      parse_api("fc-0123456789ab4cde8123456789abcdef"),
+      "01234567-89ab-4cde-8123-456789abcdef"
+    );
+    assert_eq!(
+      parse_api("01234567-89ab-4cde-8123-456789abcdef"),
+      "01234567-89ab-4cde-8123-456789abcdef"
+    );
+    // Too short for the uuid shape: the prefix is still removed.
+    assert_eq!(parse_api("fc-short"), "short");
+  }
+
+  // ---- uploadRef scheme -----------------------------------------------------
+
+  #[test]
+  fn upload_ref_signs_and_verifies_round_trip() {
+    let payload = upload_ref_payload();
+    let signed = match sign_upload_ref_with_secret(TEST_SECRET, &payload) {
+      Ok(signed) => signed,
+      Err(message) => panic!("sign failed: {message}"),
+    };
+    assert!(signed.contains('.'), "signed ref: {signed}");
+    let verified = match verify_upload_ref_with_secret(TEST_SECRET, &signed) {
+      Ok(payload) => payload,
+      Err(message) => panic!("verify failed: {message}"),
+    };
+    assert_eq!(verified.upload_id, payload.upload_id);
+    assert_eq!(verified.driver, "local");
+    assert_eq!(verified.filename, "x.pdf");
+    assert_eq!(verified.content_type, payload.content_type);
+  }
+
+  #[test]
+  fn upload_ref_rejects_tampering_and_bad_shapes() {
+    let payload = upload_ref_payload();
+    let signed = match sign_upload_ref_with_secret(TEST_SECRET, &payload) {
+      Ok(signed) => signed,
+      Err(message) => panic!("sign failed: {message}"),
+    };
+
+    // Tampered payload: flip the first byte of the encoded payload.
+    let mut parts = signed.split('.');
+    let encoded = parts.next().unwrap_or_default().to_string();
+    let signature = parts.next().unwrap_or_default().to_string();
+    let mut flipped = Vec::new();
+    for (index, byte) in encoded.bytes().enumerate() {
+      flipped.push(if index == 0 { byte ^ 0x01 } else { byte });
+    }
+    let tampered = format!(
+      "{}.{}",
+      String::from_utf8(flipped).unwrap_or_default(),
+      signature
+    );
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, &tampered), Err(message) if message == "Invalid uploadRef signature.")
+    );
+
+    // Wrong number of parts / empty parts.
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, "only-one-part"), Err(message) if message == "Invalid uploadRef format.")
+    );
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, "a.b.c"), Err(message) if message == "Invalid uploadRef format.")
+    );
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, ".x"), Err(message) if message == "Invalid uploadRef format.")
+    );
+
+    // A secret mismatch is a signature failure, not a format failure.
+    assert!(
+      matches!(verify_upload_ref_with_secret("other-secret", &signed), Err(message) if message == "Invalid uploadRef signature.")
+    );
+
+    // Expired.
+    let expired = UploadRefPayload {
+      expires_at: now_ms().saturating_sub(1_000),
+      ..payload.clone()
+    };
+    let signed_expired = match sign_upload_ref_with_secret(TEST_SECRET, &expired) {
+      Ok(signed) => signed,
+      Err(message) => panic!("sign failed: {message}"),
+    };
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, &signed_expired), Err(message) if message == "uploadRef has expired.")
+    );
+
+    // A maxBytes over the cap fails the strict payload check.
+    let oversized = UploadRefPayload {
+      max_bytes: PARSE_UPLOAD_MAX_BYTES.saturating_add(1),
+      ..payload
+    };
+    let signed_oversized = match sign_upload_ref_with_secret(TEST_SECRET, &oversized) {
+      Ok(signed) => signed,
+      Err(message) => panic!("sign failed: {message}"),
+    };
+    assert!(
+      matches!(verify_upload_ref_with_secret(TEST_SECRET, &signed_oversized), Err(message) if message == "Invalid uploadRef format.")
+    );
+  }
+
+  #[test]
+  fn upload_ref_payload_serializes_in_the_signed_field_order() {
+    // The signed bytes must match the original's JSON.stringify order:
+    // v, driver, uploadId, teamId, objectPath, filename, contentType,
+    // expiresAt, maxBytes.
+    let payload = upload_ref_payload();
+    let encoded = match sign_upload_ref_with_secret(TEST_SECRET, &payload) {
+      Ok(signed) => signed,
+      Err(message) => panic!("sign failed: {message}"),
+    };
+    let encoded_payload = encoded.split('.').next().unwrap_or_default();
+    let decoded = URL_SAFE_NO_PAD
+      .decode(encoded_payload.as_bytes())
+      .ok()
+      .and_then(|bytes| String::from_utf8(bytes).ok())
+      .unwrap_or_default();
+    assert!(
+      decoded.starts_with(r#"{"v":1,"driver":"local","uploadId":"#),
+      "decoded payload: {decoded}"
+    );
+    assert!(
+      decoded.contains(r#""teamId":"bypass""#),
+      "decoded payload: {decoded}"
+    );
+    assert!(
+      decoded.ends_with(r#""maxBytes":52428800}"#),
+      "decoded payload: {decoded}"
+    );
+  }
+
+  // ---- the local driver -----------------------------------------------------
+
+  #[test]
+  fn local_driver_prepare_receive_read_delete_flow() {
+    let upload_id = Uuid::now_v7().to_string();
+    commit_local_upload(
+      &upload_id,
+      "a.html",
+      Some("text/html"),
+      TEAM_ID,
+      now_ms().saturating_add(60_000),
+      1024,
+    );
+    let stored = StoredUploadRef {
+      upload_id: upload_id.clone(),
+      team_id: TEAM_ID.to_string(),
+      object_path: "parse-uploads/x/a.html".to_string(),
+      max_bytes: 1024,
+    };
+
+    // Before any bytes arrive, read reports the original's message.
+    assert!(
+      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
+    );
+
+    receive_local_upload(&upload_id, TEAM_ID, b"<h1>ok</h1>")
+      .ok()
+      .unwrap_or(());
+    assert_eq!(
+      read_local_upload(&stored).ok().unwrap_or_default(),
+      b"<h1>ok</h1>".to_vec()
+    );
+
+    // A different team never sees the record.
+    let wrong_team = StoredUploadRef {
+      team_id: "other".to_string(),
+      ..stored.clone()
+    };
+    assert!(
+      matches!(read_local_upload(&wrong_team), Err(message) if message.contains("not available"))
+    );
+
+    // The size cap answer.
+    let small = StoredUploadRef {
+      max_bytes: 4,
+      ..stored.clone()
+    };
+    assert!(
+      matches!(read_local_upload(&small), Err(message) if message == "Uploaded file exceeds maximum size of 50MB.")
+    );
+
+    delete_local_upload(&upload_id);
+    assert!(
+      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
+    );
+    // Deleting a missing object is ignored.
+    delete_local_upload(&upload_id);
+  }
+
+  #[test]
+  fn expired_records_are_reclaimed() {
+    let upload_id = Uuid::now_v7().to_string();
+    commit_local_upload(
+      &upload_id,
+      "a.html",
+      None,
+      TEAM_ID,
+      now_ms().saturating_sub(1_000),
+      1024,
+    );
+    receive_local_upload(&upload_id, TEAM_ID, b"x")
+      .ok()
+      .unwrap_or(());
+    let stored = StoredUploadRef {
+      upload_id,
+      team_id: TEAM_ID.to_string(),
+      object_path: String::new(),
+      max_bytes: 1024,
+    };
+    // The next pass cleans the expired record out.
+    assert!(
+      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
+    );
+  }
+
+  #[test]
+  fn receive_rejects_unknown_uploads_and_oversized_bodies() {
+    let refusal = receive_local_upload("missing", TEAM_ID, b"x");
+    assert!(
+      matches!(&refusal, Err(r) if r.code == "NOT_FOUND" && r.status == StatusCode::NOT_FOUND)
+    );
+
+    let upload_id = Uuid::now_v7().to_string();
+    commit_local_upload(
+      &upload_id,
+      "a.html",
+      None,
+      TEAM_ID,
+      now_ms().saturating_add(60_000),
+      8,
+    );
+    let refusal = receive_local_upload(&upload_id, TEAM_ID, b"0123456789");
+    assert!(matches!(&refusal, Err(r) if r.code == "BAD_REQUEST"
+        && r.message == "Uploaded file exceeds maximum size of 50MB."));
+  }
+
+  // ---- the multipart path ---------------------------------------------------
+
+  /// A minimal router that runs the multipart branch in isolation, the way
+  /// the original's tests exercise the express app.
+  async fn serve_multipart(
+    app: Router,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+  ) -> (StatusCode, serde_json::Value) {
+    let mut builder = axum::http::Request::builder()
+      .method(axum::http::Method::POST)
+      .uri("/");
+    if let Some(content_type) = content_type {
+      builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    let request = builder
+      .body(axum::body::Body::from(body))
+      .unwrap_or_else(|_| axum::http::Request::new(axum::body::Body::empty()));
+    let response = match app.oneshot(request).await {
+      Ok(response) => response,
+      Err(never) => match never {},
+    };
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+      .await
+      .ok()
+      .unwrap_or_default();
+    let parsed = serde_json::from_slice(bytes.as_ref())
+      .ok()
+      .unwrap_or_default();
+    (parts.status, parsed)
+  }
+
+  /// One multipart part: (field name, optional filename, optional content
+  /// type, body bytes).
+  type MultipartPart<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [u8]);
+
+  fn multipart_body(boundary: &str, parts: &[MultipartPart<'_>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, filename, content_type, data) in parts {
+      body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+      match filename {
+        Some(filename) => body.extend_from_slice(
+          format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n")
+            .as_bytes(),
+        ),
+        None => body.extend_from_slice(
+          format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes(),
+        ),
+      }
+      if let Some(content_type) = content_type {
+        body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+      }
+      body.extend_from_slice(b"\r\n");
+      body.extend_from_slice(data);
+      body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+  }
+
+  async fn echo_multipart(multipart: axum::extract::Multipart) -> Result<Json<Value>, ApiError> {
+    let (file, options) = parse_multipart(multipart).await?;
+    Ok(Json(json!({
+      "filename": file.filename,
+      "contentType": file.content_type,
+      "kind": file.kind.as_str(),
+      "size": file.data.len(),
+      "options": options,
+    })))
+  }
+
+  #[tokio::test]
+  async fn multipart_file_and_options_parse_like_the_middleware() {
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body(
+      "XyZ123",
+      &[
+        (
+          "file",
+          Some("report.pdf"),
+          Some("application/pdf"),
+          b"%PDF-1.4 fake",
+        ),
+        ("options", None, None, b"{\"formats\":[\"markdown\"]}"),
+      ],
+    );
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed.get("filename"), Some(&json!("report.pdf")));
+    assert_eq!(parsed.get("kind"), Some(&json!("pdf")));
+    assert_eq!(parsed.get("size"), Some(&json!(13)));
+    assert_eq!(
+      parsed.get("options"),
+      Some(&json!({ "formats": ["markdown"] }))
+    );
+  }
+
+  #[tokio::test]
+  async fn multipart_without_a_file_answers_the_missing_file_body() {
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body("XyZ123", &[("options", None, None, b"{}")]);
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      parsed,
+      json!({
+        "success": false,
+        "code": "BAD_REQUEST",
+        "error": "Missing file upload. Send multipart/form-data with a 'file' field and optional 'options' JSON string.",
+      })
+    );
+  }
+
+  #[tokio::test]
+  async fn multipart_unsupported_files_answer_the_extension_list() {
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body("XyZ123", &[("file", Some("movie.mp4"), None, b"junk")]);
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parsed.get("code"), Some(&json!("UNSUPPORTED_FILE_TYPE")));
+    assert_eq!(
+      parsed.get("error"),
+      Some(&json!(format!(
+        "Unsupported upload type. Supported file extensions: {}",
+        get_supported_parse_file_types(IMAGE_OCR_ENABLED)
+      )))
+    );
+  }
+
+  #[tokio::test]
+  async fn multipart_second_file_is_an_unexpected_field() {
+    // multer's `.single("file")` refuses a second file part.
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body(
+      "XyZ123",
+      &[
+        ("file", Some("a.html"), None, b"<p>a</p>"),
+        ("file", Some("b.html"), None, b"<p>b</p>"),
+      ],
+    );
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parsed.get("error"), Some(&json!("Unexpected field")));
+
+    // A file part under another name is refused too.
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body(
+      "XyZ123",
+      &[
+        ("file", Some("a.html"), None, b"<p>a</p>"),
+        ("file2", Some("b.html"), None, b"<p>b</p>"),
+      ],
+    );
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parsed.get("error"), Some(&json!("Unexpected field")));
+  }
+
+  #[tokio::test]
+  async fn multipart_options_must_be_a_json_object() {
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body(
+      "XyZ123",
+      &[
+        ("file", Some("a.html"), None, b"<p>x</p>"),
+        ("options", None, None, b"[1, 2]"),
+      ],
+    );
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      parsed.get("error"),
+      Some(&json!("The 'options' field must parse to a JSON object."))
+    );
+
+    let app = Router::new().route("/", post(echo_multipart));
+    let body = multipart_body(
+      "XyZ123",
+      &[
+        ("file", Some("a.html"), None, b"<p>x</p>"),
+        ("options", None, None, b"{not json"),
+      ],
+    );
+    let (status, parsed) =
+      serve_multipart(app, Some("multipart/form-data; boundary=XyZ123"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      parsed.get("error"),
+      Some(&json!(
+        "Invalid JSON in the 'options' field. Provide a valid JSON string."
+      ))
+    );
+  }
+
+  #[test]
+  fn validate_parse_options_rejects_raw_base64_and_bad_wait_for() {
+    let raw_base64 = ScrapeOptions {
+      formats: vec![Format::RawBase64],
+      ..ScrapeOptions::default()
+    };
+    assert!(
+      matches!(validate_parse_options(&raw_base64), Err(ApiError::BadRequest { message }) if message == "The rawBase64 format is not supported for parse uploads")
+    );
+
+    let long_wait = ScrapeOptions {
+      wait_for: 6_000,
+      timeout: Some(10_000),
+      ..ScrapeOptions::default()
+    };
+    assert!(
+      matches!(validate_parse_options(&long_wait), Err(ApiError::BadRequest { message }) if message == "waitFor must not exceed half of timeout")
+    );
+
+    assert!(validate_parse_options(&ScrapeOptions::default()).is_ok());
+  }
+
+  #[test]
+  fn force_engine_maps_kinds_and_refuses_images() {
+    assert!(matches!(
+      get_parse_force_engine(UploadedFileKind::Pdf),
+      Ok(Engine::Pdf)
+    ));
+    assert!(matches!(
+      get_parse_force_engine(UploadedFileKind::Document),
+      Ok(Engine::Document)
+    ));
+    assert!(matches!(
+      get_parse_force_engine(UploadedFileKind::Html),
+      Ok(Engine::Fetch)
+    ));
+    let error = match get_parse_force_engine(UploadedFileKind::Image) {
+      Err(ApiError::Coded { code, message, .. }) => (code, message),
+      other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(error.0, "UNSUPPORTED_FILE_TYPE");
+    assert!(error.1.contains("Supported file extensions: "));
+  }
+}

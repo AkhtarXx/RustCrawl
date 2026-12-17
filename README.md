@@ -1,0 +1,48 @@
+# Firecrawl in Rust
+
+**Self-hosted web scraping, crawling, and document extraction.** A Rust port of the [Firecrawl](https://github.com/firecrawl/firecrawl) serving stack with a v2 HTTP API, Redis-backed jobs, and Chromium rendering.
+
+[Quickstart](#quickstart) · [Benchmarks](docs/BENCHMARKS.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
+
+## Performance
+
+[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.15 seconds for upstream and 1.75 seconds for Rust. A 48-document crawl took 15.18 seconds for upstream and 1.80 seconds for Rust.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
+
+Both stacks passed **144/144** checks at 48 concurrent requests. Both returned every expected document in the batch and crawl tests. The 17 December 2026 comparison used a private four-vCPU Linux runner, the same fixture origin, and each stack’s own queue and browser configuration. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
+
+## Quickstart
+
+Run from the repository root with Docker Compose v2 and BuildKit.
+
+```sh
+cp .env.example .env
+docker compose up -d --build
+```
+
+```sh
+curl --fail-with-body http://127.0.0.1:3002/v2/scrape \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","formats":["markdown"]}'
+```
+
+This starts the API on port 3002, a Redis-backed worker, and a Chromium sidecar. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md).
+
+## What runs in Rust
+
+| Capability | Implementation |
+| --- | --- |
+| Scrape and browser rendering | HTTP fetch, Chromium over CDP, extraction, and Markdown conversion |
+| Crawl and map | Discovery, scope, robots rules, sitemaps, batches, and job status |
+| Documents | PDF and document parsing, local file upload, and OCR for scanned PDFs |
+| Search and extraction | Configurable search providers and OpenAI-compatible or Ollama model backends |
+| Job processing | Rust workers and BullMQ on Redis |
+
+The audit covers **1,573 tracked upstream entries** at a pinned commit. Of **215 in-scope files under `apps/api/src`**, 94 have a Rust reimplementation, 49 have a replacement, 47 are partial, and 25 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+
+### Deployment status
+
+Use one worker for evaluation. The tested multi-worker deployment exceeded its configured team-wide job limit, and the public readiness endpoint still returned HTTP 200 when Redis was paused. Upstream NuQ compatibility, provider extension points, and the isolated PDF.js fallback remain gaps. [Verification and remaining work](docs/BENCHMARKS.md#recovery-and-replica-tests)
+
+## Contributing and licensing
+
+Start with the [contribution guide](CONTRIBUTING.md). This project carries over and modifies Firecrawl’s native Rust core and ports its self-hosted orchestration. The workspace uses [AGPL-3.0-only](LICENSE). See [NOTICE](NOTICE.md) for upstream attribution and source provenance.
