@@ -59,11 +59,35 @@ x-common-env: &common-env
   PROXY_SERVER: ${PROXY_SERVER:-}
   PROXY_USERNAME: ${PROXY_USERNAME:-}
   PROXY_PASSWORD: ${PROXY_PASSWORD:-}
-  SEARXNG_ENDPOINT: ${SEARXNG_ENDPOINT:-}
+  # Built-in RustXNG service answers the SearXNG-compatible JSON API.
+  SEARXNG_ENDPOINT: ${SEARXNG_ENDPOINT:-http://rustxng:29483}
   SEARXNG_ENGINES: ${SEARXNG_ENGINES:-}
   SEARXNG_CATEGORIES: ${SEARXNG_CATEGORIES:-}
 
 services:
+  # Rust metasearch service (SearXNG-compatible JSON API). It is the default
+  # backend for /v2/search; point SEARXNG_ENDPOINT elsewhere to use an
+  # external SearXNG/RustXNG instance instead.
+  rustxng:
+    image: ghcr.io/sahenjp/rustxng:0.41.0
+    restart: unless-stopped
+    command: ["--profile", "${RUSTXNG_PROFILE:-standard}", "--bind", "0.0.0.0", "--port", "29483"]
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: 2.0
+    mem_limit: 2G
+    memswap_limit: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"
+
   playwright-service:
     # The Rust browser service. Upstream's ghcr.io/firecrawl/playwright-service
     # speaks the same protocol and can stand in for it.
@@ -112,6 +136,8 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      rustxng:
+        condition: service_started
       playwright-service:
         condition: service_started
     ports:

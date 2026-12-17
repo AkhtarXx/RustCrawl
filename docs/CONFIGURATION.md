@@ -12,7 +12,7 @@ export REDIS_URL=redis://127.0.0.1:6379
 export FIRECRAWL_LOCAL_BROWSER=auto
 ```
 
-Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in separate terminals with the same environment. Built-in rendering requires an installed Chrome or Chromium. An alternative is the standalone `firecrawl-browser` binary and `PLAYWRIGHT_MICROSERVICE_URL`. Native OCR requires Poppler and Tesseract. The Compose images include the browser and OCR packages in their respective services.
+Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in separate terminals with the same environment. Built-in rendering requires an installed Chrome or Chromium. An alternative is the standalone `firecrawl-browser` binary and `PLAYWRIGHT_MICROSERVICE_URL`. Native OCR requires Poppler and Tesseract. The Compose images include the browser and OCR packages in their respective services. For `/v2/search` without Compose, start RustXNG locally and set `SEARXNG_ENDPOINT=http://127.0.0.1:29483` (see [Search with RustXNG](#search-with-rustxng)).
 
 ### Core
 
@@ -42,7 +42,8 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | -------- | ------- | ------- |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `MODEL_NAME` | unset | LLM features (JSON extraction, summary) via an OpenAI-compatible API |
 | `OLLAMA_BASE_URL` | unset | Use Ollama instead of OpenAI |
-| `SEARXNG_ENDPOINT` / `SEARXNG_ENGINES` / `SEARXNG_CATEGORIES` | unset | SearXNG backend for `/v2/search` |
+| `SEARXNG_ENDPOINT` / `SEARXNG_ENGINES` / `SEARXNG_CATEGORIES` | compose: `http://rustxng:29483` | SearXNG-compatible search backend for `/v2/search` (RustXNG by default in Compose) |
+| `RUSTXNG_PROFILE` | compose: `standard` | RustXNG provider profile (`standard`, `clean`, `full`); read by Compose when starting the `rustxng` service |
 | `BULL_AUTH_KEY` / `BULL_AUTH_KEY_PREVIOUS` | unset | Enables key-protected admin routes |
 | `PROXY_SERVER` / `PROXY_USERNAME` / `PROXY_PASSWORD` | unset | Proxy for scraping, pages in the browser included (`http://` only) |
 | `FIRECRAWL_LOCAL_BROWSER` | unset | `auto` renders JS pages in the machine's own Chrome when no browser service is set |
@@ -79,3 +80,27 @@ file next to `docker-compose.yaml`.
 Use `GET /health/liveness` to check that the API can respond. Use `GET /health/readiness` to check the same API and its queue connection. Readiness returns HTTP 503 when Redis fails its one-second probe.
 
 Workers in one deployment should use the same Redis database and `MAX_CONCURRENT_JOBS` value. Every replica must run a release that uses Redis leases to participate in the same team limit. The limit applies to queued scrape jobs handled by those workers.
+
+## Search with RustXNG
+
+Docker Compose starts a pinned [RustXNG](https://github.com/sahenjp/RustXNG) service (`ghcr.io/sahenjp/rustxng:0.41.0`) and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. RustXNG is a Rust metasearch engine with a SearXNG-compatible JSON API. The API's existing SearXNG provider talks to it directly, and DuckDuckGo remains the fallback when a query returns no results.
+
+RustXNG profiles (`RUSTXNG_PROFILE`, default `standard`):
+
+| Profile | Sources |
+| ------- | ------- |
+| `standard` | 35 keyless open APIs, RSS and JSON providers (Wikimedia, GitHub, Stack Overflow, arXiv, Crossref, Europe PMC, MWMBL, crates.io and others) |
+| `clean` | Local crawl and Wikipedia-dump indexes only; no external search requests |
+| `full` | Adds HTML providers whose terms restrict automated access; review RustXNG's provider ledger before enabling |
+
+The RustCrawl search client sends RustXNG's additive query parameters when they apply: `max_results`, `include_domains`, `exclude_domains` and `time_range` (mapped from `tbs` values `qdr:d|w|m|y`). A stock SearXNG instance ignores unknown parameters, so pointing `SEARXNG_ENDPOINT` at an external SearXNG service still works.
+
+To run without Compose, use a RustXNG release binary or build the pinned source checkout in `vendor/rustxng`:
+
+```sh
+cargo build --release --locked --manifest-path vendor/rustxng/Cargo.toml
+./vendor/rustxng/target/release/rustxng --profile standard --bind 127.0.0.1 --port 29483
+export SEARXNG_ENDPOINT=http://127.0.0.1:29483
+```
+
+See [docs/RUSTXNG.md](RUSTXNG.md) for the integration contract, profiles, and verification commands.

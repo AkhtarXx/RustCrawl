@@ -3,6 +3,8 @@
 target/*
 !target/linux-bins/
 firecrawl-original/
+# RustXNG is a pinned source submodule for local builds; Compose uses its image.
+vendor/rustxng/
 
 # Local environment files (never bake into images)
 .env

@@ -99,9 +99,10 @@ async fn provider_dispatch(config: &Config, query: SearchQuery) -> SearchRespons
 /// The searxng provider of `search/providers.ts`: `filterWebByDomains`
 /// applies the include/exclude constraints SearXNG may not enforce, and a
 /// provider with no results returns null so the dispatcher keeps trying.
+/// The same endpoint setting accepts a SearXNG-compatible RustXNG service.
 async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<SearchResponse> {
   config.searxng_endpoint.as_ref()?;
-  tracing::info!("Using searxng search");
+  tracing::info!("Using searxng-compatible search backend");
   let answer = searxng_search(
     config,
     SearxngQuery {
@@ -115,6 +116,9 @@ async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<Search
         location: query.location.clone(),
         safe: query.safe,
         page: None,
+        include_domains: query.include_domains.clone(),
+        exclude_domains: query.exclude_domains.clone(),
+        timeout: Some(query.timeout),
       },
     },
   )

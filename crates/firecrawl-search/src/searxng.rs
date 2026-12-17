@@ -8,6 +8,14 @@
 //! Pages of 20 results are fetched until the requested count is covered.
 //! Any transport, status or parse failure is logged and answered with an
 //! empty response, exactly like the original's try/catch.
+//!
+//! RustXNG (https://github.com/sahenjp/RustXNG) speaks the same JSON API and
+//! accepts a few additive query parameters. RustCrawl sends them as well:
+//! `max_results`, `include_domains`, `exclude_domains` and `time_range`.
+//! SearXNG ignores unknown parameters, so the upstream-compatible behavior is
+//! unchanged when the endpoint is a plain SearXNG instance.
+
+use std::time::Duration;
 
 use firecrawl_types::Config;
 use serde::Deserialize;
@@ -30,6 +38,11 @@ pub(crate) struct SearxngOptions {
   pub location: Option<String>,
   pub safe: Option<bool>,
   pub page: Option<u32>,
+  /// Domain filters forwarded to RustXNG's additive query parameters.
+  pub include_domains: Vec<String>,
+  pub exclude_domains: Vec<String>,
+  /// Per-request timeout in milliseconds from the v2 search request.
+  pub timeout: Option<u64>,
 }
 
 /// The query handed to the backend: the built query plus its options.
@@ -50,10 +63,14 @@ struct SearxngApiResult {
   _score: Option<f64>,
 }
 
-/// SearXNG's JSON reply (`SearxngApiResponse`).
+/// SearXNG's JSON reply (`SearxngApiResponse`). `unresponsive_engines` is
+/// present in SearXNG and RustXNG responses; it is logged rather than
+/// forwarded because the v2 response schema has no field for it.
 #[derive(Debug, Deserialize)]
 struct SearxngApiResponse {
   results: Option<Vec<SearxngApiResult>>,
+  #[serde(default)]
+  unresponsive_engines: Option<Vec<serde_json::Value>>,
 }
 
 /// `fetchPage`'s URL: the endpoint with one trailing slash removed plus
@@ -66,6 +83,64 @@ fn search_url(endpoint: &str) -> String {
 /// `Math.ceil(requestedResults / resultsPerPage)` with the 1-page minimum.
 fn pages_to_fetch(requested: u32) -> u32 {
   requested.div_ceil(RESULTS_PER_PAGE).max(1)
+}
+
+/// Map Google-style `tbs` recency filters to the `time_range` parameter
+/// understood by both SearXNG and RustXNG. Other `tbs` values are left to
+/// the backend, which is the upstream behavior.
+fn time_range_from_tbs(tbs: &str) -> Option<&'static str> {
+  match tbs {
+    "qdr:d" => Some("day"),
+    "qdr:w" => Some("week"),
+    "qdr:m" => Some("month"),
+    "qdr:y" => Some("year"),
+    _ => None,
+  }
+}
+
+/// Query parameters for one page. The first five keep the upstream order;
+/// the additive parameters are ignored by a stock SearXNG instance and
+/// understood by RustXNG.
+fn search_params(
+  config: &Config,
+  query: &str,
+  options: &SearxngOptions,
+  page: u32,
+) -> Vec<(&'static str, String)> {
+  let mut params: Vec<(&'static str, String)> = vec![
+    ("q", query.to_string()),
+    (
+      "engines",
+      config.searxng_engines.clone().unwrap_or_default(),
+    ),
+    (
+      "categories",
+      config.searxng_categories.clone().unwrap_or_default(),
+    ),
+    ("pageno", page.to_string()),
+    ("format", "json".to_string()),
+  ];
+  if let Some(lang) = options.lang.as_deref() {
+    params.push(("language", lang.to_string()));
+  }
+  // 2 = strict; omitted otherwise so the instance default applies.
+  if options.safe == Some(true) {
+    params.push(("safesearch", "2".to_string()));
+  }
+  if options.num_results > 0 {
+    // RustXNG caps max_results at 200; clamp so the parameter is valid there.
+    params.push(("max_results", options.num_results.clamp(1, 200).to_string()));
+  }
+  if !options.include_domains.is_empty() {
+    params.push(("include_domains", options.include_domains.join(",")));
+  }
+  if !options.exclude_domains.is_empty() {
+    params.push(("exclude_domains", options.exclude_domains.join(",")));
+  }
+  if let Some(time_range) = options.tbs.as_deref().and_then(time_range_from_tbs) {
+    params.push(("time_range", time_range.to_string()));
+  }
+  params
 }
 
 fn map_results(results: Vec<SearxngApiResult>) -> Vec<WebSearchResult> {
@@ -99,38 +174,28 @@ async fn fetch_page(
   options: &SearxngOptions,
   page: u32,
 ) -> Result<Vec<WebSearchResult>, reqwest::Error> {
-  // Param order mirrors the original: q, language, engines, categories,
-  // pageno, format, [safesearch]. Empty engines/categories are sent as
-  // empty values, exactly like axios serializes `""`.
-  let mut params: Vec<(&str, String)> = vec![
-    ("q", query.to_string()),
-    (
-      "engines",
-      config.searxng_engines.clone().unwrap_or_default(),
-    ),
-    (
-      "categories",
-      config.searxng_categories.clone().unwrap_or_default(),
-    ),
-    ("pageno", page.to_string()),
-    ("format", "json".to_string()),
-  ];
-  if let Some(lang) = options.lang.as_deref() {
-    params.push(("language", lang.to_string()));
-  }
-  // 2 = strict; omitted otherwise so the instance default applies.
-  if options.safe == Some(true) {
-    params.push(("safesearch", "2".to_string()));
-  }
-
-  let response = client
+  let params = search_params(config, query, options, page);
+  let mut request = client
     .get(url)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
-    .query(&params)
-    .send()
-    .await?
-    .error_for_status()?;
+    .query(&params);
+  if let Some(timeout_ms) = options.timeout.filter(|timeout| *timeout > 0) {
+    request = request.timeout(Duration::from_millis(timeout_ms));
+  }
+
+  let response = request.send().await?.error_for_status()?;
   let data: SearxngApiResponse = response.json().await?;
+  if let Some(unresponsive) = data
+    .unresponsive_engines
+    .as_ref()
+    .filter(|engines| !engines.is_empty())
+  {
+    tracing::warn!(
+      count = unresponsive.len(),
+      "Search backend reported unresponsive engines"
+    );
+    tracing::debug!(?unresponsive, "Unresponsive search engines");
+  }
   Ok(map_results(data.results.unwrap_or_default()))
 }
 
@@ -246,6 +311,67 @@ mod tests {
     )
     .await;
     assert_eq!(response, SearchResponse::default());
+  }
+
+  #[test]
+  fn search_params_include_rustxng_additive_options() {
+    let mut config = config_with(Some("http://rustxng.test"));
+    config.searxng_engines = Some("wikipedia".to_string());
+    config.searxng_categories = Some("general".to_string());
+    let options = SearxngOptions {
+      num_results: 250,
+      tbs: Some("qdr:w".to_string()),
+      lang: Some("en".to_string()),
+      safe: Some(true),
+      include_domains: vec!["example.com".to_string(), "docs.rs".to_string()],
+      exclude_domains: vec!["blocked.example".to_string()],
+      timeout: Some(1_500),
+      ..SearxngOptions::default()
+    };
+    let params = search_params(&config, "rust", &options, 2);
+    let get = |name: &str| {
+      params
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(get("q"), Some("rust"));
+    assert_eq!(get("engines"), Some("wikipedia"));
+    assert_eq!(get("categories"), Some("general"));
+    assert_eq!(get("pageno"), Some("2"));
+    assert_eq!(get("format"), Some("json"));
+    assert_eq!(get("language"), Some("en"));
+    assert_eq!(get("safesearch"), Some("2"));
+    // RustXNG caps max_results at 200.
+    assert_eq!(get("max_results"), Some("200"));
+    assert_eq!(get("include_domains"), Some("example.com,docs.rs"));
+    assert_eq!(get("exclude_domains"), Some("blocked.example"));
+    assert_eq!(get("time_range"), Some("week"));
+  }
+
+  #[test]
+  fn unknown_tbs_values_are_not_forwarded() {
+    assert_eq!(time_range_from_tbs("qdr:d"), Some("day"));
+    assert_eq!(time_range_from_tbs("qdr:w"), Some("week"));
+    assert_eq!(time_range_from_tbs("qdr:m"), Some("month"));
+    assert_eq!(time_range_from_tbs("qdr:y"), Some("year"));
+    assert_eq!(time_range_from_tbs("cdr:1,cd_min:1/1/2024"), None);
+  }
+
+  #[test]
+  fn unresponsive_engines_are_tolerated_in_the_response() -> Result<(), serde_json::Error> {
+    let parsed: SearxngApiResponse = serde_json::from_str(
+      r#"{
+        "results": [{"url": "https://example.com", "title": "Example", "content": "Text"}],
+        "unresponsive_engines": [["wikipedia", "Timeout"], ["mdn", "Timeout"]]
+      }"#,
+    )?;
+    assert_eq!(parsed.results.map(|results| results.len()), Some(1));
+    assert_eq!(
+      parsed.unresponsive_engines.map(|engines| engines.len()),
+      Some(2)
+    );
+    Ok(())
   }
 
   #[test]
