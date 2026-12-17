@@ -1,6 +1,6 @@
-# Firecrawl in Rust
+# RustCrawl
 
-**Self-hosted web scraping, crawling, and document extraction.** A Rust port of the [Firecrawl](https://github.com/firecrawl/firecrawl) serving stack with a v2 HTTP API, Redis-backed jobs, and Chromium rendering.
+**A self-hosted Rust port of Firecrawl for web scraping, crawling, and document extraction.** RustCrawl uses a v2 HTTP API, Redis-backed jobs, and Chromium rendering. [Upstream Firecrawl](https://github.com/firecrawl/firecrawl)
 
 [Quickstart](#quickstart) · [Benchmarks](docs/BENCHMARKS.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
 

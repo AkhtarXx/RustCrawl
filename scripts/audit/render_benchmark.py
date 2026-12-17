@@ -28,7 +28,7 @@ def card(ax, title, caption, original, rust, unit, lower):
     ax.text(0.061, 0.66, caption, color=SUBTLE, fontsize=10, va="center")
     ax.text(0.936, 0.81, f"{multiplier:.2f}×", ha="right", color=AMBER, fontsize=17, weight="bold", va="center")
     maximum = max(original, rust)
-    for y, label, value, color in [(0.45, "Original", original, GREY), (0.25, "Rust", rust, AMBER)]:
+    for y, label, value, color in [(0.45, "Firecrawl", original, GREY), (0.25, "RustCrawl", rust, AMBER)]:
         ax.text(0.061, y, label, color=INK, fontsize=10, va="center")
         ax.barh(y, 0.56, left=0.23, height=0.065, color=LINE, edgecolor="none")
         ax.barh(y, 0.56 * value / maximum, left=0.23, height=0.065, color=color, edgecolor="none")
@@ -40,8 +40,8 @@ def main():
     upstream, rust = replay["original"], replay["rust"]
     fig, axs = plt.subplots(2, 2, figsize=(11.8, 6.1), facecolor=GROUND)
     fig.subplots_adjust(left=0.047, right=0.953, top=0.767, bottom=0.139, hspace=0.14, wspace=0.07)
-    fig.text(0.05, 0.925, "Firecrawl serving performance", color=INK, fontsize=26, weight="bold")
-    fig.text(0.05, 0.849, "Original Firecrawl vs. the Rust port on one private Linux runner",
+    fig.text(0.05, 0.925, "RustCrawl performance", color=INK, fontsize=26, weight="bold")
+    fig.text(0.05, 0.849, "Original Firecrawl vs. RustCrawl on one private Linux runner",
              color=SUBTLE, fontsize=12)
     card(axs[0, 0], "48 concurrent requests", "p95 latency  /  lower is better",
          upstream["burst-c48"]["p95_ms"] / 1000, rust["burst-c48"]["p95_ms"] / 1000, "s", True)
