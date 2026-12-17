@@ -370,6 +370,11 @@ impl CrawlStore {
     Ok(Self { conn })
   }
 
+  /// Round-trip to the Redis instance that serves crawl and queue state.
+  pub async fn ping(&self) -> Result<(), QueueError> {
+    self.exec(&mut redis::cmd("PING")).await
+  }
+
   /// Runs a command once, propagating failures (the original's
   /// non-retried pipelines report the first error and throw).
   async fn exec<T: redis::FromRedisValue>(&self, cmd: &mut redis::Cmd) -> Result<T, QueueError> {

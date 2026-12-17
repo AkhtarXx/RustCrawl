@@ -17,7 +17,7 @@ mod health;
 mod scrape_job;
 mod webhook;
 
-pub use concurrency::{ConcurrencyPermit, TeamConcurrencyLimiter};
+pub use concurrency::{ConcurrencyError, ConcurrencyPermit, TeamConcurrencyLimiter};
 pub use webhook::{
   DEFAULT_WEBHOOK_EVENTS, WebhookConfig, WebhookEvent, WebhookPayload, WebhookSendResult,
   WebhookSender, WebhookSenderContext, get_webhook_config, signature_header, spawn_webhook_event,
@@ -64,7 +64,7 @@ pub(crate) struct WorkerState {
   pub(crate) queue: QueueService,
   pub(crate) store: CrawlStore,
   pub(crate) redis: CrawlState,
-  pub(crate) concurrency: Arc<TeamConcurrencyLimiter>,
+  pub(crate) concurrency: TeamConcurrencyLimiter,
 }
 
 /// Worker failures, kept intentionally coarse: queue and crawl-state errors
@@ -252,12 +252,13 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
   let queue = QueueService::connect(&config).await.map_err(queue_error)?;
   let store = CrawlStore::connect(&config).await.map_err(queue_error)?;
   let redis = CrawlState::connect(&config).await?;
+  let concurrency = TeamConcurrencyLimiter::new(redis.connection());
   let state = Arc::new(WorkerState {
     config: config.clone(),
     queue,
     store,
     redis,
-    concurrency: Arc::new(TeamConcurrencyLimiter::default()),
+    concurrency,
   });
 
   let concurrency = config.num_workers_per_queue.max(1) as usize;

@@ -44,9 +44,8 @@ use firecrawl_types::options::{Parser, PdfMode};
 use firecrawl_types::{
   Config, Document, DocumentMetadata, ProxyUsed, ScrapeFailure, ScrapeOptions,
 };
-use futures::stream::{FuturesUnordered, StreamExt};
 use meta::{Engine, FallbackEntry, FeatureFlag, engine_max_reasonable_time, select_fallback_list};
-use tokio::task::AbortHandle;
+use tokio::task::JoinSet;
 
 use crate::download::file_size_limit_reason;
 use crate::formats::{
@@ -305,15 +304,9 @@ async fn scrape_url_loop(
   let deadline = tokio::time::Instant::now().checked_add(timeout);
 
   let mut remaining: Vec<FallbackEntry> = fallback_list;
-  type EngineOutcome = (
-    Engine,
-    BTreeSet<FeatureFlag>,
-    Result<Result<EngineScrapeResult, ScrapeFailure>, tokio::task::JoinError>,
-  );
-  let mut in_flight: FuturesUnordered<
-    std::pin::Pin<Box<dyn std::future::Future<Output = EngineOutcome> + Send>>,
-  > = FuturesUnordered::new();
-  let mut abort_handles: Vec<AbortHandle> = Vec::new();
+  // Dropping the parent scrape must stop outstanding requests, including
+  // cancellation after a worker loses its Redis concurrency lease.
+  let mut in_flight = JoinSet::new();
   let mut engines_attempted: Vec<Engine> = Vec::new();
 
   // Start engines one at a time; after each start, wait for it (and any
@@ -335,14 +328,11 @@ async fn scrape_url_loop(
       let task_meta = Arc::clone(&meta);
       let task_config = config.clone();
       let engine = entry.engine;
-      let handle = tokio::spawn(async move { run_engine(task_meta, &task_config, engine).await });
-      abort_handles.push(handle.abort_handle());
       let unsupported_features = entry.unsupported_features;
-      let awaited = handle;
-      in_flight.push(Box::pin(async move {
-        let joined = awaited.await;
-        (engine, unsupported_features, joined)
-      }));
+      in_flight.spawn(async move {
+        let result = run_engine(task_meta, &task_config, engine).await;
+        (engine, unsupported_features, result)
+      });
       remaining.remove(0);
 
       let waterfall_at = start.checked_add(wait_until_waterfall);
@@ -353,24 +343,17 @@ async fn scrape_url_loop(
         tokio::select! {
           biased;
 
-          finished = in_flight.next() => {
-            let Some((engine, unsupported_features, joined)) = finished else { break };
+          finished = in_flight.join_next() => {
+            let Some(joined) = finished else { break };
             match joined {
-              Ok(Ok(result)) => {
-                // Snipe the remaining engines and return the winner.
-                for handle in &abort_handles {
-                  handle.abort();
-                }
+              Ok((_, unsupported_features, Ok(result))) => {
                 return Ok(WaterfallSuccess {
                   unsupported_features,
                   result,
                 });
               }
-              Ok(Err(failure)) => {
+              Ok((engine, _, Err(failure))) => {
                 if failure.aborts_engine_race() {
-                  for handle in &abort_handles {
-                    handle.abort();
-                  }
                   return Err(ScrapeFailure::NoEnginesLeft {
                     engines: engines_attempted.iter().map(|engine| engine.as_str()).collect::<Vec<_>>().join(", "),
                   });
@@ -405,9 +388,6 @@ async fn scrape_url_loop(
           }
 
           _ = sleep_until_deadline(deadline) => {
-            for handle in &abort_handles {
-              handle.abort();
-            }
             return Err(ScrapeFailure::Timeout { processing: None });
           }
         }

@@ -2325,10 +2325,25 @@ pub async fn team_queue_status_controller(
 // Health and root — controllers/health.ts and index.ts.
 // ---------------------------------------------------------------------------
 
-/// Both health endpoints answer `{"status":"ok"}`, like
-/// `controllers/health.ts`.
+/// Liveness checks that the API process can respond.
 pub async fn health_controller() -> Json<Value> {
   Json(json!({ "status": "ok" }))
+}
+
+/// Readiness also requires a responsive connection to the queue's Redis.
+pub async fn readiness_controller(State(state): State<Arc<AppState>>) -> Response {
+  if matches!(
+    tokio::time::timeout(Duration::from_secs(1), state.store.ping()).await,
+    Ok(Ok(()))
+  ) {
+    health_controller().await.into_response()
+  } else {
+    (
+      StatusCode::SERVICE_UNAVAILABLE,
+      Json(json!({ "status": "unready", "dependency": "redis" })),
+    )
+      .into_response()
+  }
 }
 
 pub async fn root_controller() -> Json<Value> {

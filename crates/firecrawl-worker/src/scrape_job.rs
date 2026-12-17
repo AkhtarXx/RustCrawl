@@ -523,7 +523,7 @@ async fn run_scrape(
   stored: Option<&Value>,
   internal: InternalOptions,
 ) -> Result<Value, bullmq::Error> {
-  // Per-team concurrency gate — `withSemaphore`'s coarse self-host port.
+  // The Redis lease is shared across workers processing the same team's jobs.
   let limit = crate::concurrency::TeamConcurrencyLimiter::limit_for(&state.config);
   let permit = match state
     .concurrency
@@ -531,7 +531,7 @@ async fn run_scrape(
     .await
   {
     Ok(permit) => permit,
-    Err(failure) => return Err(handle_scrape_failure(state, job_id, input, failure).await),
+    Err(error) => return Err(retryable_error(error.to_string())),
   };
 
   // Link discovery needs the page's HTML whatever formats were requested,
@@ -542,22 +542,27 @@ async fn run_scrape(
       .formats
       .push(firecrawl_types::options::Format::RawHtml);
   }
-  let scrape_future = firecrawl_scrape::scrape(
-    job_id.to_string(),
-    input.url.clone(),
-    options,
-    internal,
-    &state.config,
-  );
-  let document = match scrape_future.await {
-    Ok(document) => document,
-    Err(failure) => {
-      return Err(handle_scrape_failure(state, job_id, input, failure).await);
-    }
-  };
-
-  let result = finish_scrape_job(state, job_id, input, stored, document).await;
-  drop(permit);
+  let work = Box::pin(async {
+    let document = match firecrawl_scrape::scrape(
+      job_id.to_string(),
+      input.url.clone(),
+      options,
+      internal,
+      &state.config,
+    )
+    .await
+    {
+      Ok(document) => document,
+      Err(failure) => {
+        return Err(handle_scrape_failure(state, job_id, input, failure).await);
+      }
+    };
+    finish_scrape_job(state, job_id, input, stored, document).await
+  });
+  let result = permit
+    .run(work)
+    .await
+    .map_err(|error| retryable_error(error.to_string()))?;
   if result.is_ok() {
     state.store.record_most_recent_success(&input.team_id).await;
     firecrawl_telemetry::record_scrape_job_finished(&input.options, None);

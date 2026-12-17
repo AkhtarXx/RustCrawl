@@ -44,10 +44,10 @@ pub fn build_router(state: AppState) -> Router {
     .route("/e2e-test", get(c::e2e_test_controller))
     .route("/is-production", get(c::is_production_controller))
     // The original serves liveness and readiness at /health/liveness and
-    // /health/readiness; /health answers with the same body.
+    // /health/readiness also checks the queue's Redis connection.
     .route("/health", get(c::health_controller))
     .route("/health/liveness", get(c::health_controller))
-    .route("/health/readiness", get(c::health_controller))
+    .route("/health/readiness", get(c::readiness_controller))
     .merge(v2_router(state.clone()))
     .merge(admin_router(state.clone()))
     .fallback(not_found)
@@ -356,12 +356,11 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn health_endpoints_answer_the_original_body() {
+  async fn liveness_endpoints_answer_the_original_body() {
     let app = Router::new()
       .route("/health", get(c::health_controller))
-      .route("/health/liveness", get(c::health_controller))
-      .route("/health/readiness", get(c::health_controller));
-    for uri in ["/health", "/health/liveness", "/health/readiness"] {
+      .route("/health/liveness", get(c::health_controller));
+    for uri in ["/health", "/health/liveness"] {
       let (status, bytes, headers) = serve(app.clone(), "GET", uri).await;
       assert_eq!(status, StatusCode::OK);
       let body: serde_json::Value = serde_json::from_slice(bytes.as_ref())

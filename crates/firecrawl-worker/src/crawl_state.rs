@@ -62,6 +62,10 @@ impl CrawlState {
     Ok(Self { conn })
   }
 
+  pub(crate) fn connection(&self) -> ConnectionManager {
+    self.conn.clone()
+  }
+
   /// Runs a single Redis command that yields an integer reply. The
   /// connection manager is cloned per call, like the queue crate's
   /// `CrawlStore` — it is an `Arc` over one multiplexed socket, so every
