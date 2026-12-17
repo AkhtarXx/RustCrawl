@@ -7,7 +7,7 @@ authors = ["Firecrawl Rust contributors"]
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
-repository = "https://github.com/firecrawl/firecrawl"
+repository = "https://github.com/AkhtarXx/rustcrawl"
 version = "0.1.0"
 
 [workspace.dependencies]
