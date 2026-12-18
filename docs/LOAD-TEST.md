@@ -51,6 +51,26 @@ The separate paired accuracy run produced 47 of 74 normalized API matches. Both 
 
 [Independent-generator measurements and per-case validation](benchmarks/cloudflare-2026-12-18-independent.json)
 
+### HTTP/2 failure analysis and retest
+
+The follow-up used the same pinned builds, ten API replicas, ten separate generator VMs, and controlled HTTP fixtures. A diagnostic run with one HTTP/2 client pool per generator returned 581 protocol errors for RustCrawl and 946 for Firecrawl. The drivers recorded `ConnectionTerminated` with error code `0` (`NO_ERROR`) and last stream ID `19999`, the 10,000th client stream. The generator treated these connection shutdowns as failures for requests still in progress. The earlier run stored exception classes only, so a per-error attribution for its original totals is unavailable. [HTTP/2 GOAWAY semantics](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
+Limiting active dispatch alone still left 461 connection-termination errors and 172 client write errors on RustCrawl. The same run returned 7,849 edge HTTP 403 responses. Each carried `cf-mitigated: challenge` and a Cloudflare challenge page without the staging Worker marker. The available credentials returned HTTP 403 from Cloudflare Log Explorer, so the security rule that issued the challenges remains unverified. [Cloudflare challenge response detection](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
+
+The final retest distributed each generator's 10,000 attempts across four independent HTTP/2 pools, with at most 2,500 attempts per pool and 256 active dispatches per generator. It kept the same authenticated ingress and used zero retries. All 100,000 requests were offered together. The aggregate dispatch cap was 2,560, and the elapsed time includes waiting at the generators.
+
+| Metric | Firecrawl | RustCrawl |
+| --- | ---: | ---: |
+| Valid responses | 100,000/100,000 | 100,000/100,000 |
+| End-to-end wall time | 33.15 s | 16.68 s |
+| Valid responses/s | 3,016.42 | 5,995.08 |
+| Per-generator valid p99 including queue | 29.72–33.02 s | 10.74–15.93 s |
+| Per-generator valid p99 after dispatch | 1.33–2.23 s | 0.93–1.14 s |
+| Protocol errors and edge HTTP 403s | 0 | 0 |
+| Replicas ready afterward | 10/10 | 10/10 |
+
+The result establishes **1.99×** verified throughput on this 100,000-offer workload with bounded HTTP/2 dispatch. The challenge policy was unchanged, and the run supplies one observed zero-challenge result. [HTTP/2 stage results](benchmarks/cloudflare-2026-12-18-http2.json)
+
 ## Four-replica comparison
 
 Each of four Cloudflare Containers ran the two pinned stacks against the same loopback fixture in an isolated network namespace. Each container had four vCPUs and 12 GiB of memory. The APIs were measured one stack at a time within each replica. The generators had separate processes and shared their replica's compute. Both stacks had a 65,536-file-descriptor limit and ten browser page slots. The tested Rust API had a listen backlog of 32,768, 256 active requests, 1,024 waiting requests, and a five-second admission deadline. The pinned Firecrawl listener had a backlog of 511. The kernel backlog ceiling was 32,768.
