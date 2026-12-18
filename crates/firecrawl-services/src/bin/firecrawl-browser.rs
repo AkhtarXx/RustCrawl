@@ -75,6 +75,18 @@ async fn scrape(
       Json(page).into_response()
     }
     Err(BrowserError::BadRequest(message)) => error(StatusCode::BAD_REQUEST, message),
+    Err(BrowserError::Capacity) => (
+      [(axum::http::header::RETRY_AFTER, "1")],
+      error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The browser queue is at capacity.",
+      ),
+    )
+      .into_response(),
+    Err(BrowserError::Timeout) => error(
+      StatusCode::GATEWAY_TIMEOUT,
+      "The browser did not finish in time.",
+    ),
     Err(BrowserError::Failed(reason)) => {
       tracing::error!(url, reason, "Scrape error");
       error(

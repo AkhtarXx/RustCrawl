@@ -422,7 +422,14 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
       body.sponsor_status = Some("pending".to_string());
       body.login_url = Some("https://firecrawl.dev/signin".to_string());
     }
-    return render_status(status, body);
+    let mut response = render_status(status, body);
+    if matches!(failure, ScrapeFailure::CapacityExceeded) {
+      response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+      );
+    }
+    return response;
   }
 
   if code.is_none() {

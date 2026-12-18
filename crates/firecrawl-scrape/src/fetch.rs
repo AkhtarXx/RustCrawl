@@ -461,9 +461,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
   let buf = response
     .bytes()
     .await
-    .map_err(|error| ScrapeFailure::Unknown {
-      inner: error.to_string(),
-    })?;
+    .map_err(|error| classify_fetch_error(&error, meta))?;
 
   let decoded = decode_html_buffer(&buf, content_type.as_deref());
 
@@ -529,6 +527,18 @@ fn classify_fetch_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeFail
   }
   if lowered.contains("tls") || lowered.contains("certificate") || lowered.contains("rustls") {
     return ScrapeFailure::ssl(meta.options.skip_tls_verification, false);
+  }
+  if lowered.contains("too many open files")
+    || lowered.contains("cannot assign requested address")
+    || lowered.contains("no buffer space")
+  {
+    return ScrapeFailure::CapacityExceeded;
+  }
+  if error.is_timeout() {
+    return ScrapeFailure::Timeout { processing: None };
+  }
+  if error.is_connect() || error.is_body() {
+    return ScrapeFailure::UpstreamConnection;
   }
   ScrapeFailure::Unknown {
     inner: format!("{error}: {causes}"),

@@ -263,8 +263,14 @@ fn map_results(kind: SearchKind, results: Vec<SearxngApiResult>) -> SearchRespon
   }
 }
 
-fn init_client() -> Option<reqwest::Client> {
-  match reqwest::Client::builder().build() {
+fn init_client() -> Option<&'static reqwest::Client> {
+  static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+    std::sync::OnceLock::new();
+  match CLIENT.get_or_init(|| {
+    reqwest::Client::builder()
+      .pool_max_idle_per_host(64)
+      .build()
+  }) {
     Ok(client) => Some(client),
     Err(error) => {
       tracing::error!(%error, "There was an error searching for content");
@@ -346,7 +352,7 @@ pub(crate) async fn searxng_search(config: &Config, query: SearxngQuery) -> Sear
     }
     let page = start_page.saturating_add(page_offset);
     match fetch_page(
-      &client,
+      client,
       &url,
       config,
       &query.query,

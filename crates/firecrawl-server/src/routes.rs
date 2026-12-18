@@ -10,6 +10,7 @@
 //! everything outermost (`app.use(cors())` before the routers).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request;
@@ -17,6 +18,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post, put};
+use firecrawl_types::admission::Admission;
 
 use crate::controllers as c;
 use crate::middleware::{admin_auth_mw, auth_mw, request_timing};
@@ -64,8 +66,20 @@ pub fn build_router(state: AppState) -> Router {
 /// raw 50 MB PUT cap), which the original gets from those routes' dedicated
 /// body parsers instead of the global JSON one.
 fn v2_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
-  let scrape = Router::new()
+  let limits = &state.config;
+  let admission = Arc::new(Admission::new(
+    limits.api_max_active_requests,
+    limits.api_max_queued_requests,
+  ));
+  let wait = Duration::from_millis(limits.api_queue_timeout_ms);
+  let expensive = Router::new()
     .route("/v2/scrape", post(c::scrape_controller))
+    .route("/v2/search", post(crate::search::search_controller))
+    .route_layer(from_fn(move |request: Request, next: Next| {
+      admitted(Arc::clone(&admission), wait, request, next)
+    }))
+    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let scrape = Router::new()
     .route("/v2/batch/scrape", post(c::batch_scrape_controller))
     .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
@@ -75,10 +89,6 @@ fn v2_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
       "/v2/crawl/params-preview",
       post(c::crawl_params_preview_controller),
     )
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
-
-  let search = Router::new()
-    .route("/v2/search", post(crate::search::search_controller))
     .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
   let map = Router::new()
@@ -157,7 +167,7 @@ fn v2_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
   scrape
     .merge(crawl)
-    .merge(search)
+    .merge(expensive)
     .merge(map)
     .merge(crawl_status)
     .merge(scrape_status)
@@ -169,6 +179,27 @@ fn v2_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     .merge(parse_upload_url)
     .merge(parse_upload_put)
     .layer(from_fn(request_timing))
+}
+
+async fn admitted(
+  admission: Arc<Admission>,
+  wait: Duration,
+  request: Request,
+  next: Next,
+) -> Response {
+  let Some(_slot) = admission.acquire(wait).await else {
+    return (
+      StatusCode::SERVICE_UNAVAILABLE,
+      [(header::RETRY_AFTER, "1")],
+      Json(serde_json::json!({
+        "success": false,
+        "code": "API_OVERLOADED",
+        "error": "This replica is at capacity. Retry after a short delay."
+      })),
+    )
+      .into_response();
+  };
+  next.run(request).await
 }
 
 /// The `/admin/ops` routes, ported from `routes/admin.ts`: mounted only when
@@ -314,6 +345,34 @@ mod tests {
   use axum::body::Body;
   use axum::http::{Method, Request as HttpRequest};
   use tower::ServiceExt;
+
+  #[tokio::test]
+  async fn overload_returns_a_retryable_response_and_leaves_health_available() {
+    let gate = Arc::new(Admission::new(1, 0));
+    let held = gate.acquire(Duration::ZERO).await;
+    assert!(held.is_some());
+    let limit = Arc::clone(&gate);
+    let app = Router::new()
+      .route(
+        "/v2/scrape",
+        post(|| async { StatusCode::OK }).route_layer(from_fn(move |request, next| {
+          admitted(Arc::clone(&limit), Duration::ZERO, request, next)
+        })),
+      )
+      .route("/health", get(|| async { StatusCode::OK }));
+    let (status, body, headers) = serve(app.clone(), "POST", "/v2/scrape").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+      headers
+        .get(header::RETRY_AFTER)
+        .map(|value| value.as_bytes()),
+      Some(b"1".as_slice())
+    );
+    assert!(String::from_utf8_lossy(&body).contains("API_OVERLOADED"));
+    assert_eq!(serve(app.clone(), "GET", "/health").await.0, StatusCode::OK);
+    drop(held);
+    assert_eq!(serve(app, "POST", "/v2/scrape").await.0, StatusCode::OK);
+  }
 
   /// Runs a request against a stateless slice of the router (the routes that
   /// need no Redis-backed state), the way the original's supertest suites

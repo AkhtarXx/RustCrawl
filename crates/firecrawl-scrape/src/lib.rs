@@ -310,6 +310,7 @@ async fn scrape_url_loop(
   // cancellation after a worker loses its Redis concurrency lease.
   let mut in_flight = JoinSet::new();
   let mut engines_attempted: Vec<Engine> = Vec::new();
+  let mut transport_failure = None;
 
   // Start engines one at a time; after each start, wait for it (and any
   // earlier engines still racing) until the waterfall delay passes, then
@@ -365,7 +366,20 @@ async fn scrape_url_loop(
                 {
                   return Err(failure);
                 }
+                if matches!(failure, ScrapeFailure::CapacityExceeded)
+                  && engine == Engine::Playwright
+                  && (meta.options.wait_for > 0 || meta.feature_flags.contains(&FeatureFlag::Actions)
+                    || meta.feature_flags.contains(&FeatureFlag::Screenshot)
+                    || meta.feature_flags.contains(&FeatureFlag::ScreenshotFullScreen))
+                {
+                  return Err(failure);
+                }
                 tracing::warn!(engine = engine.as_str(), %failure, "Engine failed");
+                if matches!(failure, ScrapeFailure::CapacityExceeded)
+                  || (transport_failure.is_none() && matches!(failure, ScrapeFailure::UpstreamConnection | ScrapeFailure::Timeout { .. }))
+                {
+                  transport_failure = Some(failure);
+                }
                 // Keep racing whatever is left; if nothing is and no engine
                 // remains, the outer loop starts the next engine.
                 if in_flight.is_empty() {
@@ -399,13 +413,15 @@ async fn scrape_url_loop(
     }
   }
 
-  Err(ScrapeFailure::NoEnginesLeft {
-    engines: engines_attempted
-      .iter()
-      .map(|engine| engine.as_str())
-      .collect::<Vec<_>>()
-      .join(", "),
-  })
+  Err(transport_failure.unwrap_or_else(|| {
+    ScrapeFailure::NoEnginesLeft {
+      engines: engines_attempted
+        .iter()
+        .map(|engine| engine.as_str())
+        .collect::<Vec<_>>()
+        .join(", "),
+    }
+  }))
 }
 
 /// `scrapeURLLoopIterInner`'s success-factor check, raised as

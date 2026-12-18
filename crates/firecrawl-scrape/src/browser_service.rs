@@ -89,6 +89,8 @@ pub enum BrowserError {
   BadRequest(&'static str),
   /// The page could not be fetched; the reason is for the log.
   Failed(String),
+  Capacity,
+  Timeout,
 }
 
 impl From<String> for BrowserError {
@@ -109,7 +111,11 @@ pub struct BrowserService {
 impl BrowserService {
   pub fn new(config: &Config, max_pages: usize, block_media: bool) -> Result<Self, String> {
     Ok(Self {
-      pool: BrowserPool::new(max_pages),
+      pool: BrowserPool::new(
+        max_pages,
+        config.browser_max_queued_pages,
+        config.browser_queue_timeout_ms,
+      ),
       rules: ProxyRules::from_config(config, AD_SERVING_DOMAINS)?,
       allow_local: config.allow_local_webhooks,
       block_media,
@@ -125,15 +131,9 @@ impl BrowserService {
     self.max_pages.saturating_sub(self.pool.free_pages())
   }
 
-  /// Opens and closes a page, starting the browser when it is not running.
+  /// Checks Chrome without waiting behind customer pages.
   pub async fn check_health(&self) -> Result<(), String> {
-    self
-      .pool
-      .open(&self.rules, PageSettings::default())
-      .await?
-      .close()
-      .await;
-    Ok(())
+    self.pool.check_health(&self.rules).await
   }
 
   pub async fn shutdown(&self) {
@@ -164,10 +164,28 @@ impl BrowserService {
       blocked_files,
       skip_tls_verification: request.skip_tls_verification.unwrap_or(false),
     };
-    let opened = self.pool.open(&self.rules, settings).await?;
+    let started = std::time::Instant::now();
+    let budget = match request.timeout.unwrap_or(DEFAULT_TIMEOUT_MS) {
+      0 => Duration::MAX,
+      timeout => {
+        Duration::from_millis(timeout.saturating_add(request.wait_after_load.unwrap_or_default()))
+      }
+    };
+    let opened = self
+      .pool
+      .open(&self.rules, settings, budget)
+      .await
+      .map_err(|error| match error {
+        crate::browser::BrowserOpenError::Capacity => BrowserError::Capacity,
+        crate::browser::BrowserOpenError::Failed(reason) => BrowserError::Failed(reason),
+      })?;
     let page = &opened.page;
-    apply_request_headers(page, request.headers.as_ref(), false, &target).await?;
-    self.load(page, request, &target).await
+    tokio::time::timeout(budget.saturating_sub(started.elapsed()), async {
+      apply_request_headers(page, request.headers.as_ref(), false, &target).await?;
+      self.load(page, request, &target).await
+    })
+    .await
+    .map_err(|_| BrowserError::Timeout)?
   }
 
   /// `scrapePage`: navigate, wait, read.
@@ -194,11 +212,7 @@ impl BrowserService {
           None => Err(BrowserError::Failed(error.to_string())),
         };
       }
-      Err(_) => {
-        return Err(BrowserError::Failed(
-          "the page did not finish loading in time".to_string(),
-        ));
-      }
+      Err(_) => return Err(BrowserError::Timeout),
     }
     let (request_id, document) = watch
       .response()

@@ -34,7 +34,15 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | `CRAWL_CONCURRENT_REQUESTS` | `10` | Sizes the browser service in compose |
 | `MAX_CONCURRENT_JOBS` | `5` | Team-wide limit for queued scrape jobs across workers sharing Redis (`0` = unlimited) |
 | `BROWSER_POOL_SIZE` | `5` | Pages the built-in browser keeps open at once |
+| `API_LISTEN_BACKLOG` | `4096` | TCP listen backlog, subject to the OS limit |
+| `API_MAX_ACTIVE_REQUESTS` | `256` | Active `/v2/scrape` and `/v2/search` requests combined, per API replica |
+| `API_MAX_QUEUED_REQUESTS` | `1024` | Waiting requests per API replica (`0` disables waiting) |
+| `API_QUEUE_TIMEOUT_MS` | `5000` | Maximum API admission wait |
+| `BROWSER_MAX_QUEUED_PAGES` | `64` | Waiting page opens per browser process (`0` disables waiting) |
+| `BROWSER_QUEUE_TIMEOUT_MS` | `5000` | Maximum wait for a browser page slot, within the scrape's remaining browser budget |
 | `WORKER_PORT` | `3005` | Worker `/liveness` and `/metrics` port (not published) |
+
+When the API or browser waiting queue fills or an admission deadline expires, the caller receives HTTP 503 with `Retry-After`. Health and job-status routes bypass the scrape and search admission queue. The API admission wait precedes the request's scrape or search timeout.
 
 ### Feature backends
 

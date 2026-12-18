@@ -21,8 +21,9 @@ use chromiumoxide::cdp::browser_protocol::security::SetIgnoreCertificateErrorsPa
 use chromiumoxide::cdp::browser_protocol::target::{
   CreateBrowserContextParams, CreateTargetParams,
 };
+use firecrawl_types::admission::Admission;
 use futures::StreamExt;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit};
 
 use crate::guard_proxy::{GuardProxy, ProxyRules};
 
@@ -213,19 +214,37 @@ pub(crate) struct PageSettings {
 /// The shared browser and the limit on its open pages.
 pub(crate) struct BrowserPool {
   launched: Mutex<Option<Arc<Launched>>>,
-  pages: Arc<Semaphore>,
+  pages: Admission,
+  queue_timeout: Duration,
+}
+
+#[derive(Debug)]
+pub(crate) enum BrowserOpenError {
+  Capacity,
+  Failed(String),
+}
+
+impl From<String> for BrowserOpenError {
+  fn from(error: String) -> Self {
+    Self::Failed(error)
+  }
 }
 
 impl BrowserPool {
-  pub(crate) fn new(max_pages: usize) -> Self {
+  pub(crate) fn new(max_pages: usize, max_waiters: usize, queue_timeout_ms: u64) -> Self {
     Self {
       launched: Mutex::new(None),
-      pages: Arc::new(Semaphore::new(max_pages.max(1))),
+      pages: Admission::new(max_pages, max_waiters),
+      queue_timeout: Duration::from_millis(queue_timeout_ms),
     }
   }
 
   pub(crate) fn free_pages(&self) -> usize {
-    self.pages.available_permits()
+    self.pages.available()
+  }
+
+  pub(crate) async fn check_health(&self, rules: &ProxyRules) -> Result<(), String> {
+    self.browser(rules).await.map(|_| ())
   }
 
   /// The running browser; started on first use, after a crash, and when the
@@ -248,11 +267,18 @@ impl BrowserPool {
     &self,
     rules: &ProxyRules,
     settings: PageSettings,
-  ) -> Result<PooledPage, String> {
-    let permit = Arc::clone(&self.pages)
-      .acquire_owned()
+    request_budget: Duration,
+  ) -> Result<PooledPage, BrowserOpenError> {
+    let queued = std::time::Instant::now();
+    let permit = self
+      .pages
+      .acquire(self.queue_timeout.min(request_budget))
       .await
-      .map_err(|error| error.to_string())?;
+      .ok_or(BrowserOpenError::Capacity)?;
+    tracing::debug!(
+      queue_wait_ms = queued.elapsed().as_millis(),
+      "Browser slot acquired"
+    );
     let launched = self.browser(rules).await?;
     let failed = |error: chromiumoxide::error::CdpError| format!("could not open a tab: {error}");
     let context = launched
@@ -266,7 +292,9 @@ impl BrowserPool {
     };
     let mut target = CreateTargetParams::new("about:blank");
     target.browser_context_id = Some(context);
-    let browser = cleanup.browser().ok_or("the browser is gone")?;
+    let browser = cleanup
+      .browser()
+      .ok_or_else(|| BrowserOpenError::Failed("the browser is gone".to_string()))?;
     let page = browser.new_page(target).await.map_err(failed)?;
 
     let (width, height) = if settings.mobile {
@@ -313,7 +341,10 @@ impl BrowserPool {
       .execute(SetBypassServiceWorkerParams::new(true))
       .await
       .map_err(failed)?;
-    Ok(PooledPage { page, cleanup })
+    Ok(PooledPage {
+      page,
+      _cleanup: cleanup,
+    })
   }
 
   /// Stops the browser once its last page is done with it.
@@ -326,7 +357,7 @@ impl BrowserPool {
 /// a caller that timed out or went away in the middle of a load.
 pub(crate) struct PooledPage {
   pub(crate) page: Page,
-  cleanup: Cleanup,
+  _cleanup: Cleanup,
 }
 
 struct Cleanup {
@@ -358,13 +389,6 @@ impl Drop for Cleanup {
     {
       runtime.spawn(Self { held: Some(held) }.run());
     }
-  }
-}
-
-impl PooledPage {
-  /// Closes the page now instead of in the background.
-  pub(crate) async fn close(self) {
-    self.cleanup.run().await;
   }
 }
 

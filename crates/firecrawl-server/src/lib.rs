@@ -16,7 +16,7 @@ mod search;
 pub mod state;
 pub mod ws;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 use firecrawl_queue::{CrawlStore, QueueService};
 use firecrawl_types::Config;
@@ -69,7 +69,7 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
     store,
   });
 
-  let listener = TcpListener::bind((config.host.as_str(), config.port))
+  let listener = bind_listener(&config.host, config.port, config.api_listen_backlog)
     .await
     .map_err(|source| ServerError::Bind {
       host: config.host.clone(),
@@ -90,6 +90,31 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
     .await;
   firecrawl_scrape::shutdown_browser().await;
   served.map_err(|error| ServerError::Serve(error.to_string()))
+}
+
+async fn bind_listener(host: &str, port: u16, backlog: u32) -> std::io::Result<TcpListener> {
+  let mut last_error = std::io::Error::new(
+    std::io::ErrorKind::AddrNotAvailable,
+    "host resolved to no addresses",
+  );
+  for address in tokio::net::lookup_host((host, port)).await? {
+    let bind = || {
+      let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+      } else {
+        TcpSocket::new_v6()?
+      };
+      #[cfg(unix)]
+      socket.set_reuseaddr(true)?;
+      socket.bind(address)?;
+      socket.listen(backlog)
+    };
+    match bind() {
+      Ok(listener) => return Ok(listener),
+      Err(error) => last_error = error,
+    }
+  }
+  Err(last_error)
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM, like the original's shutdown

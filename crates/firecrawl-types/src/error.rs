@@ -13,6 +13,8 @@ use std::fmt;
 /// Every user-facing error code, ported verbatim from `lib/error.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
+  ScrapeCapacityExceeded,
+  ScrapeUpstreamConnection,
   ScrapeTimeout,
   MapTimeout,
   UnknownError,
@@ -57,6 +59,8 @@ impl ErrorCode {
   /// The wire string, matching the original TypeScript constants exactly.
   pub const fn as_str(self) -> &'static str {
     match self {
+      Self::ScrapeCapacityExceeded => "SCRAPE_CAPACITY_EXCEEDED",
+      Self::ScrapeUpstreamConnection => "SCRAPE_UPSTREAM_CONNECTION",
       Self::ScrapeTimeout => "SCRAPE_TIMEOUT",
       Self::MapTimeout => "MAP_TIMEOUT",
       Self::UnknownError => "UNKNOWN_ERROR",
@@ -102,7 +106,8 @@ impl ErrorCode {
   pub const fn fault_domain(self) -> FaultDomain {
     use ErrorCode::*;
     match self {
-      ScrapeTimeout
+      ScrapeCapacityExceeded
+      | ScrapeTimeout
       | MapTimeout
       | UnknownError
       | ScrapeProxySelectionError
@@ -113,7 +118,8 @@ impl ErrorCode {
       | ScrapeRacedRedirectError
       | MapFailed
       | ConcurrencyQueueTimeout => FaultDomain::Platform,
-      ScrapeAllEnginesFailed
+      ScrapeUpstreamConnection
+      | ScrapeAllEnginesFailed
       | ScrapeSslError
       | ScrapeSiteError
       | ScrapePdfPrefetchFailed
@@ -236,6 +242,11 @@ const JOB_CANCELLED_MESSAGE: &str = "This scrape was not completed because the p
 /// [`ErrorCode`] are internal control signals used by the engine waterfall.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ScrapeFailure {
+  #[error("Scraping capacity is temporarily exhausted. Retry after a short delay.")]
+  CapacityExceeded,
+
+  #[error("Could not complete the connection to the upstream page.")]
+  UpstreamConnection,
   /// `ScrapeJobTimeoutError`.
   #[error("{SCRAPE_TIMEOUT_DEFAULT_MESSAGE}")]
   Timeout {
@@ -468,6 +479,8 @@ impl ScrapeFailure {
   pub fn code(&self) -> Option<ErrorCode> {
     use ScrapeFailure::*;
     Some(match self {
+      CapacityExceeded => ErrorCode::ScrapeCapacityExceeded,
+      UpstreamConnection => ErrorCode::ScrapeUpstreamConnection,
       Timeout { .. } => ErrorCode::ScrapeTimeout,
       ConcurrencyQueueTimeout => ErrorCode::ConcurrencyQueueTimeout,
       Unknown { .. } => ErrorCode::UnknownError,
@@ -567,6 +580,8 @@ impl ScrapeFailure {
   pub fn http_status(&self) -> Option<u16> {
     use ScrapeFailure::*;
     match self {
+      CapacityExceeded => Some(503),
+      UpstreamConnection => Some(502),
       AgentIndexOnly => Some(403),
       NoCachedData | LockdownMiss => Some(404),
       SiteRestriction => None,

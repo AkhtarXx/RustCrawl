@@ -128,14 +128,27 @@ async fn scrape_url_with_microservice(
     request = request.timeout(Duration::from_millis(timeout));
   }
 
-  let response = request
-    .send()
-    .await
-    .map_err(|error| ScrapeFailure::Unknown {
-      inner: format!("Playwright microservice request failed: {error}"),
-    })?;
+  let response = request.send().await.map_err(|error| {
+    if error.is_timeout() {
+      ScrapeFailure::Timeout { processing: None }
+    } else if error.is_connect() {
+      ScrapeFailure::UpstreamConnection
+    } else {
+      ScrapeFailure::Unknown {
+        inner: format!("Playwright microservice request failed: {error}"),
+      }
+    }
+  })?;
 
   let status = response.status();
+  if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+  {
+    return Err(ScrapeFailure::CapacityExceeded);
+  }
+  if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+    return Err(ScrapeFailure::Timeout { processing: None });
+  }
   let payload = response
     .text()
     .await
@@ -351,6 +364,14 @@ async fn scrape_url_with_local_browser(
   meta: &ScrapeMeta,
   config: &Config,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
+  let started = std::time::Instant::now();
+  let timeout_ms = meta.options.timeout.unwrap_or(NAVIGATION_TIMEOUT_MS);
+  let budget = Duration::from_millis(
+    meta
+      .options
+      .timeout
+      .unwrap_or_else(|| timeout_ms.saturating_add(meta.options.wait_for)),
+  );
   let target = meta.rewritten_url_or_url().to_string();
   let parsed = Url::parse(&target).map_err(|error| ScrapeFailure::Unknown {
     inner: format!("the request URL does not parse: {error}"),
@@ -371,10 +392,19 @@ async fn scrape_url_with_local_browser(
     blocked_files: vec!["favicon.ico".to_string()],
   };
   let opened = POOL
-    .get_or_init(|| BrowserPool::new(config.browser_pool_size as usize))
-    .open(&rules, settings)
+    .get_or_init(|| {
+      BrowserPool::new(
+        config.browser_pool_size as usize,
+        config.browser_max_queued_pages,
+        config.browser_queue_timeout_ms,
+      )
+    })
+    .open(&rules, settings, budget.saturating_sub(started.elapsed()))
     .await
-    .map_err(failed)?;
+    .map_err(|error| match error {
+      crate::browser::BrowserOpenError::Capacity => ScrapeFailure::CapacityExceeded,
+      crate::browser::BrowserOpenError::Failed(reason) => failed(reason),
+    })?;
   let page = &opened.page;
 
   // Context setup, ported from the service's `createContext` plus its
@@ -391,11 +421,6 @@ async fn scrape_url_with_local_browser(
 
   // The service's timeout budget: `timeout` (default 15 s) for the
   // navigation plus the `waitAfterLoad` sleep after it.
-  let timeout_ms = meta.options.timeout.unwrap_or(NAVIGATION_TIMEOUT_MS);
-  let wait_after_load = meta.options.wait_for;
-  let budget_ms = timeout_ms.saturating_add(wait_after_load);
-  let budget = Duration::from_millis(budget_ms);
-
   let drive = drive_page(
     page,
     meta,
@@ -403,14 +428,12 @@ async fn scrape_url_with_local_browser(
     allow_local,
     Duration::from_millis(timeout_ms),
   );
-  let outcome = tokio::time::timeout(budget, drive).await;
+  let outcome = tokio::time::timeout(budget.saturating_sub(started.elapsed()), drive).await;
 
   match outcome {
     Ok(Ok(output)) => assemble_built_in_result(meta, output),
     Ok(Err(failure)) => Err(failure),
-    Err(_) => Err(ScrapeFailure::Unknown {
-      inner: "the page did not finish loading in time".to_string(),
-    }),
+    Err(_) => Err(ScrapeFailure::Timeout { processing: None }),
   }
 }
 

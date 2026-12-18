@@ -69,6 +69,10 @@ pub struct Config {
   pub env: Option<String>,
   pub host: String,
   pub port: u16,
+  pub api_listen_backlog: u32,
+  pub api_max_active_requests: usize,
+  pub api_max_queued_requests: usize,
+  pub api_queue_timeout_ms: u64,
   pub logging_level: Option<String>,
 
   // Admin & AI keys
@@ -88,6 +92,8 @@ pub struct Config {
   pub crawl_concurrent_requests: u32,
   pub max_concurrent_jobs: u32,
   pub browser_pool_size: u32,
+  pub browser_max_queued_pages: usize,
+  pub browser_queue_timeout_ms: u64,
   pub worker_port: u16,
 
   // Proxy
@@ -147,6 +153,10 @@ impl Config {
       env: opt_str("ENV"),
       host: str_or("HOST", "localhost"),
       port: num_or("PORT", 3002),
+      api_listen_backlog: num_or("API_LISTEN_BACKLOG", 4096_u32).clamp(1, 65_535),
+      api_max_active_requests: num_or("API_MAX_ACTIVE_REQUESTS", 256),
+      api_max_queued_requests: num_or("API_MAX_QUEUED_REQUESTS", 1024),
+      api_queue_timeout_ms: num_or("API_QUEUE_TIMEOUT_MS", 5_000),
       logging_level: opt_str("LOGGING_LEVEL"),
 
       bull_auth_key: opt_str("BULL_AUTH_KEY"),
@@ -165,6 +175,8 @@ impl Config {
       crawl_concurrent_requests: num_or("CRAWL_CONCURRENT_REQUESTS", 10),
       max_concurrent_jobs: num_or("MAX_CONCURRENT_JOBS", 5),
       browser_pool_size: num_or("BROWSER_POOL_SIZE", 5),
+      browser_max_queued_pages: num_or("BROWSER_MAX_QUEUED_PAGES", 64),
+      browser_queue_timeout_ms: num_or("BROWSER_QUEUE_TIMEOUT_MS", 5_000),
       worker_port: num_or("WORKER_PORT", 3005),
 
       proxy_server: opt_str("PROXY_SERVER"),
