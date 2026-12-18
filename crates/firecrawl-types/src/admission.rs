@@ -40,6 +40,39 @@ mod tests {
   use super::*;
 
   #[tokio::test]
+  async fn configured_waiting_room_drains_a_burst() -> Result<(), &'static str> {
+    let gate = Admission::new(2, 4);
+    let first = gate
+      .acquire(Duration::ZERO)
+      .await
+      .ok_or("first active slot")?;
+    let second = gate
+      .acquire(Duration::ZERO)
+      .await
+      .ok_or("second active slot")?;
+    let mut waiting = Vec::new();
+    for _ in 0..4 {
+      let mut request = Box::pin(gate.acquire(Duration::from_secs(5)));
+      assert!(
+        std::future::poll_fn(|cx| {
+          use std::future::Future;
+          std::task::Poll::Ready(request.as_mut().poll(cx).is_pending())
+        })
+        .await
+      );
+      waiting.push(request);
+    }
+
+    assert!(gate.acquire(Duration::ZERO).await.is_none());
+    drop((first, second));
+    for request in waiting {
+      assert!(request.await.is_some());
+    }
+    assert_eq!(gate.available(), 2);
+    Ok(())
+  }
+
+  #[tokio::test]
   async fn bounds_waiters_and_releases_cancelled_requests() -> Result<(), &'static str> {
     let gate = Admission::new(1, 1);
     let held = gate.acquire(Duration::ZERO).await.ok_or("active slot")?;

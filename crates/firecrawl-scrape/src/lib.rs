@@ -1063,7 +1063,7 @@ pub async fn scrape(
   config: &Config,
 ) -> Result<Document, ScrapeFailure> {
   let timeout = options.timeout;
-  let meta = ScrapeMeta::new(id, url, options, internal).with_config(config);
+  let meta = ScrapeMeta::new_with_config(id, url, options, internal, config);
   let scraping = Box::pin(scrape_url(Arc::new(meta), config));
   // The request's timeout covers the whole pipeline, retries and AI steps
   // included. The engines' own deadline fires first when they are to blame,

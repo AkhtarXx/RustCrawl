@@ -491,13 +491,35 @@ impl ScrapeMeta {
   /// feature flags, loading the mock recording when `useMock` is set and
   /// building the shared HTTP client.
   pub fn new(id: String, url: String, options: ScrapeOptions, internal: InternalOptions) -> Self {
-    // Deployment capabilities are applied by with_config.
+    Self::new_inner(
+      id,
+      url,
+      options,
+      internal,
+      &firecrawl_types::Config::from_env(),
+    )
+  }
+
+  pub(crate) fn new_with_config(
+    id: String,
+    url: String,
+    options: ScrapeOptions,
+    internal: InternalOptions,
+    config: &firecrawl_types::Config,
+  ) -> Self {
+    Self::new_inner(id, url, options, internal, config).apply_capabilities(config)
+  }
+
+  fn new_inner(
+    id: String,
+    url: String,
+    options: ScrapeOptions,
+    internal: InternalOptions,
+    config: &firecrawl_types::Config,
+  ) -> Self {
     let feature_flags = build_feature_flags(&url, &options, &internal, false);
     let rewritten_url = rewrite_url(&url);
-    let client = build_http_client(
-      &firecrawl_types::Config::from_env(),
-      options.skip_tls_verification,
-    );
+    let client = build_http_client(config, options.skip_tls_verification);
     let mock = options
       .use_mock
       .as_deref()
@@ -527,9 +549,13 @@ impl ScrapeMeta {
   /// takes over only when no microservice is configured and a local
   /// Chrome/Chromium was found.
   pub fn with_config(mut self, config: &firecrawl_types::Config) -> Self {
+    self.client = build_http_client(config, self.options.skip_tls_verification);
+    self.apply_capabilities(config)
+  }
+
+  fn apply_capabilities(mut self, config: &firecrawl_types::Config) -> Self {
     self.playwright_url = config.playwright_microservice_url.clone();
     self.local_browser = self.playwright_url.is_none() && crate::browser::chrome_discoverable();
-    self.client = build_http_client(config, self.options.skip_tls_verification);
     self.ocr_languages = config.ocr_languages.clone();
     self.image_ocr_for_url = config.image_ocr_enabled
       && self.options.parsers.as_ref().is_none_or(|parsers| {

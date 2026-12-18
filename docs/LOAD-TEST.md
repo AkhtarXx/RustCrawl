@@ -58,6 +58,8 @@ RustCrawl returned 44,880 and 94,880 `API_OVERLOADED` responses, respectively. I
 
 The Rust network namespaces recorded zero listen drops. They recorded 12,795 and 21,068 `TCPAbortOnMemory` increments during the respective bursts. These counters include fixture and backend sockets as well as API traffic. Firecrawl recorded 2,947 and 4,615 listen drops. The results show the response behavior under overload and the capacity limit imposed by the tested admission settings.
 
+The 5,120 Rust responses match the four replicas' combined admission capacity at the start of the burst. Each replica admitted 256 active requests and 1,024 waiting requests. Ten replicas with those settings have 12,800 such slots. For a larger burst, size the waiting room against the per-replica arrival distribution, then measure how much of that queue can drain within client deadlines. Repeat the comparison through the intended private ingress, since balancing and connection limits affect the distribution.
+
 ### Capacity planning for request volume
 
 These estimates assume the same HTTP fixture mix and a balanced stream. The four-replica estimate uses the measured 8,813 valid responses/s. The ten-replica estimate assumes throughput scales linearly and uses 70% of the slowest measured Rust replica as a planning rate. Browser, live search, ingress, provider quotas, and shared backend capacity require their own measurements.
