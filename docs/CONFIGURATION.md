@@ -84,7 +84,7 @@ Workers in one deployment should use the same Redis database and `MAX_CONCURRENT
 
 ## Search with RustXNG
 
-Docker Compose builds the pinned [RustXNG](https://github.com/sahenjp/RustXNG-old) source at `v0.41.0` from `vendor/rustxng` and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. Initialize the submodule with `git submodule update --init vendor/rustxng`. RustXNG is a Rust metasearch engine with a SearXNG-compatible JSON API. The API's existing SearXNG provider talks to it directly, and DuckDuckGo remains the web-search fallback while the request budget allows.
+Docker Compose builds the pinned RustXNG `v0.41.0` source included in `vendor/rustxng` and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. RustXNG is a Rust metasearch engine with a SearXNG-compatible JSON API. The API's existing SearXNG provider talks to it directly, and DuckDuckGo remains the web-search fallback while the request budget allows.
 
 RustXNG profiles (`RUSTXNG_PROFILE`, default `standard`):
 

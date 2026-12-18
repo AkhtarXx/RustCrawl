@@ -1,0 +1,16 @@
+{
+  "name": "rustxng-page-renderer",
+  "private": true,
+  "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test resource-monitor.test.cjs test.cjs",
+    "install-browser": "playwright install firefox"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

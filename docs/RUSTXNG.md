@@ -1,6 +1,6 @@
 # RustXNG search integration
 
-RustCrawl uses [RustXNG](https://github.com/sahenjp/RustXNG-old) as its built-in Rust metasearch backend for `POST /v2/search`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. It exposes a SearXNG-compatible JSON API, so RustCrawl's existing SearXNG provider talks to it without a second provider path.
+RustCrawl uses RustXNG as its built-in Rust metasearch backend for `POST /v2/search`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. It exposes a SearXNG-compatible JSON API.
 
 ## How the pieces connect
 
@@ -14,9 +14,9 @@ POST /v2/search
   -> optional per-result scraping via scrapeOptions (firecrawl-scrape)
 ```
 
-- Compose builds `rustxng` from the pinned `v0.41.0` source in `vendor/rustxng` (commit `170d74f7bb07051b403ca5dbc2f61696b2925fbb`) and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. The upstream was archived under [RustXNG-old](https://github.com/sahenjp/RustXNG-old); its previous registry package is unavailable. Initialize the submodule before building. Compose reports the backend's `/readyz` health independently of the scrape API.
+- Compose builds `rustxng` from the `v0.41.0` snapshot in `vendor/rustxng` and sets `SEARXNG_ENDPOINT=http://rustxng:29483`. Compose reports the backend's `/readyz` health independently of the scrape API.
 - `RUSTXNG_PROFILE` selects the RustXNG provider profile (`standard` by default).
-- The pinned RustXNG source checkout is available as a git submodule at `vendor/rustxng` for local builds and reference.
+- The bundled source matches upstream commit `170d74f7bb07051b403ca5dbc2f61696b2925fbb`. CI verifies tree `fd7a2b2d199e5fa71ac2179535954825948fee75`. Fresh checkouts can build it from the bundled source, with its license and notices included.
 
 ## Profiles
 
@@ -24,11 +24,11 @@ POST /v2/search
 | ------- | ------------ |
 | `standard` (default) | 35 keyless providers with documented API, RSS or JSON endpoints: Wikimedia projects, Wikidata, MWMBL, Wiby, GitHub, Stack Overflow, crates.io, npm, arXiv, Crossref, Europe PMC, Semantic Scholar, OpenStreetMap, Openverse and others. No human-facing result HTML is fetched. |
 | `clean` | Local crawl and Wikipedia-dump indexes only. No external provider requests. Requires prebuilt local indexes. |
-| `full` | Adds HTML providers whose operators restrict automated access, plus key-gated providers such as Exa when configured. Review [RustXNG's provider ledger](https://github.com/sahenjp/RustXNG-old/blob/170d74f7bb07051b403ca5dbc2f61696b2925fbb/docs/PROVIDERS.md) before enabling; a private instance does not override provider terms. |
+| `full` | Adds HTML providers whose operators restrict automated access, plus key-gated providers such as Exa when configured. See [RustXNG's provider ledger](../vendor/rustxng/docs/PROVIDERS.md) for provider terms. |
 
 RustXNG does not try to bypass CAPTCHAs or access-denied responses; blocked engines are suspended with exponential backoff and reported in `unresponsive_engines`.
 
-Provider terms and data licenses are separate from RustXNG's code license. RustXNG's [provider ledger](https://github.com/sahenjp/RustXNG-old/blob/170d74f7bb07051b403ca5dbc2f61696b2925fbb/docs/PROVIDERS.md) records the reviewed conditions per engine. The `standard` profile includes Mwmbl (its result data is CC BY-NC-SA 4.0) and Semantic Scholar; review those terms if you deploy RustCrawl commercially.
+Provider terms and data licenses vary by engine. The [provider ledger](../vendor/rustxng/docs/PROVIDERS.md) documents conditions for the sources included in each profile.
 
 ## Query parameters
 
@@ -46,10 +46,9 @@ Web, image and news searches use their own result groups. HTTP URLs and titles a
 
 ## Run locally without Compose
 
-Use a RustXNG release binary or build the pinned submodule:
+Build the bundled RustXNG source:
 
 ```sh
-git submodule update --init vendor/rustxng
 cargo build --release --locked --manifest-path vendor/rustxng/Cargo.toml
 ./vendor/rustxng/target/release/rustxng --profile standard --bind 127.0.0.1 --port 29483
 ```

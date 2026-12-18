@@ -12,3 +12,4 @@ Dockerfile* text eol=lf
 *.pdf binary
 *.docx binary
 *.png binary
+vendor/rustxng/** linguist-vendored

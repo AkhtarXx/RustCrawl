@@ -1,0 +1,75 @@
+[package]
+name = "rustxng"
+version = "0.41.0"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-or-later"
+description = "SearXNG を Rust で書き直したメタ検索エンジン (AGPL-3.0-or-later)"
+repository = "https://github.com/sahenjp/rustxng"
+readme = "README.md"
+keywords = ["searxng", "metasearch", "search-engine", "privacy"]
+categories = ["web-programming::http-server"]
+
+[dependencies]
+axum = "0.8"
+hyper-util = { version = "0.1.21", features = ["client-proxy"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "net", "process", "signal", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "http2", "json", "gzip", "brotli", "deflate", "cookies", "blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+yaml_serde = "0.10.7"
+askama = { version = "0.16", default-features = false, features = ["derive", "std", "urlencode"] }
+scraper = "0.29"
+tiktoken = { version = "4.1.2", default-features = false, features = ["vocab-cl100k_base", "vocab-o200k_base"] }
+url = "2"
+percent-encoding = "2"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.7", features = ["trace"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
+thiserror = "2"
+regex = "1"
+sha2 = "0.11"
+getrandom = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.23"
+postgres = { version = "0.19", optional = true }
+mysql = { version = "28.0.3", default-features = false, features = ["minimal"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+mongodb = { version = "3", default-features = false, features = ["bson-3", "compat-3-3-0", "rustls-tls"], optional = true }
+bson = { version = "3", optional = true }
+tantivy = "0.27"
+tantivy-fst = "0.5"
+rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+
+tempfile = "3"
+semver = "1"
+self-replace = "1"
+encoding_rs = "0.8.35"
+
+[features]
+default = ["db-engines"]
+# Database backed engines (postgresql, mysql, mariadb, sqlite, mongodb).
+# Disable with --no-default-features for a smaller binary.
+db-engines = ["dep:postgres", "dep:mysql", "dep:rusqlite", "dep:mongodb", "dep:bson"]
+
+
+[dev-dependencies]
+rmcp = { version = "3.8", default-features = false, features = ["client", "server", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints.clippy]
+# Raising MSRV to 1.88 enables let-chain suggestions across existing parsers.
+# Keep explicit nested branches as a supported style; all other warnings stay errors in CI.
+collapsible_if = "allow"
+# Existing upstream plural rules intentionally retain modulo expressions.
+manual_is_multiple_of = "allow"
+
+# Smaller, faster release binaries (one-off cost at build time).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

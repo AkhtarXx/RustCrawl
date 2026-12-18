@@ -16,7 +16,6 @@ Run from the repository root with Docker Compose v2 and BuildKit.
 
 ```sh
 cp .env.example .env
-git submodule update --init vendor/rustxng
 docker compose up -d --build --wait
 ```
 
@@ -26,7 +25,7 @@ curl --fail-with-body http://127.0.0.1:3002/v2/scrape \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
 
-This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and the built-in [RustXNG](https://github.com/sahenjp/RustXNG-old) metasearch service for `/v2/search`. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
+This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and the bundled RustXNG metasearch service for `/v2/search`. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
 
 ## What runs in Rust
 

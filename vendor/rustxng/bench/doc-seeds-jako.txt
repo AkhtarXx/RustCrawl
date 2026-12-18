@@ -1,0 +1,12 @@
+https://docs.python.org/ja/3/library/
+https://docs.python.org/ko/3/library/
+https://ja.kubernetes.io/docs/
+https://ko.kubernetes.io/docs/
+https://docs.djangoproject.com/ja/5.0/
+https://fastapi.tiangolo.com/ja/
+https://fastapi.tiangolo.com/ko/
+https://www.typescriptlang.org/ja/docs/
+https://www.typescriptlang.org/ko/docs/
+https://www.postgresql.org/docs/current/
+https://docs.kernel.org/translations/ja_JP/
+https://docs.kernel.org/translations/ko_KR/

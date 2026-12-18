@@ -1,0 +1,610 @@
+openapi: 3.1.0
+info:
+  title: RustXNG HTTP API
+  version: "0.40.1"
+  description: |
+    RustXNG の HTTP API のうち、機械可読な JSON を返す経路だけを記述する。
+    成功時の `/search?format=json` は SearXNG 互換。エラー本文は要求フォーマットに従う
+    （json は `{"error": "...", "error_kind": "validation"}` — 4xx は常に validation、
+    5xx は robots/ssrf/timeout/upstream/redirect/body/fetch のページ分類を引き継ぐ。
+    csv/rss/画像プロキシは text/plain、html はテンプレート）。
+    この仕様は実装の説明であり、提供元プロバイダーの利用条件を保証しない。
+  license:
+    name: AGPL-3.0-or-later
+servers:
+  - url: http://127.0.0.1:29483
+    description: 既定の loopback バインド
+components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: 人が読む理由。
+        error_kind:
+          type: string
+          description: |
+            機械可読な分類。4xx は常に `validation`、5xx はページエラーと同じ
+            `robots`/`ssrf`/`timeout`/`upstream`/`redirect`/`body`/`fetch` の分類を引き継ぐ。
+    SearchResult:
+      type: object
+      required: [url, title]
+      properties:
+        url: { type: string }
+        title: { type: string }
+        content: { type: string }
+        engine: { type: string }
+        engines: { type: array, items: { type: string } }
+        score: { type: number }
+        category: { type: string }
+        raw_content:
+          type: string
+          description: include_raw_content=1 のときだけ返る本文。
+        raw_content_status:
+          type: string
+          enum: [ok, not_requested, too_large, fetch_failed, robots_blocked, extract_failed, render_failed, unknown]
+        raw_content_error: { type: string }
+        raw_content_truncated: { type: boolean }
+    SearchResponse:
+      type: object
+      properties:
+        query: { type: string }
+        number_of_results: { type: integer }
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/SearchResult' }
+        suggestions: { type: array, items: { type: string } }
+        unresponsive_engines:
+          type: array
+          items: { type: array, items: { type: string } }
+        suspended_engines:
+          type: array
+          description: 休止中エンジンの理由と残り秒数（この実装の拡張）。空なら省略される。
+          items: { $ref: '#/components/schemas/SuspendedEngine' }
+    SuspendedEngine:
+      type: object
+      required: [engine, reason, seconds_remaining]
+      properties:
+        engine: { type: string }
+        reason: { type: string }
+        seconds_remaining: { type: integer, minimum: 0, description: 切り上げた残り秒数 }
+    EngineStats:
+      type: object
+      required: [requests, results, errors, timeouts, http_errors, total_time]
+      properties:
+        requests: { type: integer, minimum: 0 }
+        results: { type: integer, minimum: 0 }
+        errors: { type: integer, minimum: 0 }
+        timeouts: { type: integer, minimum: 0 }
+        http_errors: { type: integer, minimum: 0 }
+        total_time: { type: number, minimum: 0, description: 応答時間の合計秒数 }
+    EngineSnapshot:
+      type: object
+      required: [engine, stats, consecutive_failures, suspended, suspended_for, resting, resting_for, circuit, circuit_open_for, circuit_failure_ratio, circuit_samples]
+      properties:
+        engine: { type: string }
+        stats: { $ref: '#/components/schemas/EngineStats' }
+        consecutive_failures: { type: integer, minimum: 0 }
+        suspended: { type: boolean }
+        suspended_for: { type: number, minimum: 0, description: 休止の残り秒数 }
+        suspension_reason: { type: [string, "null"] }
+        resting: { type: boolean, description: 空結果の連続で一時的に外れている }
+        resting_for: { type: number, minimum: 0, description: 空結果による休みの残り秒数 }
+        circuit:
+          type: string
+          enum: [closed, open, half_open]
+        circuit_open_for: { type: number, minimum: 0, description: half-open 試行までの秒数 }
+        circuit_failure_ratio: { type: number, minimum: 0, maximum: 1 }
+        circuit_samples: { type: integer, minimum: 0 }
+    Readiness:
+      type: object
+      required: [ready, engines, local_index, reasons]
+      properties:
+        ready: { type: boolean }
+        engines: { type: integer, minimum: 0 }
+        local_index: { type: boolean }
+        reasons:
+          type: array
+          items: { type: string }
+    MappedUrl:
+      type: object
+      required: [url, depth, source]
+      properties:
+        url: { type: string }
+        depth: { type: integer, minimum: 0, maximum: 255 }
+        source:
+          type: string
+          enum: [robots_sitemap, sitemap_index, seed_links]
+        lastmod: { type: string, description: "sitemap が同じ <url> ブロックで宣言した <lastmod>" }
+    MapReport:
+      type: object
+      required: [seed, origin, used_sitemap, truncated, urls, errors, elapsed_ms]
+      properties:
+        seed: { type: string }
+        origin: { type: string }
+        used_sitemap: { type: boolean }
+        truncated: { type: boolean }
+        urls:
+          type: array
+          items: { $ref: '#/components/schemas/MappedUrl' }
+        errors:
+          type: array
+          items: { type: string }
+        elapsed_ms:
+          type: integer
+          minimum: 0
+          description: マッピング全体の壁時計時間。
+    Record:
+      type: object
+      required: [fields, source, path]
+      properties:
+        id:
+          type: [string, "null"]
+          description: ページが名付けたときだけ入るレコードの識別子。
+        fields:
+          type: object
+          additionalProperties: { type: string }
+        source:
+          type: string
+          enum: [jsonld, definition-list, table, document]
+        path: { type: string }
+    ExtractReport:
+      type: object
+      required: [url, records, truncated, elapsed_ms]
+      properties:
+        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Record' }
+        truncated: { type: boolean }
+        elapsed_ms:
+          type: integer
+          minimum: 0
+          description: 取得と抽出を合わせた壁時計時間。
+    ScrapeResult:
+      type: object
+      required: [url, status, elapsed_ms, truncated]
+      properties:
+        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
+        status:
+          type: string
+          enum: [ok, error, not_modified]
+          description: "not_modified は条件付き取得で 304 のとき（markup フィールドは空）"
+        error: { type: string }
+        error_kind:
+          type: string
+          enum: [robots, ssrf, timeout, upstream, redirect, body, fetch, validation]
+          description: "error の機械可読分類（robots=再試行不可・timeout=再試行可候補）。502 エンベロープにも同名で入る"
+        retry_after_secs:
+          type: integer
+          minimum: 0
+          description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
+        elapsed_ms: { type: integer, minimum: 0 }
+        truncated: { type: boolean, description: markdown/raw が max_chars で切られた }
+        title: { type: string, description: "<title> または og:title" }
+        description: { type: string, description: "meta[name=description] または og:description" }
+        canonical: { type: string, description: "配信 URL で解決した link[rel=canonical]" }
+        image: { type: string, description: "og:image/twitter:image のリード画像（配信 URL で解決）" }
+        language: { type: string, description: "<html lang> の値" }
+        media_type:
+          type: string
+          enum: [pdf]
+          description: "pdf のときのみ返る。markup 由来のフィールドが空なのは失敗ではなく性質上のもの"
+        last_modified: { type: string, description: "最終レスポンスの Last-Modified（サーバが送ったときのみ）" }
+        etag: { type: string, description: "最終レスポンスの ETag（サーバが送ったときのみ。条件付き再取得の入力）" }
+        digest: { type: string, description: "パイプラインが消費した body の sha256 hex（sha256:<64hex> 形式）。fingerprint が可読本文だけなのに対し、配信コンテンツ全体の変更を検知できる" }
+        author: { type: string, description: "meta[name=author] 等で宣言された著者" }
+        published: { type: string, description: "article:published_time 等で宣言された公開日時" }
+        modified: { type: string, description: "article:modified_time 等で宣言された更新日時" }
+        feeds:
+          type: array
+          items: { type: string }
+          description: "link[rel=alternate] で広告された RSS/Atom/JSON Feed（配信 URL で解決、最大 8 件）"
+        robots:
+          type: string
+          description: "meta[name=robots] と X-Robots-Tag をマージしたインデックス制限（例: \"noindex,nofollow\"）。制限なしでは省略"
+        alternates:
+          type: object
+          additionalProperties: { type: string }
+          description: "link[rel=alternate][hreflang] の言語バリアント（lang → 解決済み URL、最大 16 件、x-default 含む）"
+        next: { type: string, description: "Link ヘッダの rel=next を配信 URL で解決（RFC 8288 ページネーション）" }
+        prev: { type: string, description: "Link ヘッダの rel=prev を配信 URL で解決" }
+        redirects: { type: integer, description: "最終 URL へ辿ったリダイレクト回数（HTTP + meta refresh 1ホップ、直接配信では省略）" }
+        markdown: { type: string, description: 構造を保持した Markdown（見出し・リンク・リスト・コードフェンス・引用・表）。PDF では抽出テキスト }
+        links:
+          type: array
+          items: { type: string }
+          description: 同一 origin の正規化済みリンク（ページごと最大 2000 件）
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Record' }
+        raw: { type: string }
+        fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{16}$'
+          description: 可読本文全体の content fingerprint（16 桁 hex）
+    ScrapeBatchReport:
+      type: object
+      required: [results, elapsed_ms]
+      properties:
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/ScrapeResult' }
+        elapsed_ms:
+          type: integer
+          minimum: 0
+          description: バッチ全体の壁時計時間。
+    CrawledPage:
+      type: object
+      required: [url, depth, status, truncated]
+      properties:
+        url: { type: string, description: 最終的に配信された URL（リダイレクト後） }
+        depth: { type: integer, minimum: 0 }
+        status:
+          type: string
+          enum: [ok, error]
+        error: { type: string }
+        error_kind:
+          type: string
+          enum: [robots, ssrf, timeout, upstream, redirect, body, fetch, validation]
+          description: "error の機械可読分類（robots=再試行不可・timeout=再試行可候補）"
+        retry_after_secs:
+          type: integer
+          minimum: 0
+          description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
+        title: { type: string, description: "<title> または og:title" }
+        media_type:
+          type: string
+          enum: [pdf]
+          description: 配信ボディが文書（PDF）だったときのみ。title/links が空なのは形式由来。
+        last_modified: { type: string, description: "最終レスポンスの Last-Modified（サーバが送ったときのみ）" }
+        etag: { type: string, description: "最終レスポンスの ETag（サーバが送ったときのみ）" }
+        digest: { type: string, description: "パイプラインが消費した body の sha256 hex（sha256:<64hex> 形式）" }
+        author: { type: string, description: "meta[name=author] 等で宣言された著者" }
+        published: { type: string, description: "article:published_time 等で宣言された公開日時" }
+        modified: { type: string, description: "article:modified_time 等で宣言された更新日時" }
+        robots:
+          type: string
+          description: "meta[name=robots] と X-Robots-Tag をマージしたインデックス制限（例: \"noindex,nofollow\"）。制限なしでは省略"
+        next: { type: string, description: "Link ヘッダの rel=next を配信 URL で解決（RFC 8288 ページネーション）" }
+        prev: { type: string, description: "Link ヘッダの rel=prev を配信 URL で解決" }
+        redirects: { type: integer, description: "最終 URL へ辿ったリダイレクト回数（直接配信では省略）" }
+        markdown: { type: string, description: 構造を保持した Markdown }
+        links:
+          type: array
+          items: { type: string }
+          description: include_links 指定時のみ（ページごと最大 2000 件）
+        fingerprint:
+          type: [string, "null"]
+          pattern: '^[0-9a-f]{16}$'
+          description: 可読本文の fingerprint。読めなかったページは null。
+        truncated: { type: boolean, description: markdown が max_chars で切られた }
+        elapsed_ms: { type: integer, description: このページの取得+解析にかかったミリ秒 }
+        alternates:
+          type: object
+          additionalProperties: { type: string }
+          description: "link[rel=alternate][hreflang] の言語バリアント（lang → 解決済み URL、最大 16 件）"
+        language: { type: string, description: "<html lang> の値" }
+        description: { type: string, description: "meta[name=description] または og:description" }
+        canonical: { type: string, description: "link[rel=canonical]（配信 URL で解決）" }
+        image: { type: string, description: "og:image/twitter:image のリード画像（配信 URL で解決）" }
+        feeds:
+          type: array
+          items: { type: string }
+          description: ページが広告する syndication feed の URL（解決済み）
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Record' }
+          description: include_records 指定時のみ（ページごと最大 8 件）
+    CrawlReport:
+      type: object
+      required: [seed, pages, truncated, elapsed_ms, errors]
+      properties:
+        seed: { type: string }
+        pages:
+          type: array
+          items: { $ref: '#/components/schemas/CrawledPage' }
+        truncated: { type: boolean }
+        elapsed_ms: { type: integer, minimum: 0 }
+        errors:
+          type: array
+          items: { type: string }
+  parameters:
+    Q:
+      name: q
+      in: query
+      required: false
+      schema: { type: string, maxLength: 2048 }
+      description: 検索語。空なら 400。2048 文字を超えると 400。
+paths:
+  /search:
+    get:
+      summary: Search
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: format, in: query, schema: { type: string, enum: [html, json, csv, rss] }, description: "既定 html。instance の search.formats に無ければ 400。" }
+        - { name: categories, in: query, schema: { type: string }, description: カンマ区切り }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: engines, in: query, schema: { type: string }, description: カンマ区切りの検索元名 }
+        - { name: engine, in: query, schema: { type: string } }
+        - { name: language, in: query, schema: { type: string } }
+        - { name: locale, in: query, schema: { type: string } }
+        - { name: pageno, in: query, schema: { type: integer, minimum: 1, maximum: 1000 }, description: "1..=1000。超過は 400（engine の offset 演算を守るため）。" }
+        - { name: safesearch, in: query, schema: { type: integer, minimum: 0, maximum: 2 } }
+        - { name: time_range, in: query, schema: { type: string } }
+        - { name: timeout_limit, in: query, schema: { type: number, exclusiveMinimum: 0 }, description: 有限値のみ。上限は aggregator::MAX_TIMEOUT_LIMIT。 }
+        - { name: strict_engines, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "未知の engine 名を 400 にする（既定は SearXNG 互換のフォールバック）。" }
+        - { name: max_results, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: include_domains, in: query, schema: { type: string } }
+        - { name: exclude_domains, in: query, schema: { type: string } }
+        - { name: include_raw_content, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] } }
+        - { name: accept_language, in: query, schema: { type: string }, description: 本文取得の言語優先順位（例 ko-KR,ko;q=0.9）。 }
+        - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
+        - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
+      responses:
+        '200':
+          description: 検索結果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+        '400':
+          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、engine エラー）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: limiter（server.limiter 有効時）。Retry-After 付き。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      summary: Search（フォーム送信）
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object, additionalProperties: { type: string } }
+      responses:
+        '200': { description: get と同じ }
+        '400': { description: get と同じ }
+  /autocompleter:
+    get:
+      summary: 検索候補
+      description: 既知のバックエンド（duckduckgo / wikipedia / mwmbl）だけを対象にし、全体 5 秒で打ち切る。limiter の対象。
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: backend, in: query, schema: { type: string }, description: カンマ区切り。未知の名前は無視される。 }
+        - { name: locale, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: 候補の配列
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+        '429':
+          description: limiter
+  /map:
+    get:
+      summary: サイトの URL 一覧（上流にない拡張）
+      description: |
+        robots.txt の Sitemap 宣言 → sitemap index → シードページのリンクの順に発見する。
+        URL は正規化し、シードの origin に限定して重複を除く。取得は本文取得と同じ検証済みリーダー
+        （非公開アドレス拒否・robots.txt 遵守）を使い、limiter の対象。
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string }, description: 起点 URL（絶対 http(s)） }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000 }, description: 返す URL の上限（既定 5000） }
+      responses:
+        '200':
+          description: 発見した URL
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MapReport' }
+        '400':
+          description: url 欠落・不正
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { description: limiter }
+        '502': { description: "予期しない取得層の失敗（robots.txt・sitemap・シードの個別失敗は 200 の `errors[]` に入る）" }
+  /extract:
+    get:
+      summary: ページからの構造化抽出（上流にない拡張）
+      description: |
+        JSON-LD・定義リスト・表のすべてからレコードを集めて返す（各レコードの `source` で形式を判別できる）。
+        どれも無ければ `document` レコードにフォールバックする。
+        各レコードは由来（source と path）を持つ。値はページにあるものだけで、推測はしない。
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string }, description: 対象 URL（絶対 http(s)） }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 }, description: 返すレコードの上限（既定 200） }
+        - { name: accept_language, in: query, schema: { type: string }, description: 上流取得時の Accept-Language。不正な値は 400 }
+      responses:
+        '200':
+          description: 抽出したレコード
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExtractReport' }
+        '400':
+          description: url 欠落・不正
+        '429': { description: limiter }
+        '502': { description: 取得失敗 }
+  /scrape:
+    get:
+      summary: 1 ページの取得結果（上流にない拡張）
+      description: |
+        ページを 1 回だけ取得し、指定した形式で返す: `markdown`（見出し・リンク・
+        リスト・コード・引用・表の構造を保持した Markdown）、`links`（同一 origin の
+        リンク）、`records`（構造化レコード）、`raw`（取得本文）。
+        `title`/`description`/`canonical`/`language` メタデータも常に返す。
+        相対リンクは最終配信 URL またはページ宣言の `<base href>` で解決する。
+        PDF は `markdown` に抽出テキストを返す（markup 由来のフィールドは空）。
+        検証済みリーダー（非公開アドレス拒否・robots.txt 遵守）を使い、limiter の対象。
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string }, description: 対象 URL（絶対 http(s)） }
+        - { name: formats, in: query, schema: { type: string }, description: "カンマ区切り（markdown,links,records,raw）。既定 markdown。未知の名前は 400。" }
+        - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: markdown/raw の文字数上限（既定 4000） }
+        - { name: include_fingerprint, in: query, schema: { type: string }, description: 本文の content fingerprint（16 桁 hex）を返す。0/false/no/off 以外で有効 }
+        - { name: accept_language, in: query, schema: { type: string }, description: 上流取得時の Accept-Language（例 ja,en;q=0.8）。不正な値は 400 }
+        - { name: if_modified_since, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-Modified-Since。304 は status not_modified }
+        - { name: if_none_match, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-None-Match（前回の etag）。304 は status not_modified }
+      responses:
+        '200':
+          description: 取得結果（要求した形式のフィールドのみ返る）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScrapeResult' }
+        '400':
+          description: url 欠落・不正、formats の未知の名前
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { description: limiter }
+        '502': { description: 取得失敗 }
+    post:
+      summary: 複数ページの一括取得
+      description: |
+        `urls`（16 件まで）を同時 4 件・全体 60 秒の期限で取得する。
+        同一 URL の重複エントリは 1 回の取得を共有し、結果は要求順に複製される。
+        1 件の失敗はその URL の `status: "error"` に留まり、バッチ全体は失敗しない。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [urls]
+              properties:
+                urls:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items: { type: string }
+                formats:
+                  type: array
+                  items: { type: string, enum: [markdown, links, records, raw] }
+                max_chars: { type: integer, minimum: 1, maximum: 20000 }
+                include_fingerprint: { type: boolean }
+                accept_language: { type: string, description: 上流取得時の Accept-Language }
+                if_modified_since: { type: string, maxLength: 256, description: 全 URL への If-Modified-Since }
+                if_none_match: { type: string, maxLength: 256, description: 全 URL への If-None-Match }
+      responses:
+        '200':
+          description: URL ごとの結果（要求順）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScrapeBatchReport' }
+        '400':
+          description: urls 空・16 件超過、formats の未知の名前
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { description: limiter }
+  /crawl:
+    get:
+      summary: サイト内クロール（上流にない拡張）
+      description: |
+        シードから同一 origin のリンクを幅優先で辿り、各ページの構造化 Markdown・
+        title・fingerprint を返す。ページ数・深さ・全体 90 秒で打ち切る。
+        robots.txt（Crawl-delay 含む）と meta / X-Robots-Tag の nofollow を尊重し、
+        失敗したページは `status: "error"` に留まる。PDF は抽出テキストを返す
+        リーフで、フロンティアは広げない。
+        各ページの `url` は最終配信 URL（リダイレクト後）。シードの http→https
+        リダイレクトは origin 変更として失敗する（`/scrape` では追従する）。
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string }, description: シード URL（絶対 http(s)） }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50 }, description: 取得するページ数の上限（既定 10） }
+        - { name: depth, in: query, schema: { type: integer, minimum: 0, maximum: 3 }, description: シードから辿るリンク段数（既定 1、0 はシードのみ） }
+        - { name: include_paths, in: query, schema: { type: string }, description: "カンマ区切り regex（8 件まで）。候補と実配信 URL の path+query に適用。カンマを含む量指定子 {m,n} は書けない" }
+        - { name: exclude_paths, in: query, schema: { type: string }, description: "同上。include より優先。リダイレクト先にも適用される" }
+        - { name: include_links, in: query, schema: { type: string }, description: "各ページの同一 origin リンク一覧も返す。0/false/no/off 以外で有効" }
+        - { name: include_records, in: query, schema: { type: string }, description: "各ページの構造化レコード（JSON-LD/表/定義リスト、1ページ最大8件）も返す。0/false/no/off 以外で有効" }
+        - { name: include_sitemap, in: query, schema: { type: string }, description: "サイトの sitemap が宣言する URL（リンクで辿れない孤立ページ）も depth=1 候補として取得。0/false/no/off 以外で有効" }
+        - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: ページごとの文字数上限（既定 4000） }
+        - { name: accept_language, in: query, schema: { type: string }, description: 全ページ取得時の Accept-Language。不正な値は 400 }
+      responses:
+        '200':
+          description: "ページごとの結果と集計（期限到達時は truncated: true）"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CrawlReport' }
+        '400':
+          description: url 欠落・不正、include/exclude_paths の regex 不正
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { description: limiter }
+        '502': { description: シードの取得失敗 }
+  /research:
+    get:
+      summary: 深掘り調査（上流にない拡張）
+      description: |
+        サブクエリ計画 → 検索 → 本文取得 →（LLM 設定時）引用付きレポート。
+        全体期限 research.deadline（既定 120 秒）、同時実行 research.max_concurrency（既定 2）。
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: max_queries, in: query, schema: { type: integer, minimum: 1, maximum: 10 } }
+        - { name: max_sources, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+      responses:
+        '200': { description: 証拠バンドルと任意のレポート }
+        '400':
+          description: q が空
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: limiter または同時実行超過
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '504':
+          description: research.deadline 超過
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /healthz:
+    get:
+      summary: プロセスの生存確認
+      responses:
+        '200':
+          description: 常に "OK"（上流の可用性は示さない）
+          content:
+            text/plain:
+              schema: { type: string }
+  /readyz:
+    get:
+      summary: 検索可能性の確認
+      description: 構成された検索元（engines 数）またはローカル索引の有無を返す。どちらも無ければ 503。外部への問い合わせはしない。
+      responses:
+        '200':
+          description: 検索できる構成
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
+        '503':
+          description: 検索元が無い
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
+  /config:
+    get:
+      summary: 公開設定と有効なエンジン一覧
+      responses:
+        '200':
+          description: JSON
+  /stats:
+    get:
+      summary: 実行統計（HTML）
+      responses:
+        '200': { description: 統計ページ }
+  /stats/errors:
+    get:
+      summary: エンジン状態とエラー統計（JSON）
+      description: "`/stats` に表示するものと同じエンジン状態を機械可読な配列で返す。休止、空結果による待機、サーキットブレーカーの状態を監視や運用スクリプトから読める。"
+      responses:
+        '200':
+          description: 全設定エンジンの状態
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/EngineSnapshot' }

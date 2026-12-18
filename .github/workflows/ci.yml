@@ -47,8 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Verify the vendored RustXNG source tree
+        run: test "$(git rev-parse HEAD:vendor/rustxng)" = fd7a2b2d199e5fa71ac2179535954825948fee75
       - run: docker build -t firecrawl-rs:ci .
       - run: docker build --target browser -t firecrawl-rs-browser:ci .
       - name: The image starts and scrapes

@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: セキュリティ上の問題
+    url: https://github.com/sahenjp/rustxng/security/policy
+    about: 脆弱性は Issue ではなく SECURITY.md の手順で報告してください
+  - name: 移植状況の確認
+    url: https://github.com/sahenjp/rustxng/blob/main/docs/COVERAGE.md
+    about: 未移植のエンジン・機能の一覧
+  - name: 質問・アイデア・使ってみた報告
+    url: https://github.com/sahenjp/rustxng/discussions
+    about: バグ再現ではない相談や使い方はDiscussionsへ
+  - name: メンテナーとして参加する
+    url: https://github.com/sahenjp/rustxng/blob/main/GOVERNANCE.md
+    about: 担当領域・参加方法・権限付与の方針

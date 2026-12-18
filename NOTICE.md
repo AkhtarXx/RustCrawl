@@ -8,4 +8,4 @@ The workspace declares AGPL-3.0-only and includes the [upstream license text](LI
 
 ## RustXNG
 
-The Compose stack builds [RustXNG](https://github.com/sahenjp/RustXNG-old) from its pinned `v0.41.0` source as the default metasearch service for `/v2/search`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. Its license and NOTICE are available in its archived repository and initialized submodule at `vendor/rustxng`. RustCrawl talks to it over its SearXNG-compatible HTTP JSON API.
+The Compose stack builds RustXNG `v0.41.0` from the unmodified source snapshot at `vendor/rustxng`, pinned to upstream commit `170d74f7bb07051b403ca5dbc2f61696b2925fbb`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. Its [license](vendor/rustxng/LICENSE) and [notices](vendor/rustxng/NOTICE) accompany the source. RustCrawl talks to it over its SearXNG-compatible HTTP JSON API.
