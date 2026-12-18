@@ -6,21 +6,23 @@
 //! 1-based `pageno`, then reads `url`/`title`/`content` off each result
 //! (SearXNG also emits a per-result `score`, which the original discards).
 //! Pages of 20 results are fetched until the requested count is covered.
-//! Any transport, status or parse failure is logged and answered with an
-//! empty response, exactly like the original's try/catch.
+//! Pagination shares a single time budget, preserves earlier successful pages
+//! and only returns unique, usable results.
 //!
-//! RustXNG (https://github.com/sahenjp/RustXNG) speaks the same JSON API and
+//! RustXNG (https://github.com/sahenjp/RustXNG-old) speaks the same JSON API and
 //! accepts a few additive query parameters. RustCrawl sends them as well:
 //! `max_results`, `include_domains`, `exclude_domains` and `time_range`.
 //! SearXNG ignores unknown parameters, so the upstream-compatible behavior is
 //! unchanged when the endpoint is a plain SearXNG instance.
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use firecrawl_types::Config;
 use serde::Deserialize;
 
-use crate::response::{SearchResponse, WebSearchResult};
+use crate::matches_domains;
+use crate::response::{ImageSearchResult, NewsSearchResult, SearchResponse, WebSearchResult};
 
 /// `resultsPerPage` in the original.
 const RESULTS_PER_PAGE: u32 = 20;
@@ -30,6 +32,7 @@ const RESULTS_PER_PAGE: u32 = 20;
 /// SearXNG has no parameter for them (the original notes the same).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SearxngOptions {
+  pub kind: SearchKind,
   pub num_results: u32,
   pub tbs: Option<String>,
   pub filter: Option<String>,
@@ -41,8 +44,16 @@ pub(crate) struct SearxngOptions {
   /// Domain filters forwarded to RustXNG's additive query parameters.
   pub include_domains: Vec<String>,
   pub exclude_domains: Vec<String>,
-  /// Per-request timeout in milliseconds from the v2 search request.
+  /// Total remaining search budget in milliseconds, shared by all pages.
   pub timeout: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchKind {
+  #[default]
+  Web,
+  Images,
+  News,
 }
 
 /// The query handed to the backend: the built query plus its options.
@@ -53,14 +64,22 @@ pub(crate) struct SearxngQuery {
 }
 
 /// One raw entry of SearXNG's `results` array (`SearxngApiResult`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SearxngApiResult {
   url: Option<String>,
   title: Option<String>,
   content: Option<String>,
-  /// Present in SearXNG's JSON but unused by the original; tolerated here.
-  #[serde(default)]
-  _score: Option<f64>,
+  category: Option<String>,
+  #[serde(alias = "image_url", alias = "imageUrl")]
+  img_src: Option<String>,
+  #[serde(alias = "published_date", alias = "date")]
+  #[serde(rename = "publishedDate")]
+  published_date: Option<String>,
+  thumbnail: Option<String>,
+  #[serde(alias = "image_width", alias = "img_width")]
+  width: Option<u32>,
+  #[serde(alias = "image_height", alias = "img_height")]
+  height: Option<u32>,
 }
 
 /// SearXNG's JSON reply (`SearxngApiResponse`). `unresponsive_engines` is
@@ -68,7 +87,7 @@ struct SearxngApiResult {
 /// forwarded because the v2 response schema has no field for it.
 #[derive(Debug, Deserialize)]
 struct SearxngApiResponse {
-  results: Option<Vec<SearxngApiResult>>,
+  results: Option<Vec<serde_json::Value>>,
   #[serde(default)]
   unresponsive_engines: Option<Vec<serde_json::Value>>,
 }
@@ -107,16 +126,18 @@ fn search_params(
   options: &SearxngOptions,
   page: u32,
 ) -> Vec<(&'static str, String)> {
-  let mut params: Vec<(&'static str, String)> = vec![
-    ("q", query.to_string()),
-    (
-      "engines",
+  let (engines, categories) = match options.kind {
+    SearchKind::Web => (
       config.searxng_engines.clone().unwrap_or_default(),
-    ),
-    (
-      "categories",
       config.searxng_categories.clone().unwrap_or_default(),
     ),
+    SearchKind::Images => (String::new(), "images".to_string()),
+    SearchKind::News => (String::new(), "news".to_string()),
+  };
+  let mut params: Vec<(&'static str, String)> = vec![
+    ("q", query.to_string()),
+    ("engines", engines),
+    ("categories", categories),
     ("pageno", page.to_string()),
     ("format", "json".to_string()),
   ];
@@ -143,17 +164,93 @@ fn search_params(
   params
 }
 
-fn map_results(results: Vec<SearxngApiResult>) -> Vec<WebSearchResult> {
-  results
-    .into_iter()
-    .map(|result| {
-      WebSearchResult::new(
-        result.url.unwrap_or_default(),
-        result.title.unwrap_or_default(),
-        result.content.unwrap_or_default(),
+/// Parse a usable HTTP URL and discard its fragment for duplicate detection.
+pub(crate) fn result_key(value: &str) -> Option<String> {
+  let mut url = url::Url::parse(value).ok()?;
+  if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+    return None;
+  }
+  url.set_fragment(None);
+  Some(url.to_string())
+}
+
+impl SearxngApiResult {
+  fn key(&self, options: &SearxngOptions) -> Option<String> {
+    let url = self.url.as_deref()?;
+    result_key(url)?;
+    if self.title.as_deref()?.trim().is_empty()
+      || !matches_domains(
+        Some(url),
+        &options.include_domains,
+        &options.exclude_domains,
       )
-    })
-    .collect()
+    {
+      return None;
+    }
+    match options.kind {
+      SearchKind::Web if matches!(self.category.as_deref(), Some("images" | "news")) => None,
+      SearchKind::Images => result_key(self.img_src.as_deref()?),
+      SearchKind::News
+        if self.category.as_deref() != Some("news")
+          && (self.category.is_some() || self.published_date.is_none()) =>
+      {
+        None
+      }
+      _ => result_key(url),
+    }
+  }
+}
+
+fn map_results(kind: SearchKind, results: Vec<SearxngApiResult>) -> SearchResponse {
+  match kind {
+    SearchKind::Web => SearchResponse::with_web(
+      results
+        .into_iter()
+        .map(|result| {
+          WebSearchResult::new(
+            result.url.unwrap_or_default(),
+            result.title.unwrap_or_default(),
+            result.content.unwrap_or_default(),
+          )
+        })
+        .collect(),
+    ),
+    SearchKind::Images => SearchResponse {
+      images: Some(
+        results
+          .into_iter()
+          .map(|result| ImageSearchResult {
+            title: result.title,
+            image_url: result.img_src,
+            image_width: result.width,
+            image_height: result.height,
+            url: result.url,
+            ..Default::default()
+          })
+          .collect(),
+      ),
+      ..Default::default()
+    },
+    SearchKind::News => SearchResponse {
+      news: Some(
+        results
+          .into_iter()
+          .map(|result| NewsSearchResult {
+            title: result.title,
+            url: result.url,
+            snippet: result.content,
+            date: result.published_date,
+            image_url: result
+              .img_src
+              .filter(|url| result_key(url).is_some())
+              .or_else(|| result.thumbnail.filter(|url| result_key(url).is_some())),
+            ..Default::default()
+          })
+          .collect(),
+      ),
+      ..Default::default()
+    },
+  }
 }
 
 fn init_client() -> Option<reqwest::Client> {
@@ -173,15 +270,14 @@ async fn fetch_page(
   query: &str,
   options: &SearxngOptions,
   page: u32,
-) -> Result<Vec<WebSearchResult>, reqwest::Error> {
+  remaining: Duration,
+) -> Result<Vec<SearxngApiResult>, reqwest::Error> {
   let params = search_params(config, query, options, page);
-  let mut request = client
+  let request = client
     .get(url)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
-    .query(&params);
-  if let Some(timeout_ms) = options.timeout.filter(|timeout| *timeout > 0) {
-    request = request.timeout(Duration::from_millis(timeout_ms));
-  }
+    .query(&params)
+    .timeout(remaining);
 
   let response = request.send().await?.error_for_status()?;
   let data: SearxngApiResponse = response.json().await?;
@@ -196,7 +292,14 @@ async fn fetch_page(
     );
     tracing::debug!(?unresponsive, "Unresponsive search engines");
   }
-  Ok(map_results(data.results.unwrap_or_default()))
+  Ok(
+    data
+      .results
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|result| serde_json::from_value(result).ok())
+      .collect(),
+  )
 }
 
 /// Runs one SearXNG search, ported from `searxng_search`. Never fails: the
@@ -219,31 +322,61 @@ pub(crate) async fn searxng_search(config: &Config, query: SearxngQuery) -> Sear
   let start_page = query.options.page.unwrap_or(1);
   let requested_size = usize::try_from(requested).unwrap_or(usize::MAX);
 
-  let mut web_results: Vec<WebSearchResult> = Vec::new();
-  for page_offset in 0..pages_to_fetch(requested) {
+  let started = Instant::now();
+  let budget = Duration::from_millis(query.options.timeout.unwrap_or(60_000));
+  let mut results = Vec::new();
+  let mut seen = HashSet::new();
+  let mut stagnant_pages = 0_u32;
+  // Extra bounded pages can replace duplicate or invalid entries while leaving
+  // providers enough room to return fewer hits than the requested limit.
+  for page_offset in 0..pages_to_fetch(requested).saturating_mul(2) {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+      break;
+    }
     let page = start_page.saturating_add(page_offset);
-    match fetch_page(&client, &url, config, &query.query, &query.options, page).await {
+    match fetch_page(
+      &client,
+      &url,
+      config,
+      &query.query,
+      &query.options,
+      page,
+      remaining,
+    )
+    .await
+    {
       Ok(page_results) => {
         if page_results.is_empty() {
           break;
         }
-        web_results.extend(page_results);
-        if web_results.len() >= requested_size {
+        let previous = results.len();
+        results.extend(page_results.into_iter().filter(|result| {
+          result
+            .key(&query.options)
+            .is_some_and(|key| seen.insert(key))
+        }));
+        stagnant_pages = if results.len() == previous {
+          stagnant_pages.saturating_add(1)
+        } else {
+          0
+        };
+        if results.len() >= requested_size || stagnant_pages >= 2 {
           break;
         }
       }
       Err(error) => {
         tracing::error!(%error, "There was an error searching for content");
-        return empty;
+        break;
       }
     }
   }
 
-  if web_results.is_empty() {
+  if results.is_empty() {
     empty
   } else {
-    web_results.truncate(requested_size);
-    SearchResponse::with_web(web_results)
+    results.truncate(requested_size);
+    map_results(query.options.kind, results)
   }
 }
 
@@ -376,21 +509,26 @@ mod tests {
 
   #[test]
   fn maps_raw_results_onto_web_results() {
-    let mapped = map_results(vec![
+    let options = SearxngOptions::default();
+    let results = vec![
       SearxngApiResult {
         url: Some("https://example.com".to_string()),
         title: Some("Example".to_string()),
         content: Some("An example page.".to_string()),
-        _score: Some(1.5),
+        ..Default::default()
       },
-      SearxngApiResult {
-        url: None,
-        title: None,
-        content: None,
-        _score: None,
-      },
-    ]);
-    assert_eq!(mapped.len(), 2);
+      SearxngApiResult::default(),
+    ];
+    let mapped = map_results(
+      SearchKind::Web,
+      results
+        .into_iter()
+        .filter(|result| result.key(&options).is_some())
+        .collect(),
+    )
+    .web
+    .unwrap_or_default();
+    assert_eq!(mapped.len(), 1);
     assert_eq!(
       mapped.first().map(|r| r.url.as_str()),
       Some("https://example.com")

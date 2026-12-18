@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -43,6 +44,7 @@ pub async fn search_controller(
     options.apply_request_transforms();
   }
 
+  let started = Instant::now();
   let response = firecrawl_search::search(&state.config, &request)
     .await
     .map_err(ApiError::from)?;
@@ -52,7 +54,8 @@ pub async fn search_controller(
   if let Some(options) = request.scrape_options.as_ref()
     && !options.formats.is_empty()
   {
-    scrape_results(&state, &mut data, options).await;
+    let remaining = Duration::from_millis(request.timeout).saturating_sub(started.elapsed());
+    scrape_results(&state, &mut data, options, remaining).await;
   }
 
   let id = Uuid::now_v7().to_string();
@@ -73,7 +76,12 @@ fn invalid_body(reason: &str) -> Response {
 
 /// `getItemsToScrape` + `scrapeSearchResults` + `mergeScrapedContent`: scrapes
 /// every result URL once and lays the document over its result entries.
-async fn scrape_results(state: &AppState, data: &mut Value, options: &ScrapeOptions) {
+async fn scrape_results(
+  state: &AppState,
+  data: &mut Value,
+  options: &ScrapeOptions,
+  budget: Duration,
+) {
   let mut urls: Vec<String> = Vec::new();
   for result in results_mut(data) {
     if let Some(url) = result.get("url").and_then(Value::as_str)
@@ -84,14 +92,27 @@ async fn scrape_results(state: &AppState, data: &mut Value, options: &ScrapeOpti
     }
   }
 
-  let documents: HashMap<String, Value> = futures::stream::iter(urls)
+  let started = Instant::now();
+  let mut pending = futures::stream::iter(urls)
     .map(|url| async move {
       let document = scrape_result(state, &url, options).await;
       (url, document)
     })
-    .buffer_unordered(SCRAPE_CONCURRENCY)
-    .collect()
-    .await;
+    .buffer_unordered(SCRAPE_CONCURRENCY);
+  let mut documents = HashMap::new();
+  loop {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+      break;
+    }
+    match tokio::time::timeout(remaining, pending.next()).await {
+      Ok(Some((url, document))) => {
+        documents.insert(url, document);
+      }
+      _ => break,
+    }
+  }
+  drop(pending);
 
   for result in results_mut(data) {
     let document = result

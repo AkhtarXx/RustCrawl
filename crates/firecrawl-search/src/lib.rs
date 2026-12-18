@@ -18,7 +18,9 @@
 //! `scrapeOptions` is absent. Billing, enterprise modes, US-only routing and
 //! extension-service hooks are also out of scope for the self-hosted path.
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::time::{Duration, Instant};
 
 use firecrawl_types::{Config, ScrapeFailure};
 
@@ -41,7 +43,7 @@ pub use request::{SearchCategory, SearchRequest, SearchSource};
 pub use response::{ImageSearchResult, NewsSearchResult, SearchResponse, WebSearchResult};
 
 use ddg::{DdgOptions, ddg_search};
-use searxng::{SearxngOptions, SearxngQuery, searxng_search};
+use searxng::{SearchKind, SearxngOptions, SearxngQuery, result_key, searxng_search};
 
 /// Runs one v2 search request through the provider chain.
 ///
@@ -55,7 +57,7 @@ pub async fn search(
 ) -> Result<SearchResponse, ScrapeFailure> {
   Ok(
     execute_search(request, |query: SearchQuery| {
-      provider_dispatch(config, query)
+      provider_dispatch(config, query, &request.sources)
     })
     .await,
   )
@@ -86,21 +88,83 @@ pub(crate) struct SearchQuery {
 /// no results lets the next one run; backend errors never surface because
 /// the original's try/catch answers with an empty response and both
 /// backends already swallow their own errors the same way.
-async fn provider_dispatch(config: &Config, query: SearchQuery) -> SearchResponse {
-  if let Some(response) = searxng_provider(config, &query).await {
-    return response;
+async fn provider_dispatch(
+  config: &Config,
+  query: SearchQuery,
+  sources: &[SearchSource],
+) -> SearchResponse {
+  // Independent result groups share the same wall-clock budget and execute
+  // concurrently. DuckDuckGo only supplies web results.
+  let web = async {
+    if sources
+      .iter()
+      .any(|source| matches!(source, SearchSource::Web { .. }))
+    {
+      let started = Instant::now();
+      if let Some(response) = searxng_provider(config, &query, SearchKind::Web).await {
+        return response.web;
+      }
+      let remaining = Duration::from_millis(query.timeout).saturating_sub(started.elapsed());
+      if !remaining.is_zero() {
+        let mut fallback_query = query.clone();
+        fallback_query.timeout = u64::try_from(remaining.as_millis())
+          .unwrap_or(u64::MAX)
+          .max(1);
+        if let Ok(Some(response)) =
+          tokio::time::timeout(remaining, duckduckgo_provider(config, &fallback_query)).await
+        {
+          return response.web;
+        }
+      }
+    }
+    None
+  };
+  let images = async {
+    if sources
+      .iter()
+      .any(|source| matches!(source, SearchSource::Images))
+    {
+      return Some(
+        searxng_provider(config, &query, SearchKind::Images)
+          .await
+          .and_then(|response| response.images)
+          .unwrap_or_default(),
+      );
+    }
+    None
+  };
+  let news = async {
+    if sources
+      .iter()
+      .any(|source| matches!(source, SearchSource::News { .. }))
+    {
+      return Some(
+        searxng_provider(config, &query, SearchKind::News)
+          .await
+          .and_then(|response| response.news)
+          .unwrap_or_default(),
+      );
+    }
+    None
+  };
+  let (web, images, news) = tokio::join!(web, images, news);
+  SearchResponse {
+    web,
+    images,
+    news,
+    ..Default::default()
   }
-  if let Some(response) = duckduckgo_provider(config, &query).await {
-    return response;
-  }
-  SearchResponse::default()
 }
 
 /// The searxng provider of `search/providers.ts`: `filterWebByDomains`
 /// applies the include/exclude constraints SearXNG may not enforce, and a
 /// provider with no results returns null so the dispatcher keeps trying.
 /// The same endpoint setting accepts a SearXNG-compatible RustXNG service.
-async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<SearchResponse> {
+async fn searxng_provider(
+  config: &Config,
+  query: &SearchQuery,
+  kind: SearchKind,
+) -> Option<SearchResponse> {
   config.searxng_endpoint.as_ref()?;
   tracing::info!("Using searxng-compatible search backend");
   let answer = searxng_search(
@@ -108,6 +172,7 @@ async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<Search
     SearxngQuery {
       query: query.query.clone(),
       options: SearxngOptions {
+        kind,
         num_results: query.num_results,
         tbs: query.tbs.clone(),
         filter: query.filter.clone(),
@@ -123,8 +188,7 @@ async fn searxng_provider(config: &Config, query: &SearchQuery) -> Option<Search
     },
   )
   .await;
-  let web = filter_web_by_domains(answer.web.unwrap_or_default(), query);
-  (!web.is_empty()).then(|| SearchResponse::with_web(web))
+  (answer.web.is_some() || answer.images.is_some() || answer.news.is_some()).then_some(answer)
 }
 
 /// The duckduckgo provider of `search/providers.ts`: always enabled, so
@@ -154,14 +218,17 @@ fn filter_web_by_domains(
   results: Vec<WebSearchResult>,
   query: &SearchQuery,
 ) -> Vec<WebSearchResult> {
+  let mut seen = HashSet::new();
   results
     .into_iter()
     .filter(|result| {
-      matches_domains(
-        Some(&result.url),
-        &query.include_domains,
-        &query.exclude_domains,
-      )
+      !result.title.trim().is_empty()
+        && matches_domains(
+          Some(&result.url),
+          &query.include_domains,
+          &query.exclude_domains,
+        )
+        && result_key(&result.url).is_some_and(|key| seen.insert(key))
     })
     .collect()
 }
@@ -681,7 +748,11 @@ mod tests {
     let mut config = Config::from_env();
     config.searxng_endpoint = None;
     let query = plain_query();
-    assert!(searxng_provider(&config, &query).await.is_none());
+    assert!(
+      searxng_provider(&config, &query, SearchKind::Web)
+        .await
+        .is_none()
+    );
   }
 
   #[test]

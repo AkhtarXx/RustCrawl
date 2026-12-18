@@ -16,6 +16,7 @@
 //! fallback selection of `crawl-state-store.ts` collapses to the one
 //! `REDIS_URL` store.
 
+pub mod concurrency_repair;
 pub mod crawl_store;
 pub mod error;
 pub mod idempotency;

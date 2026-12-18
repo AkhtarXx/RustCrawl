@@ -101,6 +101,7 @@ pub enum Engine {
   Fetch,
   Pdf,
   Document,
+  Image,
 }
 
 impl Engine {
@@ -112,6 +113,7 @@ impl Engine {
       Self::Fetch => "fetch",
       Self::Pdf => "pdf",
       Self::Document => "document",
+      Self::Image => "image",
     }
   }
 
@@ -162,6 +164,15 @@ impl Engine {
         ],
         file_only: true,
       },
+      Self::Image => EngineSpec {
+        quality: -20,
+        features: &[
+          FeatureFlag::Image,
+          FeatureFlag::SkipTlsVerification,
+          FeatureFlag::UseFastMode,
+        ],
+        file_only: true,
+      },
     }
   }
 
@@ -174,12 +185,13 @@ impl Engine {
   }
 
   /// Every engine, in registration (tie-break) order.
-  pub const ALL: [Engine; 5] = [
+  pub const ALL: [Engine; 6] = [
     Engine::Wikipedia,
     Engine::Playwright,
     Engine::Fetch,
     Engine::Pdf,
     Engine::Document,
+    Engine::Image,
   ];
 }
 
@@ -428,6 +440,7 @@ pub fn engine_max_reasonable_time(engine: Engine) -> u64 {
     Engine::Playwright => 45_000,
     Engine::Pdf => 120_000,
     Engine::Document => 30_000,
+    Engine::Image => 30_000,
     Engine::Wikipedia => 10_000,
   }
 }
@@ -467,6 +480,7 @@ pub struct ScrapeMeta {
   pub mock: Option<Arc<Mutex<MockState>>>,
   /// `OCR_LANGUAGES`: the Tesseract languages scanned PDFs are read in.
   pub ocr_languages: String,
+  pub image_ocr_for_url: bool,
   /// The shared HTTP client, built once per scrape.
   client: GuardedClient,
   cleaned_page: Arc<Mutex<CleanedPage>>,
@@ -477,8 +491,7 @@ impl ScrapeMeta {
   /// feature flags, loading the mock recording when `useMock` is set and
   /// building the shared HTTP client.
   pub fn new(id: String, url: String, options: ScrapeOptions, internal: InternalOptions) -> Self {
-    // Image OCR is a cloud-only capability (FirePDF); self-host requests
-    // never gain the `image` flag.
+    // Deployment capabilities are applied by with_config.
     let feature_flags = build_feature_flags(&url, &options, &internal, false);
     let rewritten_url = rewrite_url(&url);
     let client = build_http_client(
@@ -502,6 +515,7 @@ impl ScrapeMeta {
       local_browser: false,
       mock,
       ocr_languages: "eng".to_string(),
+      image_ocr_for_url: false,
       client,
       cleaned_page: Arc::default(),
     }
@@ -517,6 +531,15 @@ impl ScrapeMeta {
     self.local_browser = self.playwright_url.is_none() && crate::browser::chrome_discoverable();
     self.client = build_http_client(config, self.options.skip_tls_verification);
     self.ocr_languages = config.ocr_languages.clone();
+    self.image_ocr_for_url = config.image_ocr_enabled
+      && self.options.parsers.as_ref().is_none_or(|parsers| {
+        parsers
+          .iter()
+          .any(|parser| matches!(parser, firecrawl_types::options::Parser::Image))
+      });
+    if self.image_ocr_for_url {
+      self.feature_flags = build_feature_flags(&self.url, &self.options, &self.internal, true);
+    }
     if self.internal.force_engine.is_empty() && self.internal.uploaded_file.is_none() {
       self.internal.force_engine =
         forced_engines_for(config.forced_engine_domains.as_deref(), &self.url);

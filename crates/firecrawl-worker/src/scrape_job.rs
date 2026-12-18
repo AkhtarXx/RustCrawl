@@ -736,7 +736,8 @@ async fn finish_scrape_job(
       .await
     {
       // The scrape itself succeeded; a bookkeeping failure must not route it
-      // through the failure path (this port has no reconciler to repair it).
+      // through the failure path. The crawl sweeper repairs the missing
+      // completion marker from BullMQ's stored document.
       tracing::error!(
         ?err,
         ?crawl_id,

@@ -20,6 +20,7 @@ mod download;
 pub mod fetch;
 pub mod formats;
 mod guard_proxy;
+mod image;
 pub mod internal;
 pub mod markdown;
 mod md_html;
@@ -40,7 +41,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use firecrawl_types::options::{Parser, PdfMode};
 use firecrawl_types::{
   Config, Document, DocumentMetadata, ProxyUsed, ScrapeFailure, ScrapeOptions,
 };
@@ -55,7 +55,7 @@ use crate::formats::{
 };
 use crate::internal::{InternalOptions, UploadedFile, UploadedFileKind};
 use crate::meta::ScrapeMeta;
-use crate::pdf::{MILLISECONDS_PER_PAGE, PDF_DOWNLOAD_MAX_FILE_SIZE, is_pdf_buffer};
+use crate::pdf::{PDF_DOWNLOAD_MAX_FILE_SIZE, is_pdf_buffer};
 
 /// `MAX_HTML_SIZE_FOR_MARKDOWN_CHECK`: above this the success check skips
 /// markdown conversion.
@@ -215,6 +215,7 @@ async fn run_engine(
     }
     Engine::Pdf => pdf::scrape_pdf(&meta).await?,
     Engine::Document => document::scrape_document(&meta).await?,
+    Engine::Image => image::scrape_image(&meta).await?,
     Engine::Playwright => playwright::scrape_url_with_playwright(&meta, config).await?,
     Engine::Wikipedia => wikipedia::scrape_url_with_wikipedia(&meta, config).await?,
   };
@@ -243,6 +244,7 @@ fn enabled_engines(config: &Config, url: &str) -> Vec<Engine> {
           && config.wikipedia_enterprise_password.is_some()
           && wikipedia::is_wikimedia_url(url)
       }
+      Engine::Image => config.image_ocr_enabled,
       _ => true,
     })
     .collect()
@@ -774,11 +776,13 @@ fn unsupported_upload_reason(file: &UploadedFile) -> String {
 fn uploaded_file_engine(
   kind: UploadedFileKind,
   file: &UploadedFile,
+  image_ocr_enabled: bool,
 ) -> Result<Engine, ScrapeFailure> {
   match kind {
     UploadedFileKind::Pdf => Ok(Engine::Pdf),
     UploadedFileKind::Document => Ok(Engine::Document),
     UploadedFileKind::Html => Ok(Engine::Fetch),
+    UploadedFileKind::Image if image_ocr_enabled => Ok(Engine::Image),
     UploadedFileKind::Image => {
       tracing::warn!(
         filename = %file.filename,
@@ -819,59 +823,6 @@ async fn write_uploaded_file_to_temp(
     })
 }
 
-/// `shouldParsePDF` for the uploaded file's parsers option, the same logic as
-/// `pdf.rs` (an absent list parses; an empty list does not).
-fn uploaded_should_parse_pdf(parsers: Option<&[Parser]>) -> bool {
-  match parsers {
-    None => true,
-    Some(list) => list
-      .iter()
-      .any(|parser| matches!(parser, Parser::Pdf { .. })),
-  }
-}
-
-/// `getPDFMaxPages`: the first PDF parser entry's cap. `Parser` has only the
-/// `Pdf` variant, so the first entry is always it.
-fn uploaded_pdf_max_pages(parsers: Option<&[Parser]>) -> Option<u32> {
-  parsers?
-    .first()
-    .and_then(|Parser::Pdf { max_pages, .. }| *max_pages)
-}
-
-/// `getPDFMode`: the first PDF parser entry's mode, defaulting to `auto`.
-fn uploaded_pdf_mode(parsers: Option<&[Parser]>) -> PdfMode {
-  match parsers.and_then(|list| list.first()) {
-    Some(Parser::Pdf { mode, .. }) => *mode,
-    None => PdfMode::Auto,
-  }
-}
-
-/// `reconcilePageCountWithPdfParse`, as in `pdf.rs`.
-fn uploaded_reconcile_page_count(current: i32, pages_processed: Option<i32>) -> i32 {
-  match (pages_processed, current > 0) {
-    (Some(processed), true) => current.min(processed),
-    _ => current,
-  }
-}
-
-/// `PDFInsufficientTimeError`'s condition, as in `pdf.rs`: the effective
-/// page count needs more than the request's timeout budget (unset = never).
-fn uploaded_insufficient_time(page_count: i32, timeout_ms: Option<u64>) -> Option<ScrapeFailure> {
-  if page_count <= 0 {
-    return None;
-  }
-  let timeout_ms = timeout_ms?;
-  let required = (page_count as u64).saturating_mul(MILLISECONDS_PER_PAGE);
-  if required > timeout_ms {
-    Some(ScrapeFailure::pdf_insufficient_time(
-      page_count as u32,
-      required.saturating_add(5_000),
-    ))
-  } else {
-    None
-  }
-}
-
 /// The pdf engine's prefetch branch (`scrapePDF` with `meta.pdfPrefetch`):
 /// unparsed requests base64 the bytes; parsed requests sniff, detect and
 /// extract them through the vendored pipeline via a temp file.
@@ -880,9 +831,9 @@ async fn scrape_uploaded_pdf(
   file: &UploadedFile,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let parsers = meta.options.parsers.as_deref();
-  let should_parse = uploaded_should_parse_pdf(parsers);
-  let max_pages = uploaded_pdf_max_pages(parsers);
-  let mode = uploaded_pdf_mode(parsers);
+  let should_parse = pdf::should_parse_pdf(parsers);
+  let max_pages = pdf::pdf_max_pages(parsers);
+  let mode = pdf::pdf_mode(parsers);
 
   if !should_parse {
     // The unparsed prefetch branch: the staged file comes back base64-
@@ -911,89 +862,8 @@ async fn scrape_uploaded_pdf(
     return Err(ScrapeFailure::PdfPrefetchFailed);
   }
 
-  let temp = write_uploaded_file_to_temp(&file.filename, &file.data, ".pdf").await?;
-  let result = extract_uploaded_pdf(meta, &temp, max_pages, mode).await;
-  if let Err(error) = tokio::fs::remove_file(&temp).await {
-    tracing::warn!(%error, path = %temp, "Failed to clean up temporary PDF file");
-  }
-  result
-}
-
-/// The sniff/detect/extract sequence of the pdf engine's parsed path, on an
-/// uploaded temp file â€” the same sequence as `extract_downloaded_pdf` in
-/// `pdf.rs` (the prefetch supplies the URL and the 200 status).
-async fn extract_uploaded_pdf(
-  meta: &ScrapeMeta,
-  temp_path: &str,
-  max_pages: Option<u32>,
-  mode: PdfMode,
-) -> Result<EngineScrapeResult, ScrapeFailure> {
-  let mut total_page_count: Option<i32> = None;
-  let mut effective_page_count = 0;
-  let mut title: Option<String> = None;
-  let mut pdf_kind: Option<String> = None;
-
-  // detectPdf: classification and page count, logged-and-continued on
-  // failure like the original's catch-and-warn.
-  let detect_path = temp_path.to_string();
-  match tokio::task::spawn_blocking(move || {
-    firecrawl_core::parsers::pdf::detect_pdf_file(&detect_path)
-  })
-  .await
-  {
-    Ok(Ok(detection)) => {
-      total_page_count = Some(detection.page_count);
-      effective_page_count = match max_pages {
-        Some(max) if max > 0 => detection.page_count.min(max as i32),
-        _ => detection.page_count,
-      };
-      title = detection.title;
-      pdf_kind = Some(detection.pdf_type.clone());
-      if mode == PdfMode::Fast
-        && (detection.pdf_type == "Scanned" || detection.pdf_type == "ImageBased")
-      {
-        return Err(ScrapeFailure::PdfOcrRequired {
-          pdf_kind: detection.pdf_type,
-        });
-      }
-    }
-    Ok(Err(error)) => tracing::warn!(%error, "detectPdf failed"),
-    Err(join_error) => tracing::warn!(%join_error, "detectPdf task failed"),
-  }
-
-  if let Some(failure) = uploaded_insufficient_time(effective_page_count, meta.options.timeout) {
-    return Err(failure);
-  }
-
-  // processPdf: the only extractor in this port. Extraction runs on the
-  // blocking pool so a large PDF cannot stall the async runtime.
-  let mut markdown: Option<String> = None;
-  let process_path = temp_path.to_string();
-  match tokio::task::spawn_blocking(move || {
-    firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)
-  })
-  .await
-  {
-    Ok(Ok(processed)) => {
-      effective_page_count =
-        uploaded_reconcile_page_count(effective_page_count, Some(processed.page_count));
-      if total_page_count.is_none() {
-        total_page_count = Some(processed.page_count);
-      }
-      markdown = processed.markdown;
-    }
-    Ok(Err(error)) => tracing::warn!(%error, "processPdf failed"),
-    Err(join_error) => tracing::warn!(%join_error, "processPdf task failed"),
-  }
-  markdown = pdf::with_ocr(
-    meta,
-    temp_path,
-    pdf_kind.as_deref(),
-    effective_page_count,
-    markdown,
-  )
-  .await;
-
+  let temp = pdf::TempPdf(write_uploaded_file_to_temp(&file.filename, &file.data, ".pdf").await?);
+  let (markdown, pdf_metadata) = pdf::extract_pdf_path(meta, &temp.0, max_pages, mode).await?;
   Ok(EngineScrapeResult {
     url: meta.url.clone(),
     html: markdown
@@ -1004,11 +874,7 @@ async fn extract_uploaded_pdf(
     status_code: 200,
     content_type: Some("application/pdf".to_string()),
     proxy_used: ProxyUsed::Basic,
-    pdf_metadata: Some(PdfMetadataSummary {
-      num_pages: Some(effective_page_count),
-      total_pages: total_page_count,
-      title,
-    }),
+    pdf_metadata: Some(pdf_metadata),
     ..EngineScrapeResult::default()
   })
 }
@@ -1111,11 +977,7 @@ async fn run_uploaded_engine(
     UploadedFileKind::Document => scrape_uploaded_document(meta, file).await,
     UploadedFileKind::Html => scrape_uploaded_html(meta, file).await,
     UploadedFileKind::Image => {
-      // Unreachable in practice: the parse endpoint refuses image uploads
-      // when no image engine is registered (see `uploaded_file_engine`).
-      Err(ScrapeFailure::unsupported_file(&unsupported_upload_reason(
-        file,
-      )))
+      image::recognize_image(meta, meta.url.clone(), 200, &file.data).await
     }
   }
 }
@@ -1137,7 +999,7 @@ async fn scrape_uploaded(
       )));
     }
   };
-  let engine = uploaded_file_engine(kind, &file)?;
+  let engine = uploaded_file_engine(kind, &file, config.image_ocr_enabled)?;
 
   // The unsupported-feature warning the waterfall winner would carry: the
   // requested flags this engine cannot serve.
@@ -1445,7 +1307,11 @@ mod tests {
   #[test]
   fn image_uploads_have_no_engine_in_this_port() {
     let file = uploaded("scan.png", None, UploadedFileKind::Image, b"");
-    let failure = match uploaded_file_engine(UploadedFileKind::Image, &file) {
+    assert_eq!(
+      uploaded_file_engine(UploadedFileKind::Image, &file, true).ok(),
+      Some(Engine::Image)
+    );
+    let failure = match uploaded_file_engine(UploadedFileKind::Image, &file, false) {
       Err(failure) => failure,
       Ok(_) => panic!("image uploads must be refused"),
     };

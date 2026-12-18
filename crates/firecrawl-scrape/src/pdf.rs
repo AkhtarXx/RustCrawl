@@ -3,9 +3,9 @@
 //! (`pdfUtils.ts`, `pageCount.ts`, `types.ts`).
 //!
 //! This port keeps the self-host path: the browser-handoff prefetches, GCS
-//! references and the cloud OCR/pdf-parse fallback are not included. Text
-//! comes from the vendored pdf-inspector pipeline (through `firecrawl-core`),
-//! and scanned pages are read by [`crate::ocr`]. Raw (non-parsed) fetches still
+//! references and cloud OCR integrations are out of scope. Text comes from
+//! the vendored pdf-inspector pipeline (through `firecrawl-core`), with an
+//! isolated, bounded Poppler fallback. Scanned pages use [`crate::ocr`]. Raw (non-parsed) fetches still
 //! return the file base64-encoded inline, and the anti-bot classification
 //! (`EngineUnsuccessful` vs `PDFAntibot`) matches the original. Parsed
 //! fetches render their markdown back to HTML for the `html` format via
@@ -14,6 +14,8 @@
 use base64::Engine as _;
 use firecrawl_types::options::{Parser, PdfMode};
 use firecrawl_types::{ProxyUsed, ScrapeFailure};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::download;
 use crate::meta::{FeatureFlag, ScrapeMeta};
@@ -29,6 +31,19 @@ pub const MILLISECONDS_PER_PAGE: u64 = 150;
 pub const PDF_SNIFF_WINDOW: usize = 1024;
 
 const PDF_MAGIC: &[u8] = b"%PDF";
+static NATIVE_PDF_SLOTS: Semaphore = Semaphore::const_new(4);
+
+/// A temp file survives only as long as its extraction request, including
+/// cancellation or a failed fallback.
+pub(crate) struct TempPdf(pub String);
+
+impl Drop for TempPdf {
+  fn drop(&mut self) {
+    if let Err(error) = std::fs::remove_file(&self.0) {
+      tracing::debug!(%error, "Temporary PDF cleanup");
+    }
+  }
+}
 
 /// `isPdfBuffer`: the `%PDF` magic must appear within the first kilobyte.
 pub fn is_pdf_buffer(buf: &[u8]) -> bool {
@@ -52,7 +67,7 @@ fn reconcile_page_count(current: i32, pages_processed: Option<i32>) -> i32 {
 
 /// `shouldParsePDF`: whether the request's parsers include the PDF parser.
 /// An absent list defaults to parsing — the original prefaults `["pdf"]`.
-fn should_parse_pdf(parsers: Option<&[Parser]>) -> bool {
+pub(crate) fn should_parse_pdf(parsers: Option<&[Parser]>) -> bool {
   match parsers {
     None => true,
     Some(list) => list
@@ -62,20 +77,27 @@ fn should_parse_pdf(parsers: Option<&[Parser]>) -> bool {
 }
 
 /// `getPDFMaxPages`: the first PDF parser entry's cap, even when it carries
-/// no `maxPages`, mirroring the original's early return. `Parser` has only
-/// the `Pdf` variant, so the first entry is always it.
-fn pdf_max_pages(parsers: Option<&[Parser]>) -> Option<u32> {
+/// no `maxPages`, mirroring the original's early return.
+pub(crate) fn pdf_max_pages(parsers: Option<&[Parser]>) -> Option<u32> {
   let list = parsers?;
   list
-    .first()
-    .and_then(|Parser::Pdf { max_pages, .. }| *max_pages)
+    .iter()
+    .find(|parser| matches!(parser, Parser::Pdf { .. }))
+    .and_then(|parser| match parser {
+      Parser::Pdf { max_pages, .. } => *max_pages,
+      Parser::Image => None,
+    })
 }
 
 /// `getPDFMode`: the first PDF parser entry's mode, defaulting to `auto`.
-fn pdf_mode(parsers: Option<&[Parser]>) -> PdfMode {
-  match parsers.and_then(|list| list.first()) {
+pub(crate) fn pdf_mode(parsers: Option<&[Parser]>) -> PdfMode {
+  match parsers.and_then(|list| {
+    list
+      .iter()
+      .find(|parser| matches!(parser, Parser::Pdf { .. }))
+  }) {
     Some(Parser::Pdf { mode, .. }) => *mode,
-    None => PdfMode::Auto,
+    _ => PdfMode::Auto,
   }
 }
 
@@ -135,12 +157,8 @@ async fn scrape_pdf_parsed(
   mode: PdfMode,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let temp = download::download_file_to_temp(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
-  let result = extract_downloaded_pdf(meta, &temp, max_pages, mode).await;
-
-  if let Err(error) = tokio::fs::remove_file(&temp.path).await {
-    tracing::warn!(%error, path = %temp.path, "Failed to clean up temporary PDF file");
-  }
-  result
+  let _cleanup = TempPdf(temp.path.clone());
+  extract_downloaded_pdf(meta, &temp, max_pages, mode).await
 }
 
 /// The sniff/detect/extract sequence of `scrapePDF`'s parse path.
@@ -156,6 +174,33 @@ async fn extract_downloaded_pdf(
     return Err(not_pdf_failure(meta));
   }
 
+  let (markdown, pdf_metadata) = extract_pdf_path(meta, &temp.path, max_pages, mode).await?;
+  Ok(EngineScrapeResult {
+    url: temp.url.clone(),
+    html: match markdown.as_deref() {
+      Some(markdown_text) if meta.options.has_format("html") => {
+        crate::md_html::markdown_to_html(markdown_text)
+      }
+      _ => String::new(),
+    },
+    markdown,
+    status_code: temp.status_code,
+    content_type: Some("application/pdf".to_string()),
+    proxy_used: ProxyUsed::Basic,
+    pdf_metadata: Some(pdf_metadata),
+    ..EngineScrapeResult::default()
+  })
+}
+
+/// Shared extraction for downloaded and uploaded content. The native parser
+/// is preferred, with bounded subprocess recovery for missing or unreadable
+/// text and targeted OCR for pages the parser flags as image-based.
+pub(crate) async fn extract_pdf_path(
+  meta: &ScrapeMeta,
+  path: &str,
+  max_pages: Option<u32>,
+  mode: PdfMode,
+) -> Result<(Option<String>, PdfMetadataSummary), ScrapeFailure> {
   let mut total_page_count: Option<i32> = None;
   let mut effective_page_count = 0;
   let mut title: Option<String> = None;
@@ -164,8 +209,15 @@ async fn extract_downloaded_pdf(
   // detectPdf: classification and page count. Failures are logged and the
   // engine falls through to extraction, exactly like the original's
   // catch-and-warn.
-  let detect_path = temp.path.clone();
+  let detect_path = path.to_string();
+  let permit = NATIVE_PDF_SLOTS
+    .acquire()
+    .await
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: error.to_string(),
+    })?;
   match tokio::task::spawn_blocking(move || {
+    let _permit = permit;
     firecrawl_core::parsers::pdf::detect_pdf_file(&detect_path)
   })
   .await
@@ -173,7 +225,9 @@ async fn extract_downloaded_pdf(
     Ok(Ok(detection)) => {
       total_page_count = Some(detection.page_count);
       effective_page_count = match max_pages {
-        Some(max) if max > 0 => detection.page_count.min(max as i32),
+        Some(max) if max > 0 => detection
+          .page_count
+          .min(i32::try_from(max).unwrap_or(i32::MAX)),
         _ => detection.page_count,
       };
       title = detection.title;
@@ -194,12 +248,19 @@ async fn extract_downloaded_pdf(
     return Err(failure);
   }
 
-  // processPdf: the only extractor in this port (the pdf-parse fallback of
-  // the original has no equivalent here). Extraction runs on the blocking
+  // The native extraction runs on the bounded blocking
   // pool so a large PDF cannot stall the async runtime.
   let mut markdown: Option<String> = None;
-  let process_path = temp.path.clone();
+  let mut pages_needing_ocr = Vec::new();
+  let process_path = path.to_string();
+  let permit = NATIVE_PDF_SLOTS
+    .acquire()
+    .await
+    .map_err(|error| ScrapeFailure::Unknown {
+      inner: error.to_string(),
+    })?;
   match tokio::task::spawn_blocking(move || {
+    let _permit = permit;
     firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)
   })
   .await
@@ -208,7 +269,22 @@ async fn extract_downloaded_pdf(
       effective_page_count = reconcile_page_count(effective_page_count, Some(processed.page_count));
       if total_page_count.is_none() {
         total_page_count = Some(processed.page_count);
+        effective_page_count =
+          max_pages
+            .filter(|max| *max > 0)
+            .map_or(processed.page_count, |max| {
+              processed
+                .page_count
+                .min(i32::try_from(max).unwrap_or(i32::MAX))
+            });
       }
+      if title.is_none() {
+        title = processed.title;
+      }
+      if pdf_kind.is_none() {
+        pdf_kind = Some(processed.pdf_type);
+      }
+      pages_needing_ocr = processed.pages_needing_ocr;
       // The original's Rust extraction path applies no markdown
       // post-processing to PDF output, so neither does this one.
       markdown = processed.markdown;
@@ -216,61 +292,114 @@ async fn extract_downloaded_pdf(
     Ok(Err(error)) => tracing::warn!(%error, "processPdf failed"),
     Err(join_error) => tracing::warn!(%join_error, "processPdf task failed"),
   }
-  markdown = with_ocr(
-    meta,
-    &temp.path,
-    pdf_kind.as_deref(),
-    effective_page_count,
-    markdown,
-  )
-  .await;
-
-  Ok(EngineScrapeResult {
-    url: temp.url.clone(),
-    // `safeMarkdownToHtml(pdfResult.markdown)`: the `html` format renders
-    // the extracted markdown back to HTML (`engines/pdf/markdownToHtml.ts`);
-    // without the format the engine returns HTML empty, like the original's
-    // non-eligible `result?.html ?? ""`.
-    html: match markdown.as_deref() {
-      Some(markdown_text) if meta.options.has_format("html") => {
-        crate::md_html::markdown_to_html(markdown_text)
+  let scanned = matches!(pdf_kind.as_deref(), Some("Scanned" | "ImageBased"));
+  if !scanned && !has_text(&markdown) {
+    match isolated_fallback(path, max_pages).await {
+      Ok(fallback) => {
+        total_page_count = Some(fallback.total_pages);
+        effective_page_count = fallback.pages;
+        if title.is_none() {
+          title = fallback.title;
+        }
+        if !fallback.markdown.is_empty() {
+          markdown = Some(fallback.markdown);
+        }
       }
-      _ => String::new(),
-    },
+      Err(error) => tracing::warn!(%error, "Isolated PDF fallback failed"),
+    }
+  }
+  if mode != PdfMode::Fast {
+    if scanned || !has_text(&markdown) {
+      let pages = u32::try_from(effective_page_count).unwrap_or(0).max(1);
+      if let Some(text) = crate::ocr::ocr_pdf(path, pages, &meta.ocr_languages).await {
+        markdown = Some(text);
+      }
+    } else if pdf_kind.as_deref() == Some("Mixed") && !pages_needing_ocr.is_empty() {
+      let mut pages: Vec<_> = pages_needing_ocr
+        .into_iter()
+        .filter_map(|page| u32::try_from(page).ok())
+        .filter(|page| *page > 0 && *page <= u32::try_from(effective_page_count).unwrap_or(0))
+        .collect();
+      pages.sort_unstable();
+      pages.dedup();
+      if let Some(text) = markdown.as_mut() {
+        for (page, content) in crate::ocr::ocr_pdf_pages(path, pages, &meta.ocr_languages).await {
+          text.push_str(&format!("\n\n### OCR text from page {page}\n\n{content}"));
+        }
+      }
+    }
+  } else if !has_text(&markdown) {
+    return Err(ScrapeFailure::PdfOcrRequired {
+      pdf_kind: pdf_kind.unwrap_or_else(|| "Unknown".to_string()),
+    });
+  }
+  Ok((
     markdown,
-    status_code: temp.status_code,
-    content_type: Some("application/pdf".to_string()),
-    proxy_used: ProxyUsed::Basic,
-    pdf_metadata: Some(PdfMetadataSummary {
+    PdfMetadataSummary {
       num_pages: Some(effective_page_count),
       total_pages: total_page_count,
       title,
-    }),
-    ..EngineScrapeResult::default()
-  })
+    },
+  ))
 }
 
-/// Replaces the text of a scanned PDF with what OCR reads off its pages. PDFs
-/// with a text layer, and pages OCR finds nothing on, keep what they had.
-pub(crate) async fn with_ocr(
-  meta: &ScrapeMeta,
-  path: &str,
-  pdf_kind: Option<&str>,
-  page_count: i32,
-  markdown: Option<String>,
-) -> Option<String> {
-  let has_text = markdown
+fn has_text(markdown: &Option<String>) -> bool {
+  markdown
     .as_deref()
-    .is_some_and(|text| !text.trim().is_empty());
-  let scanned = matches!(pdf_kind, Some("Scanned" | "ImageBased"));
-  if has_text && !scanned {
-    return markdown;
-  }
-  let pages = u32::try_from(page_count).unwrap_or(0).max(1);
-  match crate::ocr::ocr_pdf(path, pages, &meta.ocr_languages).await {
-    Some(text) => Some(text),
-    None => markdown,
-  }
+    .is_some_and(|text| !text.trim().is_empty())
+}
+
+struct FallbackPdf {
+  markdown: String,
+  total_pages: i32,
+  pages: i32,
+  title: Option<String>,
+}
+
+async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<FallbackPdf, String> {
+  let mut info = Command::new("pdfinfo");
+  info.arg(path).env("LC_ALL", "C");
+  let info = crate::ocr::run(info, "pdfinfo").await?;
+  let field = |key: &str| {
+    info
+      .lines()
+      .find_map(|line| line.strip_prefix(key).map(str::trim))
+  };
+  let total_pages: i32 = field("Pages:")
+    .and_then(|pages| pages.parse().ok())
+    .filter(|pages| *pages > 0)
+    .ok_or("pdfinfo returned no page count")?;
+  let pages = max_pages.filter(|max| *max > 0).map_or(total_pages, |max| {
+    total_pages.min(i32::try_from(max).unwrap_or(i32::MAX))
+  });
+  let mut extract = Command::new("pdftotext");
+  extract
+    .args([
+      "-f",
+      "1",
+      "-l",
+      &pages.to_string(),
+      "-layout",
+      "-enc",
+      "UTF-8",
+    ])
+    .arg(path)
+    .arg("-");
+  let markdown = crate::ocr::run(extract, "pdftotext")
+    .await?
+    .split('\u{c}')
+    .map(str::trim_end)
+    .filter(|page| !page.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+  Ok(FallbackPdf {
+    markdown,
+    total_pages,
+    pages,
+    title: field("Title:")
+      .filter(|title| !title.is_empty())
+      .map(str::to_string),
+  })
 }
 
 /// Reads the first [`PDF_SNIFF_WINDOW`] bytes of the temp file for the magic
@@ -467,6 +596,27 @@ mod tests {
     assert!(insufficient_time(10, None).is_none());
     assert!(insufficient_time(0, Some(1)).is_none());
     assert!(insufficient_time(-3, Some(1)).is_none());
+  }
+
+  #[tokio::test]
+  #[ignore = "requires Poppler pdfinfo and pdftotext"]
+  async fn isolated_pdf_fallback_preserves_page_limit() -> Result<(), String> {
+    let path = concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/../../scripts/parity/fx/parse-multipage.pdf"
+    );
+    let fallback = isolated_fallback(path, Some(3)).await?;
+    assert_eq!(fallback.total_pages, 24);
+    assert_eq!(fallback.pages, 3);
+    for page in 1..=3 {
+      assert!(
+        fallback
+          .markdown
+          .contains(&format!("PAGE-EVIDENCE-{page:03}"))
+      );
+    }
+    assert!(!fallback.markdown.contains("PAGE-EVIDENCE-004"));
+    Ok(())
   }
 
   #[test]

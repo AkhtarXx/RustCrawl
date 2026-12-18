@@ -665,8 +665,24 @@ async fn release_lost_jobs(
     if is_sitemap {
       store.add_sitemap_job_done(crawl_id, &job_id).await
     } else {
-      state.redis.jobs_qualified_remove(crawl_id, &job_id).await?;
-      store.add_crawl_job_done(crawl_id, &job_id, false).await
+      // A scrape can finish successfully in BullMQ even if its Redis crawl
+      // marker failed. Preserve its document and qualification during repair.
+      let success = if job_state == JobState::Completed {
+        state
+          .queue
+          .scrape_queue()
+          .get_job(&job_id)
+          .await?
+          .is_some_and(|job| {
+            serde_json::from_str::<firecrawl_types::Document>(job.returnvalue()).is_ok()
+          })
+      } else {
+        false
+      };
+      if !success {
+        state.redis.jobs_qualified_remove(crawl_id, &job_id).await?;
+      }
+      store.add_crawl_job_done(crawl_id, &job_id, success).await
     }
     .map_err(crate::queue_error)?;
   }

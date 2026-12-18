@@ -216,8 +216,7 @@ pub enum PdfFormat {
   Ledger,
 }
 
-/// PDF parser configuration, from `parsersSchema`. Accepts both the `"pdf"`
-/// shorthand and the object form.
+/// PDF and raster image parser configuration, with shorthand and object forms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
   tag = "type",
@@ -231,6 +230,7 @@ pub enum Parser {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_pages: Option<u32>,
   },
+  Image,
 }
 
 /// Mirrors `z.union([z.literal("pdf"), pdfParserWithOptions])`.
@@ -242,13 +242,15 @@ where
   #[serde(untagged)]
   enum RawParser {
     Tagged(Parser),
-    Shorthand(PdfShorthand),
+    Shorthand(ParserShorthand),
   }
 
   #[derive(Deserialize)]
-  enum PdfShorthand {
+  enum ParserShorthand {
     #[serde(rename = "pdf")]
     Pdf,
+    #[serde(rename = "image")]
+    Image,
   }
 
   let raw = Vec::<RawParser>::deserialize(deserializer)?;
@@ -257,10 +259,11 @@ where
       .into_iter()
       .map(|entry| match entry {
         RawParser::Tagged(parser) => parser,
-        RawParser::Shorthand(PdfShorthand::Pdf) => Parser::Pdf {
+        RawParser::Shorthand(ParserShorthand::Pdf) => Parser::Pdf {
           mode: PdfMode::Auto,
           max_pages: None,
         },
+        RawParser::Shorthand(ParserShorthand::Image) => Parser::Image,
       })
       .collect(),
   ))

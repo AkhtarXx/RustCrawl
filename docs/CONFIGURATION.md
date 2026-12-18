@@ -54,7 +54,8 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | `RESTRICTED_COUNTRIES` | unset | ISO codes whose callers may not send `headers` or `actions` |
 | `GEOIP_COUNTRY_DB` | unset (set in the image) | Country MMDB file `RESTRICTED_COUNTRIES` needs |
 | `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for the caller's address |
-| `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs, e.g. `eng+urd` |
+| `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs and raster images, e.g. `eng+urd` |
+| `IMAGE_OCR_ENABLED` | `false` | Enable local OCR for supported raster-image scrape URLs and parse uploads. Requires Tesseract and the requested language packs. |
 | `FORCED_ENGINE_DOMAINS` | unset | JSON map of domains to the engine(s) that must scrape them |
 | `PARSE_UPLOAD_STORAGE_DRIVER` | unset | Storage driver for parse/file uploads (`local`) |
 
@@ -83,7 +84,7 @@ Workers in one deployment should use the same Redis database and `MAX_CONCURRENT
 
 ## Search with RustXNG
 
-Docker Compose starts a pinned [RustXNG](https://github.com/sahenjp/RustXNG) service (`ghcr.io/sahenjp/rustxng:0.41.0`) and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. RustXNG is a Rust metasearch engine with a SearXNG-compatible JSON API. The API's existing SearXNG provider talks to it directly, and DuckDuckGo remains the fallback when a query returns no results.
+Docker Compose builds the pinned [RustXNG](https://github.com/sahenjp/RustXNG-old) source at `v0.41.0` from `vendor/rustxng` and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. Initialize the submodule with `git submodule update --init vendor/rustxng`. RustXNG is a Rust metasearch engine with a SearXNG-compatible JSON API. The API's existing SearXNG provider talks to it directly, and DuckDuckGo remains the web-search fallback while the request budget allows.
 
 RustXNG profiles (`RUSTXNG_PROFILE`, default `standard`):
 

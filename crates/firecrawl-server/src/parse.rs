@@ -13,10 +13,8 @@
 //! `apps/api/src/routes/v2.ts` (`parseUploadMiddleware`,
 //! `parsePayloadMiddleware`, the 50 MB multer cap).
 //!
-//! Self-host scope: image OCR has no engine in this port (the scrape crate
-//! registers no image-capable engine, matching a deployment without
-//! FirePDF), so `isImageOcrEnabled()` is the constant [`IMAGE_OCR_ENABLED`]
-//! and image uploads answer the original's unsupported-file response. The
+//! Raster image OCR is gated by the deployment's IMAGE_OCR_ENABLED setting.
+//! The
 //! GCS storage driver is cloud-only: `PARSE_UPLOAD_STORAGE_DRIVER=gcs`
 //! disables the staged-upload routes with the storage guard's 404.
 //!
@@ -65,11 +63,9 @@ const PARSE_UPLOAD_UNPARSED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// `PARSE_UPLOAD_UNPARSED_TTL_SECONDS`: the Redis key's expiry (25h).
 const PARSE_UPLOAD_UNPARSED_TTL_SECONDS: i64 = 25 * 60 * 60;
 
-/// `isImageOcrEnabled()` from `lib/image-ocr-gate.ts`: true only where an
-/// enabled non-cache engine with the image capability is registered. This
-/// port has no image engine, so image OCR — and therefore the image branch
-/// of [`detect_uploaded_file_kind`] — is always off.
-pub const IMAGE_OCR_ENABLED: bool = false;
+/// Default for compatibility with self-host installations without image OCR.
+#[cfg(test)]
+const IMAGE_OCR_ENABLED: bool = false;
 
 /// `PDF_EXTENSIONS` / `PDF_CONTENT_TYPES` from `lib/parse-formats.ts`.
 const PDF_EXTENSIONS: [&str; 1] = [".pdf"];
@@ -916,7 +912,10 @@ fn multipart_error(error: &MultipartError) -> ApiError {
 /// most, the 50 MB multer cap enforced while streaming), the `options` JSON
 /// string field, and classify the file. Returns the upload plus the parsed
 /// options object.
-async fn parse_multipart(mut multipart: Multipart) -> Result<(UploadedFile, Value), ApiError> {
+async fn parse_multipart(
+  mut multipart: Multipart,
+  image_ocr_enabled: bool,
+) -> Result<(UploadedFile, Value), ApiError> {
   let mut file: Option<(String, Option<String>, Vec<u8>)> = None;
   let mut options_raw: Option<String> = None;
 
@@ -999,13 +998,13 @@ async fn parse_multipart(mut multipart: Multipart) -> Result<(UploadedFile, Valu
     options_payload = parsed;
   }
 
-  let kind = detect_uploaded_file_kind(&filename, content_type.as_deref(), IMAGE_OCR_ENABLED)
+  let kind = detect_uploaded_file_kind(&filename, content_type.as_deref(), image_ocr_enabled)
     .ok_or_else(|| ApiError::Coded {
       status: StatusCode::BAD_REQUEST,
       code: "UNSUPPORTED_FILE_TYPE",
       message: format!(
         "Unsupported upload type. Supported file extensions: {}",
-        get_supported_parse_file_types(IMAGE_OCR_ENABLED)
+        get_supported_parse_file_types(image_ocr_enabled)
       ),
     })?;
 
@@ -1083,7 +1082,7 @@ async fn resolve_upload_ref_body(
   let kind = detect_uploaded_file_kind(
     &payload.filename,
     payload.content_type.as_deref(),
-    IMAGE_OCR_ENABLED,
+    config.image_ocr_enabled,
   );
   let Some(kind) = kind else {
     // Eligibility changed between minting and parsing (e.g. image OCR was
@@ -1153,7 +1152,7 @@ impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
             },
           }
         })?;
-      let (file, options) = parse_multipart(multipart).await?;
+      let (file, options) = parse_multipart(multipart, state.config.image_ocr_enabled).await?;
       return Ok(Self {
         file,
         options,
@@ -1272,11 +1271,15 @@ fn validate_parse_options(options: &ScrapeOptions) -> Result<(), ApiError> {
 /// pins. Image uploads have no engine in this port, so they answer the
 /// unsupported-file 400 with the OCR-off extension list (the original's
 /// `getSupportedParseFileTypes(false)` fallback).
-fn get_parse_force_engine(kind: UploadedFileKind) -> Result<Engine, ApiError> {
+fn get_parse_force_engine(
+  kind: UploadedFileKind,
+  image_ocr_enabled: bool,
+) -> Result<Engine, ApiError> {
   match kind {
     UploadedFileKind::Pdf => Ok(Engine::Pdf),
     UploadedFileKind::Document => Ok(Engine::Document),
     UploadedFileKind::Html => Ok(Engine::Fetch),
+    UploadedFileKind::Image if image_ocr_enabled => Ok(Engine::Image),
     UploadedFileKind::Image => Err(ApiError::Coded {
       status: StatusCode::BAD_REQUEST,
       code: "UNSUPPORTED_FILE_TYPE",
@@ -1354,7 +1357,7 @@ async fn run_parse(
     });
   }
 
-  let engine = get_parse_force_engine(file.kind)?;
+  let engine = get_parse_force_engine(file.kind, state.config.image_ocr_enabled)?;
 
   // `processJobInternal` runs the scrape in-process (the original's
   // skipNuq path); the job's scrapeOptions carry `maxAge: 0` and
@@ -1391,7 +1394,9 @@ async fn run_parse(
 // ---------------------------------------------------------------------------
 
 /// The formats list, with the original's `Cache-Control` header.
-pub async fn parse_formats_controller() -> (
+pub async fn parse_formats_controller(
+  State(state): State<std::sync::Arc<AppState>>,
+) -> (
   [(axum::http::HeaderName, axum::http::HeaderValue); 1],
   Json<ParseFormatsResponse>,
 ) {
@@ -1403,7 +1408,7 @@ pub async fn parse_formats_controller() -> (
     Json(ParseFormatsResponse {
       success: True,
       data: ParseFormatsData {
-        formats: list_parse_formats(IMAGE_OCR_ENABLED),
+        formats: list_parse_formats(state.config.image_ocr_enabled),
       },
     }),
   )
@@ -1469,7 +1474,7 @@ pub async fn parse_upload_url_controller(
     )));
   }
 
-  let image_ocr_enabled = IMAGE_OCR_ENABLED;
+  let image_ocr_enabled = state.config.image_ocr_enabled;
   if detect_uploaded_file_kind(filename, content_type, image_ocr_enabled).is_none() {
     return Err(ApiError::Coded {
       status: StatusCode::BAD_REQUEST,
@@ -2134,7 +2139,7 @@ mod tests {
   }
 
   async fn echo_multipart(multipart: axum::extract::Multipart) -> Result<Json<Value>, ApiError> {
-    let (file, options) = parse_multipart(multipart).await?;
+    let (file, options) = parse_multipart(multipart, IMAGE_OCR_ENABLED).await?;
     Ok(Json(json!({
       "filename": file.filename,
       "contentType": file.content_type,
@@ -2298,18 +2303,22 @@ mod tests {
   #[test]
   fn force_engine_maps_kinds_and_refuses_images() {
     assert!(matches!(
-      get_parse_force_engine(UploadedFileKind::Pdf),
+      get_parse_force_engine(UploadedFileKind::Pdf, false),
       Ok(Engine::Pdf)
     ));
     assert!(matches!(
-      get_parse_force_engine(UploadedFileKind::Document),
+      get_parse_force_engine(UploadedFileKind::Document, false),
       Ok(Engine::Document)
     ));
     assert!(matches!(
-      get_parse_force_engine(UploadedFileKind::Html),
+      get_parse_force_engine(UploadedFileKind::Html, false),
       Ok(Engine::Fetch)
     ));
-    let error = match get_parse_force_engine(UploadedFileKind::Image) {
+    assert!(matches!(
+      get_parse_force_engine(UploadedFileKind::Image, true),
+      Ok(Engine::Image)
+    ));
+    let error = match get_parse_force_engine(UploadedFileKind::Image, false) {
       Err(ApiError::Coded { code, message, .. }) => (code, message),
       other => panic!("unexpected: {other:?}"),
     };

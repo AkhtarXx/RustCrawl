@@ -636,6 +636,10 @@ impl CrawlStore {
   ) -> Result<(), QueueError> {
     let now = now_ms();
     let mut pipe = redis::pipe();
+    // Completion membership and ordering must become visible together. A
+    // worker dying between separate commands can otherwise hide a document
+    // from completed crawl results forever.
+    pipe.atomic();
     pipe.cmd("SADD").arg(key(id, "jobs_done")).arg(job_id);
     pipe
       .cmd("EXPIRE")
@@ -652,6 +656,7 @@ impl CrawlStore {
       pipe
         .cmd("ZADD")
         .arg(key(id, "jobs_donez_ordered"))
+        .arg("NX")
         .arg(now)
         .arg(job_id);
     } else {

@@ -102,7 +102,7 @@ impl TeamConcurrencyLimiter {
   ) -> Result<ConcurrencyPermit, ConcurrencyError> {
     let mut lease = Lease {
       redis: self.redis.clone(),
-      key: format!("firecrawl-rs:team-scrape-leases:{team_id}"),
+      key: firecrawl_queue::concurrency_repair::team_lease_key(team_id),
       // Distinguish the same job being attempted again after a worker loss.
       token: format!("{holder_id}:{}", Uuid::new_v4()),
       acquired_at: Instant::now(),

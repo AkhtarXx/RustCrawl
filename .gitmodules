@@ -1,3 +1,3 @@
 [submodule "vendor/rustxng"]
 	path = vendor/rustxng
-	url = https://github.com/sahenjp/RustXNG.git
+	url = https://github.com/sahenjp/RustXNG-old.git

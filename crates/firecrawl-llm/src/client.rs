@@ -472,6 +472,7 @@ pub(crate) mod tests {
       geoip_country_db: None,
       express_trust_proxy: 0,
       ocr_languages: "eng".to_string(),
+      image_ocr_enabled: false,
       forced_engine_domains: None,
       wikipedia_enterprise_username: None,
       wikipedia_enterprise_password: None,

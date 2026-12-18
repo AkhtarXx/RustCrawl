@@ -37,11 +37,18 @@ jobs:
         run: cargo test -p firecrawl-queue --features integration --locked integration
       - name: Shared worker concurrency leases
         run: cargo test --workspace --locked workers_share_slots_and_reject_expired_renewals -- --ignored
+      - name: Isolated PDF fallback
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          cargo test -p firecrawl-scrape --locked isolated_pdf_fallback_preserves_page_limit -- --ignored
 
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - run: docker build -t firecrawl-rs:ci .
       - run: docker build --target browser -t firecrawl-rs-browser:ci .
       - name: The image starts and scrapes
@@ -58,3 +65,26 @@ jobs:
           status=$(curl --max-time 2 -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3002/health/readiness)
           test "$status" = 503
           curl --retry 10 --retry-delay 1 --retry-all-errors --max-time 2 -fsS http://127.0.0.1:3002/health/readiness
+      - name: Build and start the full Compose stack
+        env:
+          PORT: 13092
+          IMAGE_OCR_ENABLED: "true"
+        run: |
+          docker tag firecrawl-rs:ci firecrawl-rs:local
+          docker tag firecrawl-rs-browser:ci firecrawl-rs-browser:local
+          docker compose -p rustcrawl-ci config --quiet
+          docker compose -p rustcrawl-ci build rustxng
+          docker compose -p rustcrawl-ci up -d --no-build --wait --wait-timeout 120
+          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:13092/health/readiness
+          search_container=$(docker compose -p rustcrawl-ci ps -q rustxng)
+          search_ip=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$search_container")
+          curl -fsS "http://$search_ip:29483/readyz" | python -c 'import json,sys; assert json.load(sys.stdin)["ready"]'
+          curl -fsS --max-time 45 http://127.0.0.1:13092/v2/search -H 'Content-Type: application/json' -d '{"query":"Rust programming language","limit":3,"timeout":30000}' | python -c 'import json,sys; d=json.load(sys.stdin); assert d["success"] and any(r.get("url") and r.get("title") for r in d["data"].get("web", []))'
+          curl -fsS http://127.0.0.1:13092/v2/parse/formats | python -c 'import json,sys; assert any("png" in str(f).lower() for f in json.load(sys.stdin)["data"]["formats"])'
+      - name: Compose logs and cleanup
+        if: always()
+        env:
+          PORT: 13092
+        run: |
+          docker compose -p rustcrawl-ci logs --tail 50 || true
+          docker compose -p rustcrawl-ci down -v

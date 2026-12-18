@@ -2453,11 +2453,34 @@ pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Res
 }
 
 /// `concurrencyQueueBackfillController` from
-/// `controllers/admin/concurrency-queue-backfill.ts`. The BullMQ port has no
-/// separate concurrency-limit ledger to reconcile (gating lives in the
-/// queue itself), so the operation is a successful no-op.
-pub async fn admin_backfill_controller() -> Json<Value> {
-  Json(json!({ "ok": true }))
+/// `controllers/admin/concurrency-queue-backfill.ts`. Repair expired Rust
+/// worker leases while leaving BullMQ's waiting and active jobs intact.
+pub async fn admin_backfill_controller(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+  let redis = crate::middleware::main_redis(&state.config)
+    .await
+    .ok_or_else(|| ApiError::Internal {
+      message: "Redis is unavailable".to_string(),
+    })?;
+  let summary = tokio::time::timeout(
+    Duration::from_secs(30),
+    firecrawl_queue::concurrency_repair::reconcile_team_leases(
+      redis,
+      query.get("teamId").map(String::as_str),
+    ),
+  )
+  .await
+  .map_err(|_| ApiError::Internal {
+    message: "Concurrency lease reconciliation timed out".to_string(),
+  })?
+  .map_err(|error| ApiError::Internal {
+    message: format!("Concurrency lease reconciliation failed: {error}"),
+  })?;
+  Ok(Json(
+    json!({"ok":true,"teamsScanned":summary.teams_scanned,"teamsWithDrift":summary.teams_with_drift,"jobsRequeued":summary.jobs_requeued,"jobsStarted":summary.jobs_started,"expiredLeasesRemoved":summary.expired_leases_removed}),
+  ))
 }
 
 /// JSON queue status for the admin surface (`/admin/ops/queue-status`), the

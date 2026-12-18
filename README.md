@@ -16,7 +16,8 @@ Run from the repository root with Docker Compose v2 and BuildKit.
 
 ```sh
 cp .env.example .env
-docker compose up -d --build
+git submodule update --init vendor/rustxng
+docker compose up -d --build --wait
 ```
 
 ```sh
@@ -25,7 +26,7 @@ curl --fail-with-body http://127.0.0.1:3002/v2/scrape \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
 
-This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and the built-in [RustXNG](https://github.com/sahenjp/RustXNG) metasearch service for `/v2/search`. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
+This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and the built-in [RustXNG](https://github.com/sahenjp/RustXNG-old) metasearch service for `/v2/search`. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
 
 ## What runs in Rust
 
@@ -33,11 +34,11 @@ This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and
 | --- | --- |
 | Scrape and browser rendering | HTTP fetch, Chromium over CDP, extraction, and Markdown conversion |
 | Crawl and map | Discovery, scope, robots rules, sitemaps, batches, and job status |
-| Documents | PDF and document parsing, local file upload, and OCR for scanned PDFs |
+| Documents | PDF and document parsing, isolated PDF text recovery, OCR for scanned PDFs and opt-in raster image OCR |
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers and BullMQ on Redis |
 
-The audit covers **1,573 tracked upstream entries** at a pinned commit. Of **215 in-scope files under `apps/api/src`**, 94 have a Rust reimplementation, 49 have a replacement, 47 are partial, and 25 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,573 tracked upstream entries** at a pinned commit. Of **215 in-scope files under `apps/api/src`**, 94 have a Rust reimplementation, 54 have a replacement, 50 are partial, and 17 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 

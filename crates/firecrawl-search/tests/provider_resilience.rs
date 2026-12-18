@@ -1,0 +1,188 @@
+use firecrawl_search::{SearchRequest, SearchResponse, search};
+use firecrawl_types::Config;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+struct Fixture {
+  config: Config,
+  task: JoinHandle<()>,
+}
+
+impl Fixture {
+  async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = Config::from_env();
+    config.searxng_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    config.searxng_engines = None;
+    config.searxng_categories = None;
+    let task = tokio::spawn(async move {
+      while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+          let _ = reply(stream).await;
+        });
+      }
+    });
+    Ok(Self { config, task })
+  }
+
+  async fn search(&self, request: Value) -> Result<SearchResponse, Box<dyn std::error::Error>> {
+    let request: SearchRequest = serde_json::from_value(request)?;
+    Ok(search(&self.config, &request).await?)
+  }
+}
+
+impl Drop for Fixture {
+  fn drop(&mut self) {
+    self.task.abort();
+  }
+}
+
+async fn reply(stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+  let mut reader = BufReader::new(stream);
+  let mut line = String::new();
+  reader.read_line(&mut line).await?;
+  let path = line.split_whitespace().nth(1).unwrap_or("/");
+  let url = url::Url::parse(&format!("http://localhost{path}"))?;
+  let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+  let query = params.get("q").map_or("", |value| value.as_ref());
+  let page: usize = params
+    .get("pageno")
+    .map_or("1", |value| value.as_ref())
+    .parse()?;
+  let category = params.get("categories").map_or("", |value| value.as_ref());
+  let mut headers = String::new();
+  loop {
+    headers.clear();
+    if reader.read_line(&mut headers).await? == 0 || headers == "\r\n" {
+      break;
+    }
+  }
+  let mut stream = reader.into_inner();
+  if query == "deadline" {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+  }
+  if query == "partial" && page == 2 {
+    stream
+      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      .await?;
+    return Ok(());
+  }
+  let results = match category {
+    "images" => vec![
+      json!({"url":"https://example.com/photo","title":"Photo","category":"images","img_src":"https://example.com/picture.jpg","width":1200,"height":900}),
+      json!({"url":"https://example.com/wrong","title":"No image data"}),
+    ],
+    "news" => vec![
+      json!({"url":"https://example.com/news","title":"Article","category":"news","content":"Summary","publishedDate":"2026-12-16"}),
+      json!({"url":"https://example.com/wrong","title":"Web result","category":"general"}),
+    ],
+    _ if query == "malformed" => vec![
+      json!({}),
+      json!({"url":42,"title":"Invalid"}),
+      json!({"url":"file:///tmp/example","title":"Invalid"}),
+      json!({"url":"https://example.com/ok","title":"Valid"}),
+    ],
+    _ => {
+      let start = if query == "duplicates" {
+        0
+      } else {
+        page.saturating_sub(1).saturating_mul(20)
+      };
+      (start..start.saturating_add(20)).map(|index| json!({"url":format!("https://example.com/{index}"),"title":format!("Result {index}")})).collect()
+    }
+  };
+  let body = json!({"results": results}).to_string();
+  let reply = format!(
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    body.len()
+  );
+  stream.write_all(reply.as_bytes()).await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn repeated_hits_and_malformed_entries_are_filtered() -> Result<(), Box<dyn std::error::Error>>
+{
+  let fixture = Fixture::start().await?;
+  let hits = fixture
+    .search(json!({"query":"duplicates","limit":25}))
+    .await?
+    .web
+    .unwrap_or_default();
+  assert_eq!(hits.len(), 20);
+  assert_eq!(
+    hits
+      .iter()
+      .map(|hit| &hit.url)
+      .collect::<HashSet<_>>()
+      .len(),
+    hits.len()
+  );
+  let hits = fixture
+    .search(json!({"query":"malformed","limit":5}))
+    .await?
+    .web
+    .unwrap_or_default();
+  assert_eq!(hits.len(), 1);
+  assert_eq!(
+    hits.first().map(|hit| hit.url.as_str()),
+    Some("https://example.com/ok")
+  );
+  Ok(())
+}
+
+#[tokio::test]
+async fn deadlines_and_later_errors_preserve_partial_results()
+-> Result<(), Box<dyn std::error::Error>> {
+  let fixture = Fixture::start().await?;
+  let start = Instant::now();
+  let hits = fixture
+    .search(json!({"query":"deadline","limit":25,"timeout":500}))
+    .await?
+    .web
+    .unwrap_or_default();
+  assert_eq!(hits.len(), 20);
+  assert!(
+    start.elapsed() < Duration::from_millis(750),
+    "elapsed: {:?}",
+    start.elapsed()
+  );
+  let hits = fixture
+    .search(json!({"query":"partial","limit":25,"timeout":500}))
+    .await?
+    .web
+    .unwrap_or_default();
+  assert_eq!(hits.len(), 20);
+  Ok(())
+}
+
+#[tokio::test]
+async fn image_and_news_sources_are_dispatched_separately() -> Result<(), Box<dyn std::error::Error>>
+{
+  let fixture = Fixture::start().await?;
+  let response = fixture
+    .search(json!({"query":"photo","sources":["images","news"],"limit":5}))
+    .await?;
+  assert!(response.web.is_none());
+  let images = response.images.unwrap_or_default();
+  assert_eq!(images.len(), 1);
+  assert_eq!(
+    images.first().and_then(|image| image.image_url.as_deref()),
+    Some("https://example.com/picture.jpg")
+  );
+  assert_eq!(
+    images.first().and_then(|image| image.image_width),
+    Some(1200)
+  );
+  let news = response.news.unwrap_or_default();
+  assert_eq!(news.len(), 1);
+  assert_eq!(
+    news.first().and_then(|article| article.date.as_deref()),
+    Some("2026-12-16")
+  );
+  Ok(())
+}

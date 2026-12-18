@@ -1,6 +1,6 @@
 patterns	status	targets	evidence
 apps/api/src/config*.ts	reimplemented	types:config.rs	Runtime configuration reads from the environment.
-apps/api/src/controllers/admin/concurrency-queue-backfill.ts	gap	api:controllers.rs	Rust replies OK without performing the backfill.
+apps/api/src/controllers/admin/concurrency-queue-backfill.ts	replaced	api:controllers.rs;queue:concurrency_repair.rs	The admin operation reconciles expired Rust worker leases and reports teams and removed leases; BullMQ owns pending jobs.
 apps/api/src/controllers/admin/metrics.ts;apps/api/src/lib/admin-metrics-registry.ts;apps/api/src/services/queue-metrics.ts	replaced	api:controllers.rs;telemetry:metrics.rs	BullMQ metrics replace the NuQ views.
 apps/api/src/controllers/admin/redis-health.ts	reimplemented	api:controllers.rs	Redis health is checked by an admin handler.
 apps/api/src/controllers/health.ts	reimplemented	api:routes.rs;api:controllers.rs	Public liveness checks the process. Rust readiness also checks the queue's Redis connection.
@@ -26,7 +26,8 @@ apps/api/src/lib/auth-denied-log.ts;apps/api/src/lib/billing-state.ts;apps/api/s
 apps/api/src/lib/bull-board-registry.ts	gap	api:controllers.rs	JSON queue status replaces the Bull Board UI.
 apps/api/src/lib/canonical-url.ts;apps/api/src/lib/crawl-regex.ts;apps/api/src/lib/crawl-scope.ts;apps/api/src/lib/url-utils.ts;apps/api/src/lib/validateUrl.ts	reimplemented	types:url.rs;crawler:scope.rs;crawler:crawler.rs	Rust URL normalization, scope, and pattern matching paths.
 apps/api/src/lib/concurrency-limit.ts;apps/api/src/lib/concurrency-redis.ts;apps/api/src/services/worker/team-semaphore.ts	replaced	worker:concurrency.rs	Redis leases share the team limit across Rust workers. The upstream registry and FoundationDB slot mirroring are separate contracts.
-apps/api/src/lib/concurrency-queue-reconciler.ts;apps/api/src/services/worker/nuq-reconciler-worker.ts	gap	worker:crawl_logic.rs	Rust has a crawl sweeper, with a different recovery contract from the NuQ reconciler.
+apps/api/src/lib/concurrency-queue-reconciler.ts	replaced	queue:concurrency_repair.rs;worker:concurrency.rs	Redis-time lease reconciliation removes expired slots without touching active slots; BullMQ manages waiting-job transitions.
+apps/api/src/services/worker/nuq-reconciler-worker.ts	partial	worker:crawl_logic.rs;queue:crawl_store.rs	The completion sweeper repairs missing markers using completed BullMQ documents; NuQ-specific database and broker repair contracts differ.
 apps/api/src/lib/crawl-redis.ts;apps/api/src/lib/crawl-state-store.ts;apps/api/src/lib/redis-pipeline.ts;apps/api/src/services/redis.ts;apps/api/src/services/worker/redis.ts;apps/api/src/services/redlock.ts	replaced	queue:crawl_store.rs;worker:crawl_state.rs	The Rust queue and state model own persistence and URL locking.
 apps/api/src/lib/cost-tracking.ts;apps/api/src/lib/model-prices.ts;apps/api/src/lib/generic-ai.ts;apps/api/src/lib/openai-strict-schema.ts	partial	llm:cost.rs;llm:schema.rs;llm:client.rs	Native provider interfaces retain only a subset of metering and validation contracts.
 apps/api/src/lib/entities.ts;apps/api/src/lib/strings.ts;apps/api/src/lib/format-utils.ts	reimplemented	core:html.rs;types:document.rs	Related formatting and cleanup live in native helpers.
@@ -34,7 +35,7 @@ apps/api/src/lib/error-serde.ts;apps/api/src/lib/error.ts;apps/api/src/lib/queue
 apps/api/src/lib/highlight-spans.ts	reimplemented	llm:query.rs	Rust implements candidate spans and structure-aware answer assembly.
 apps/api/src/lib/html-to-markdown.ts;apps/api/src/lib/html-to-markdown-client.ts	replaced	scrape:markdown.rs;services:bin/firecrawl-html-to-markdown.rs	The Rust API uses an in-process converter and provides a Rust HTTP conversion service.
 apps/api/src/lib/idempotency.ts	reimplemented	queue:idempotency.rs;api:middleware.rs	Requests can claim idempotency keys in Redis.
-apps/api/src/lib/image-formats.ts;apps/api/src/lib/image-ocr-gate.ts	gap	scrape:ocr.rs	Rust OCR handles PDF pages. Image-upload OCR is not part of this path.
+apps/api/src/lib/image-formats.ts;apps/api/src/lib/image-ocr-gate.ts	partial	scrape:formats.rs;scrape:image.rs;scrape:ocr.rs;scrape:meta.rs;api:parse.rs	Opt-in image OCR supports URL scrapes and direct and staged uploads with signature checks; decoder coverage depends on Tesseract and its libraries.
 apps/api/src/lib/limits.ts	partial	types:options.rs;api:routes.rs	The Rust API and document limits have their own validation paths.
 apps/api/src/lib/owner-id.ts;apps/api/src/lib/request-context.ts;apps/api/src/service/request-context.ts	partial	api:state.rs;scrape:meta.rs	The self-host state and request metadata use a smaller contract.
 apps/api/src/lib/node-runtime-metrics.ts	gap	telemetry:metrics.rs	Rust omits the Node event-loop, heap, and GC series. The port has application metrics.
@@ -52,7 +53,8 @@ apps/api/src/scraper/scrapeURL/engines/document/index.ts	reimplemented	scrape:do
 apps/api/src/scraper/scrapeURL/engines/fetch/index.ts;apps/api/src/scraper/scrapeURL/engines/utils/specialtyHandler.ts	reimplemented	scrape:fetch.rs;scrape:lib.rs	The HTTP engine handles content type, charset and specialty routing.
 apps/api/src/scraper/scrapeURL/engines/index.ts;apps/api/src/scraper/scrapeURL/engines/metadata.ts;apps/api/src/scraper/scrapeURL/lib/handoffFeatureFlags.ts;apps/api/src/scraper/scrapeURL/metaContext.ts	partial	scrape:meta.rs;scrape:lib.rs	A built-in waterfall exists. Contributed and cache-backed engine contracts differ.
 apps/api/src/scraper/scrapeURL/engines/pdf/index.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pageCount.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pdfUtils.ts;apps/api/src/scraper/scrapeURL/engines/pdf/types.ts	partial	scrape:pdf.rs;core:parsers/pdf.rs;scrape:ocr.rs	Native extraction and OCR exist. The independent PDF.js fallback is absent.
-apps/api/src/scraper/scrapeURL/engines/pdf/pdfParse.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pdfParseIsolated.ts;apps/api/src/scraper/scrapeURL/engines/pdf/truncatedHandoff.ts;apps/api/src/scraper/scrapeURL/engines/pdf/semaphore.ts	gap	scrape:pdf.rs	No equivalent isolated PDF.js fallback, handoff or fallback process permit.
+apps/api/src/scraper/scrapeURL/engines/pdf/pdfParse.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pdfParseIsolated.ts;apps/api/src/scraper/scrapeURL/engines/pdf/semaphore.ts	replaced	scrape:pdf.rs;scrape:ocr.rs	Bounded native extraction and isolated Poppler text fallback with subprocess permits, cancellation and output limits.
+apps/api/src/scraper/scrapeURL/engines/pdf/truncatedHandoff.ts	gap	scrape:pdf.rs	Upstream truncated browser-handoff contract remains absent.
 apps/api/src/scraper/scrapeURL/engines/pdf/markdownToHtml.ts	replaced	scrape:md_html.rs	Rust uses a smaller Markdown-to-HTML renderer.
 apps/api/src/scraper/scrapeURL/engines/playwright/index.ts	reimplemented	scrape:playwright.rs;scrape:browser_service.rs	Rust drives Chromium directly or through a sidecar.
 apps/api/src/scraper/scrapeURL/engines/utils/downloadFile.ts	reimplemented	scrape:download.rs	Rust downloads and prepares temporary files for parsers.

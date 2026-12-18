@@ -1,6 +1,6 @@
 # RustXNG search integration
 
-RustCrawl uses [RustXNG](https://github.com/sahenjp/RustXNG) as its built-in Rust metasearch backend for `POST /v2/search`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. It exposes a SearXNG-compatible JSON API, so RustCrawl's existing SearXNG provider talks to it without a second provider path.
+RustCrawl uses [RustXNG](https://github.com/sahenjp/RustXNG-old) as its built-in Rust metasearch backend for `POST /v2/search`. RustXNG is a separate AGPL-3.0-or-later project based on SearXNG's design. It exposes a SearXNG-compatible JSON API, so RustCrawl's existing SearXNG provider talks to it without a second provider path.
 
 ## How the pieces connect
 
@@ -14,7 +14,7 @@ POST /v2/search
   -> optional per-result scraping via scrapeOptions (firecrawl-scrape)
 ```
 
-- Compose starts `rustxng` from `ghcr.io/sahenjp/rustxng:0.41.0` and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API.
+- Compose builds `rustxng` from the pinned `v0.41.0` source in `vendor/rustxng` (commit `170d74f7bb07051b403ca5dbc2f61696b2925fbb`) and sets `SEARXNG_ENDPOINT=http://rustxng:29483` for the API. The upstream was archived under [RustXNG-old](https://github.com/sahenjp/RustXNG-old); its previous registry package is unavailable. Initialize the submodule before building. Compose reports the backend's `/readyz` health independently of the scrape API.
 - `RUSTXNG_PROFILE` selects the RustXNG provider profile (`standard` by default).
 - The pinned RustXNG source checkout is available as a git submodule at `vendor/rustxng` for local builds and reference.
 
@@ -24,11 +24,11 @@ POST /v2/search
 | ------- | ------------ |
 | `standard` (default) | 35 keyless providers with documented API, RSS or JSON endpoints: Wikimedia projects, Wikidata, MWMBL, Wiby, GitHub, Stack Overflow, crates.io, npm, arXiv, Crossref, Europe PMC, Semantic Scholar, OpenStreetMap, Openverse and others. No human-facing result HTML is fetched. |
 | `clean` | Local crawl and Wikipedia-dump indexes only. No external provider requests. Requires prebuilt local indexes. |
-| `full` | Adds HTML providers whose operators restrict automated access, plus key-gated providers such as Exa when configured. Review [RustXNG's provider ledger](https://github.com/sahenjp/RustXNG/blob/main/docs/PROVIDERS.md) before enabling; a private instance does not override provider terms. |
+| `full` | Adds HTML providers whose operators restrict automated access, plus key-gated providers such as Exa when configured. Review [RustXNG's provider ledger](https://github.com/sahenjp/RustXNG-old/blob/170d74f7bb07051b403ca5dbc2f61696b2925fbb/docs/PROVIDERS.md) before enabling; a private instance does not override provider terms. |
 
 RustXNG does not try to bypass CAPTCHAs or access-denied responses; blocked engines are suspended with exponential backoff and reported in `unresponsive_engines`.
 
-Provider terms and data licenses are separate from RustXNG's code license. RustXNG's [provider ledger](https://github.com/sahenjp/RustXNG/blob/main/docs/PROVIDERS.md) records the reviewed conditions per engine. The `standard` profile includes Mwmbl (its result data is CC BY-NC-SA 4.0) and Semantic Scholar; review those terms if you deploy RustCrawl commercially.
+Provider terms and data licenses are separate from RustXNG's code license. RustXNG's [provider ledger](https://github.com/sahenjp/RustXNG-old/blob/170d74f7bb07051b403ca5dbc2f61696b2925fbb/docs/PROVIDERS.md) records the reviewed conditions per engine. The `standard` profile includes Mwmbl (its result data is CC BY-NC-SA 4.0) and Semantic Scholar; review those terms if you deploy RustCrawl commercially.
 
 ## Query parameters
 
@@ -39,8 +39,10 @@ RustCrawl keeps the upstream Firecrawl/SearXNG parameter order (`q`, `engines`, 
 | `max_results` | Sent as the requested result count clamped to `1..=200`; RustXNG returns up to that many in one page. Stock SearXNG ignores it. |
 | `include_domains` / `exclude_domains` | Sent from the v2 request/operator domain filters; SearXNG ignores them and RustCrawl still re-filters results locally. |
 | `time_range` | Mapped from `tbs` values `qdr:d`, `qdr:w`, `qdr:m`, `qdr:y` to `day`, `week`, `month`, `year`. |
-| `timeout` | The v2 request timeout (default 60 s) is applied to each backend HTTP request. |
+| `timeout` | The v2 request timeout (default 60 s) is a shared budget across pagination, provider fallback and optional result scraping. Completed results are preserved when a later page or scrape fails. |
 | `unresponsive_engines` | Logged (count at warn level, details at debug); not forwarded in the v2 response because the upstream schema has no field for it. |
+
+Web, image and news searches use their own result groups. HTTP URLs and titles are validated, duplicate URLs are removed across pages, and each group is limited independently. Available image and news coverage depends on the configured provider profile. DuckDuckGo supplies web results only.
 
 ## Run locally without Compose
 

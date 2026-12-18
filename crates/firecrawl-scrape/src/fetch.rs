@@ -337,6 +337,13 @@ pub struct FetchedPage {
 /// binaries. The fire-engine handoff, GCS downloads and magic-byte
 /// sniffing are cloud-only and are not part of this port.
 pub fn specialty_scrape_check(content_type: Option<&str>) -> Result<(), ScrapeFailure> {
+  specialty_scrape_check_with_image(content_type, false)
+}
+
+fn specialty_scrape_check_with_image(
+  content_type: Option<&str>,
+  enabled: bool,
+) -> Result<(), ScrapeFailure> {
   let Some(content_type) = content_type else {
     tracing::warn!("Failed to check contentType -- was not present in headers");
     return Ok(());
@@ -352,6 +359,11 @@ pub fn specialty_scrape_check(content_type: Option<&str>) -> Result<(), ScrapeFa
   if content_type == "application/pdf" || content_type.starts_with("application/pdf;") {
     return Err(ScrapeFailure::AddFeature {
       feature_flags: vec![crate::meta::FeatureFlag::Pdf.as_str().to_string()],
+    });
+  }
+  if enabled && crate::formats::image_extension_from_content_type(Some(content_type)).is_some() {
+    return Err(ScrapeFailure::AddFeature {
+      feature_flags: vec![crate::meta::FeatureFlag::Image.as_str().to_string()],
     });
   }
 
@@ -407,7 +419,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
       charset: None,
       body: None,
     };
-    specialty_scrape_check(page.content_type.as_deref())?;
+    specialty_scrape_check_with_image(page.content_type.as_deref(), meta.image_ocr_for_url)?;
     return Ok(page);
   }
 
@@ -460,7 +472,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
   // `FIRECRAWL_SAVE_MOCKS` inside `saveMock`, exactly like the original.
   save_fetch_recording(url, &final_url, &decoded.text, status_code, &header_pairs);
 
-  specialty_scrape_check(content_type.as_deref())?;
+  specialty_scrape_check_with_image(content_type.as_deref(), meta.image_ocr_for_url)?;
 
   Ok(FetchedPage {
     url: final_url,
