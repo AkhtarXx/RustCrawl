@@ -1,0 +1,3271 @@
+{
+  "rust_source_commit": "d4e2db72e66d41462f675fe25fdd18b758d6ed31",
+  "upstream_api_image": "ghcr.io/firecrawl/firecrawl@sha256:dcebec7b3940e428a1223c74302ef3f599120eaa6d29164b341e301451b4e9e7",
+  "upstream_browser_image": "ghcr.io/firecrawl/playwright-service@sha256:b862474848d057db0c28d049576f0906706d16cac1ae390fa60ce49ee3e69c0e",
+  "runner_vcpu": 4,
+  "runner_cgroup_memory_bytes": 12884901888,
+  "network": "Private Linux network namespace with loopback only. Scrape and search use owned fixtures.",
+  "effective_api_nofile_soft": 65536,
+  "harness_sha256": "90dfa8588d5d2f957559269552b8f421f61b4c4ee8fe2ca7ff415af6cd2d8f6e",
+  "sharded_harness_sha256": "e1d3f807d1224c64f0b7d562203de3111a00ac77d616aaaa7004b1d7dcceca61",
+  "scenarios": {
+    "browser": {
+      "sha256_on_runner": "4b9ba5273fa9760e867e7b700ad99c8396f1215e63c73ad86920e1de37818e8f",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 20,
+          "peak_in_flight_client_requests": 20,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.298,
+          "total": 20,
+          "valid": 20,
+          "valid_per_second": 15.41,
+          "all_latency": {
+            "p50_ms": 751.15,
+            "p95_ms": 1292.82,
+            "p99_ms": 1296.02
+          },
+          "valid_latency": {
+            "p50_ms": 751.15,
+            "p95_ms": 1292.82,
+            "p99_ms": 1296.02
+          },
+          "outcomes": {
+            "valid": 20
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 20
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 20
+          },
+          "readiness_samples": {
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7395086336,
+          "runner_mean_cpu_cores": 2.43
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 20,
+          "peak_in_flight_client_requests": 20,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.971,
+          "total": 20,
+          "valid": 20,
+          "valid_per_second": 20.6,
+          "all_latency": {
+            "p50_ms": 566.58,
+            "p95_ms": 956.96,
+            "p99_ms": 968.5
+          },
+          "valid_latency": {
+            "p50_ms": 566.58,
+            "p95_ms": 956.96,
+            "p99_ms": 968.5
+          },
+          "outcomes": {
+            "valid": 20
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 20
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 20
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7171317760,
+          "runner_mean_cpu_cores": 1.92
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 50,
+          "peak_in_flight_client_requests": 50,
+          "minimum_hold_seconds": 0,
+          "seconds": 2.104,
+          "total": 50,
+          "valid": 50,
+          "valid_per_second": 23.76,
+          "all_latency": {
+            "p50_ms": 1276.93,
+            "p95_ms": 2081.34,
+            "p99_ms": 2097.67
+          },
+          "valid_latency": {
+            "p50_ms": 1276.93,
+            "p95_ms": 2081.34,
+            "p99_ms": 2097.67
+          },
+          "outcomes": {
+            "valid": 50
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 50
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 50
+          },
+          "readiness_samples": {
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7364808704,
+          "runner_mean_cpu_cores": 2.0
+        },
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 50,
+          "peak_in_flight_client_requests": 50,
+          "minimum_hold_seconds": 0,
+          "seconds": 2.881,
+          "total": 50,
+          "valid": 50,
+          "valid_per_second": 17.35,
+          "all_latency": {
+            "p50_ms": 1774.07,
+            "p95_ms": 2864.87,
+            "p99_ms": 2875.72
+          },
+          "valid_latency": {
+            "p50_ms": 1774.07,
+            "p95_ms": 2864.87,
+            "p99_ms": 2875.72
+          },
+          "outcomes": {
+            "valid": 50
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 50
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 50
+          },
+          "readiness_samples": {
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7481786368,
+          "runner_mean_cpu_cores": 2.61
+        },
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 100,
+          "peak_in_flight_client_requests": 100,
+          "minimum_hold_seconds": 0,
+          "seconds": 5.527,
+          "total": 100,
+          "valid": 100,
+          "valid_per_second": 18.09,
+          "all_latency": {
+            "p50_ms": 2963.7,
+            "p95_ms": 5308.72,
+            "p99_ms": 5509.31
+          },
+          "valid_latency": {
+            "p50_ms": 2963.7,
+            "p95_ms": 5308.72,
+            "p99_ms": 5509.31
+          },
+          "outcomes": {
+            "valid": 100
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 100
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 100
+          },
+          "readiness_samples": {
+            "200": 6
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7432171520,
+          "runner_mean_cpu_cores": 3.04
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 100,
+          "peak_in_flight_client_requests": 100,
+          "minimum_hold_seconds": 0,
+          "seconds": 4.245,
+          "total": 100,
+          "valid": 100,
+          "valid_per_second": 23.56,
+          "all_latency": {
+            "p50_ms": 2142.38,
+            "p95_ms": 4059.48,
+            "p99_ms": 4231.62
+          },
+          "valid_latency": {
+            "p50_ms": 2142.38,
+            "p95_ms": 4059.48,
+            "p99_ms": 4231.62
+          },
+          "outcomes": {
+            "valid": 100
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 100
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 100
+          },
+          "readiness_samples": {
+            "200": 5
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7111778304,
+          "runner_mean_cpu_cores": 2.06
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 10.801,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 23.15,
+          "all_latency": {
+            "p50_ms": 5591.56,
+            "p95_ms": 10364.32,
+            "p99_ms": 10713.15
+          },
+          "valid_latency": {
+            "p50_ms": 5591.56,
+            "p95_ms": 10364.32,
+            "p99_ms": 10713.15
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 250
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 250
+          },
+          "readiness_samples": {
+            "200": 11
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7121854464,
+          "runner_mean_cpu_cores": 2.04
+        },
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 12.797,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 19.54,
+          "all_latency": {
+            "p50_ms": 6989.21,
+            "p95_ms": 12301.75,
+            "p99_ms": 12669.23
+          },
+          "valid_latency": {
+            "p50_ms": 6989.21,
+            "p95_ms": 12301.75,
+            "p99_ms": 12669.23
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 250
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 250
+          },
+          "readiness_samples": {
+            "200": 13
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7273398272,
+          "runner_mean_cpu_cores": 3.0
+        },
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 500,
+          "peak_in_flight_client_requests": 500,
+          "minimum_hold_seconds": 0,
+          "seconds": 24.087,
+          "total": 500,
+          "valid": 500,
+          "valid_per_second": 20.76,
+          "all_latency": {
+            "p50_ms": 12534.95,
+            "p95_ms": 22959.17,
+            "p99_ms": 23715.07
+          },
+          "valid_latency": {
+            "p50_ms": 12534.95,
+            "p95_ms": 22959.17,
+            "p99_ms": 23715.07
+          },
+          "outcomes": {
+            "valid": 500
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 500
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 500
+          },
+          "readiness_samples": {
+            "200": 23
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7302979584,
+          "runner_mean_cpu_cores": 3.18
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 500,
+          "peak_in_flight_client_requests": 500,
+          "minimum_hold_seconds": 0,
+          "seconds": 21.545,
+          "total": 500,
+          "valid": 500,
+          "valid_per_second": 23.21,
+          "all_latency": {
+            "p50_ms": 10773.24,
+            "p95_ms": 20280.62,
+            "p99_ms": 21146.35
+          },
+          "valid_latency": {
+            "p50_ms": 10773.24,
+            "p95_ms": 20280.62,
+            "p99_ms": 21146.35
+          },
+          "outcomes": {
+            "valid": 500
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 500
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 500
+          },
+          "readiness_samples": {
+            "200": 22
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7252889600,
+          "runner_mean_cpu_cores": 2.1
+        },
+        {
+          "stack": "rust",
+          "profile": "browser",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 36.094,
+          "total": 1000,
+          "valid": 821,
+          "valid_per_second": 22.75,
+          "all_latency": {
+            "p50_ms": 21776.35,
+            "p95_ms": 35887.26,
+            "p99_ms": 35891.45
+          },
+          "valid_latency": {
+            "p50_ms": 17902.41,
+            "p95_ms": 34022.54,
+            "p99_ms": 35715.98
+          },
+          "outcomes": {
+            "valid": 821,
+            "client_timeout": 179
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 821,
+              "client_timeout": 179
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 824
+          },
+          "readiness_samples": {
+            "200": 36
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7120855040,
+          "runner_mean_cpu_cores": 2.04
+        },
+        {
+          "stack": "original",
+          "profile": "browser",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 35.993,
+          "total": 1000,
+          "valid": 751,
+          "valid_per_second": 20.87,
+          "all_latency": {
+            "p50_ms": 24266.04,
+            "p95_ms": 35858.61,
+            "p99_ms": 35866.92
+          },
+          "valid_latency": {
+            "p50_ms": 18796.21,
+            "p95_ms": 34153.87,
+            "p99_ms": 35513.73
+          },
+          "outcomes": {
+            "valid": 751,
+            "client_timeout": 249
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 751,
+              "client_timeout": 249
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 1092
+          },
+          "readiness_samples": {
+            "200": 34,
+            "0": 1
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 7413231616,
+          "runner_mean_cpu_cores": 3.3
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "search": {
+      "sha256_on_runner": "47a7fb65876b5461c8766cf1f1ce7d822477a847a1a8eeb6299f6800e8e14817",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "search",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.838,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 136.01,
+          "all_latency": {
+            "p50_ms": 1394.13,
+            "p95_ms": 1766.22,
+            "p99_ms": 1791.64
+          },
+          "valid_latency": {
+            "p50_ms": 1394.13,
+            "p95_ms": 1766.22,
+            "p99_ms": 1791.64
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "search": {
+              "valid": 250
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 35,
+            "search": 250
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7451590656,
+          "runner_mean_cpu_cores": 3.75
+        },
+        {
+          "stack": "rust",
+          "profile": "search",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.764,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 327.08,
+          "all_latency": {
+            "p50_ms": 463.9,
+            "p95_ms": 716.78,
+            "p99_ms": 718.57
+          },
+          "valid_latency": {
+            "p50_ms": 463.9,
+            "p95_ms": 716.78,
+            "p99_ms": 718.57
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "search": {
+              "valid": 250
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 1,
+          "origin_hits": {
+            "browser": 14,
+            "search": 250
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7483035648,
+          "runner_mean_cpu_cores": 3.96
+        },
+        {
+          "stack": "rust",
+          "profile": "search",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.534,
+          "total": 1000,
+          "valid": 975,
+          "valid_per_second": 635.64,
+          "all_latency": {
+            "p50_ms": 695.61,
+            "p95_ms": 1466.2,
+            "p99_ms": 1476.47
+          },
+          "valid_latency": {
+            "p50_ms": 694.99,
+            "p95_ms": 1466.62,
+            "p99_ms": 1476.51
+          },
+          "outcomes": {
+            "valid": 975,
+            "transport_error": 25
+          },
+          "by_workload": {
+            "search": {
+              "valid": 975,
+              "transport_error": 25
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 25
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 975
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7324303360,
+          "runner_mean_cpu_cores": 2.96
+        },
+        {
+          "stack": "original",
+          "profile": "search",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.614,
+          "total": 1000,
+          "valid": 1000,
+          "valid_per_second": 619.67,
+          "all_latency": {
+            "p50_ms": 1311.71,
+            "p95_ms": 1427.92,
+            "p99_ms": 1437.73
+          },
+          "valid_latency": {
+            "p50_ms": 1311.71,
+            "p95_ms": 1427.92,
+            "p99_ms": 1437.73
+          },
+          "outcomes": {
+            "valid": 1000
+          },
+          "by_workload": {
+            "search": {
+              "valid": 1000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 1000
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7418486784,
+          "runner_mean_cpu_cores": 1.79
+        },
+        {
+          "stack": "original",
+          "profile": "search",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 4.673,
+          "total": 5000,
+          "valid": 3085,
+          "valid_per_second": 660.15,
+          "all_latency": {
+            "p50_ms": 1310.8,
+            "p95_ms": 4238.17,
+            "p99_ms": 4435.01
+          },
+          "valid_latency": {
+            "p50_ms": 1658.35,
+            "p95_ms": 4414.07,
+            "p99_ms": 4438.33
+          },
+          "outcomes": {
+            "valid": 3085,
+            "transport_error": 1915
+          },
+          "by_workload": {
+            "search": {
+              "valid": 3085,
+              "transport_error": 1915
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 1915
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 3085
+          },
+          "readiness_samples": {
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 7702470656,
+          "runner_mean_cpu_cores": 1.47
+        },
+        {
+          "stack": "rust",
+          "profile": "search",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 7.497,
+          "total": 5000,
+          "valid": 5000,
+          "valid_per_second": 666.89,
+          "all_latency": {
+            "p50_ms": 6610.23,
+            "p95_ms": 7025.94,
+            "p99_ms": 7171.8
+          },
+          "valid_latency": {
+            "p50_ms": 6610.23,
+            "p95_ms": 7025.94,
+            "p99_ms": 7171.8
+          },
+          "outcomes": {
+            "valid": 5000
+          },
+          "by_workload": {
+            "search": {
+              "valid": 5000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 5000
+          },
+          "readiness_samples": {
+            "200": 2,
+            "0": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 8313610240,
+          "runner_mean_cpu_cores": 3.27
+        },
+        {
+          "stack": "rust",
+          "profile": "search",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 11.036,
+          "total": 10000,
+          "valid": 9110,
+          "valid_per_second": 825.46,
+          "all_latency": {
+            "p50_ms": 8959.47,
+            "p95_ms": 10273.34,
+            "p99_ms": 10451.1
+          },
+          "valid_latency": {
+            "p50_ms": 9116.46,
+            "p95_ms": 10288.89,
+            "p99_ms": 10452.82
+          },
+          "outcomes": {
+            "transport_error": 890,
+            "valid": 9110
+          },
+          "by_workload": {
+            "search": {
+              "transport_error": 890,
+              "valid": 9110
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 890
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 9110
+          },
+          "readiness_samples": {
+            "0": 2,
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 8230006784,
+          "runner_mean_cpu_cores": 3.8
+        },
+        {
+          "stack": "original",
+          "profile": "search",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 15.858,
+          "total": 10000,
+          "valid": 10000,
+          "valid_per_second": 630.61,
+          "all_latency": {
+            "p50_ms": 13614.3,
+            "p95_ms": 13753.34,
+            "p99_ms": 14350.2
+          },
+          "valid_latency": {
+            "p50_ms": 13614.3,
+            "p95_ms": 13753.34,
+            "p99_ms": 14350.2
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "by_workload": {
+            "search": {
+              "valid": 10000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 0,
+          "origin_hits": {
+            "search": 10000
+          },
+          "readiness_samples": {
+            "0": 3,
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9123921920,
+          "runner_mean_cpu_cores": 1.76
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "mixed": {
+      "sha256_on_runner": "9a7adc92430b9a086ce4da4e212ea2ad71a13f79884e67809e003039ec4ffae5",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "mixed",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 6.464,
+          "total": 1000,
+          "valid": 1000,
+          "valid_per_second": 154.69,
+          "all_latency": {
+            "p50_ms": 6317.24,
+            "p95_ms": 6328.01,
+            "p99_ms": 6343.43
+          },
+          "valid_latency": {
+            "p50_ms": 6317.24,
+            "p95_ms": 6328.01,
+            "p99_ms": 6343.43
+          },
+          "outcomes": {
+            "valid": 1000
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 20
+            },
+            "html": {
+              "valid": 640
+            },
+            "large": {
+              "valid": 10
+            },
+            "search": {
+              "valid": 100
+            },
+            "slow": {
+              "valid": 30
+            },
+            "table": {
+              "valid": 200
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 16,
+          "origin_hits": {
+            "browser": 20,
+            "search": 100,
+            "slow": 30,
+            "table": 200,
+            "large": 10,
+            "html": 640
+          },
+          "readiness_samples": {
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 8879149056,
+          "runner_mean_cpu_cores": 1.97
+        },
+        {
+          "stack": "rust",
+          "profile": "mixed",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.612,
+          "total": 1000,
+          "valid": 1000,
+          "valid_per_second": 620.29,
+          "all_latency": {
+            "p50_ms": 664.4,
+            "p95_ms": 778.3,
+            "p99_ms": 1184.14
+          },
+          "valid_latency": {
+            "p50_ms": 664.4,
+            "p95_ms": 778.3,
+            "p99_ms": 1184.14
+          },
+          "outcomes": {
+            "valid": 1000
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 20
+            },
+            "html": {
+              "valid": 640
+            },
+            "large": {
+              "valid": 10
+            },
+            "search": {
+              "valid": 100
+            },
+            "slow": {
+              "valid": 30
+            },
+            "table": {
+              "valid": 200
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 28,
+          "origin_hits": {
+            "browser": 20,
+            "search": 100,
+            "table": 200,
+            "large": 10,
+            "html": 640,
+            "slow": 30
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9014394880,
+          "runner_mean_cpu_cores": 2.51
+        },
+        {
+          "stack": "rust",
+          "profile": "mixed",
+          "configured_clients": 2500,
+          "peak_in_flight_client_requests": 2500,
+          "minimum_hold_seconds": 0,
+          "seconds": 3.738,
+          "total": 2500,
+          "valid": 2500,
+          "valid_per_second": 668.75,
+          "all_latency": {
+            "p50_ms": 1628.09,
+            "p95_ms": 1808.17,
+            "p99_ms": 2583.78
+          },
+          "valid_latency": {
+            "p50_ms": 1628.09,
+            "p95_ms": 1808.17,
+            "p99_ms": 2583.78
+          },
+          "outcomes": {
+            "valid": 2500
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 50
+            },
+            "html": {
+              "valid": 1600
+            },
+            "large": {
+              "valid": 25
+            },
+            "search": {
+              "valid": 250
+            },
+            "slow": {
+              "valid": 75
+            },
+            "table": {
+              "valid": 500
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 61,
+          "origin_hits": {
+            "search": 250,
+            "table": 500,
+            "large": 25,
+            "html": 1600,
+            "slow": 75,
+            "browser": 50
+          },
+          "readiness_samples": {
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9107435520,
+          "runner_mean_cpu_cores": 2.74
+        },
+        {
+          "stack": "original",
+          "profile": "mixed",
+          "configured_clients": 2500,
+          "peak_in_flight_client_requests": 2500,
+          "minimum_hold_seconds": 0,
+          "seconds": 11.52,
+          "total": 2500,
+          "valid": 2500,
+          "valid_per_second": 217.01,
+          "all_latency": {
+            "p50_ms": 10937.51,
+            "p95_ms": 11285.07,
+            "p99_ms": 11289.89
+          },
+          "valid_latency": {
+            "p50_ms": 10937.51,
+            "p95_ms": 11285.07,
+            "p99_ms": 11289.89
+          },
+          "outcomes": {
+            "valid": 2500
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 50
+            },
+            "html": {
+              "valid": 1600
+            },
+            "large": {
+              "valid": 25
+            },
+            "search": {
+              "valid": 250
+            },
+            "slow": {
+              "valid": 75
+            },
+            "table": {
+              "valid": 500
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 55,
+          "origin_hits": {
+            "browser": 50,
+            "search": 250,
+            "slow": 75,
+            "table": 500,
+            "large": 25,
+            "html": 1600
+          },
+          "readiness_samples": {
+            "200": 3,
+            "0": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9238155264,
+          "runner_mean_cpu_cores": 2.39
+        },
+        {
+          "stack": "original",
+          "profile": "mixed",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 20.681,
+          "total": 5000,
+          "valid": 3314,
+          "valid_per_second": 160.24,
+          "all_latency": {
+            "p50_ms": 11358.09,
+            "p95_ms": 18439.55,
+            "p99_ms": 19941.2
+          },
+          "valid_latency": {
+            "p50_ms": 11353.85,
+            "p95_ms": 19056.13,
+            "p99_ms": 20068.79
+          },
+          "outcomes": {
+            "valid": 3314,
+            "transport_error": 1686
+          },
+          "by_workload": {
+            "browser": {
+              "transport_error": 34,
+              "valid": 66
+            },
+            "html": {
+              "transport_error": 1054,
+              "valid": 2146
+            },
+            "large": {
+              "transport_error": 18,
+              "valid": 32
+            },
+            "search": {
+              "valid": 330,
+              "transport_error": 170
+            },
+            "slow": {
+              "transport_error": 53,
+              "valid": 97
+            },
+            "table": {
+              "transport_error": 357,
+              "valid": 643
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 1686
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 37,
+          "origin_hits": {
+            "search": 330,
+            "slow": 97,
+            "table": 643,
+            "large": 32,
+            "html": 2146,
+            "browser": 66
+          },
+          "readiness_samples": {
+            "0": 3,
+            "200": 10
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9259347968,
+          "runner_mean_cpu_cores": 2.01
+        },
+        {
+          "stack": "rust",
+          "profile": "mixed",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 8.613,
+          "total": 5000,
+          "valid": 5000,
+          "valid_per_second": 580.54,
+          "all_latency": {
+            "p50_ms": 2950.67,
+            "p95_ms": 3248.19,
+            "p99_ms": 6088.49
+          },
+          "valid_latency": {
+            "p50_ms": 2950.67,
+            "p95_ms": 3248.19,
+            "p99_ms": 6088.49
+          },
+          "outcomes": {
+            "valid": 5000
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 100
+            },
+            "html": {
+              "valid": 3200
+            },
+            "large": {
+              "valid": 50
+            },
+            "search": {
+              "valid": 500
+            },
+            "slow": {
+              "valid": 150
+            },
+            "table": {
+              "valid": 1000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 86,
+          "origin_hits": {
+            "browser": 100,
+            "search": 500,
+            "html": 3200,
+            "slow": 150,
+            "table": 1000,
+            "large": 50
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 5
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9448398848,
+          "runner_mean_cpu_cores": 2.51
+        },
+        {
+          "stack": "rust",
+          "profile": "mixed",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 17.469,
+          "total": 10000,
+          "valid": 10000,
+          "valid_per_second": 572.44,
+          "all_latency": {
+            "p50_ms": 5791.09,
+            "p95_ms": 7267.46,
+            "p99_ms": 12521.06
+          },
+          "valid_latency": {
+            "p50_ms": 5791.09,
+            "p95_ms": 7267.46,
+            "p99_ms": 12521.06
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 200
+            },
+            "html": {
+              "valid": 6400
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {
+              "valid": 1000
+            },
+            "slow": {
+              "valid": 300
+            },
+            "table": {
+              "valid": 2000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 156,
+          "origin_hits": {
+            "table": 2000,
+            "search": 1000,
+            "slow": 300,
+            "html": 6400,
+            "large": 100,
+            "browser": 200
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 10
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9693954048,
+          "runner_mean_cpu_cores": 2.58
+        },
+        {
+          "stack": "original",
+          "profile": "mixed",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 39.714,
+          "total": 10000,
+          "valid": 1000,
+          "valid_per_second": 25.18,
+          "all_latency": {
+            "p50_ms": 35838.13,
+            "p95_ms": 36055.82,
+            "p99_ms": 36095.02
+          },
+          "valid_latency": {
+            "p50_ms": 16748.85,
+            "p95_ms": 24577.38,
+            "p99_ms": 24645.19
+          },
+          "outcomes": {
+            "valid": 1000,
+            "client_timeout": 9000
+          },
+          "by_workload": {
+            "browser": {
+              "client_timeout": 200
+            },
+            "html": {
+              "client_timeout": 6400
+            },
+            "large": {
+              "client_timeout": 100
+            },
+            "search": {
+              "valid": 1000
+            },
+            "slow": {
+              "client_timeout": 300
+            },
+            "table": {
+              "client_timeout": 2000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 232,
+          "origin_hits": {
+            "browser": 200,
+            "search": 1000,
+            "slow": 300,
+            "table": 2000,
+            "large": 100,
+            "html": 6400
+          },
+          "readiness_samples": {
+            "0": 13
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 10055225344,
+          "runner_mean_cpu_cores": 2.31
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "http": {
+      "sha256_on_runner": "3afbdf92b9f29294a6d4b66300376b21298351cd873ddd3e633ec688daf57cc2",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 100,
+          "peak_in_flight_client_requests": 100,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.072,
+          "total": 100,
+          "valid": 100,
+          "valid_per_second": 93.27,
+          "all_latency": {
+            "p50_ms": 1050.23,
+            "p95_ms": 1069.13,
+            "p99_ms": 1069.89
+          },
+          "valid_latency": {
+            "p50_ms": 1050.23,
+            "p95_ms": 1069.13,
+            "p99_ms": 1069.89
+          },
+          "outcomes": {
+            "valid": 100
+          },
+          "by_workload": {
+            "html": {
+              "valid": 64
+            },
+            "large": {
+              "valid": 1
+            },
+            "slow": {
+              "valid": 15
+            },
+            "table": {
+              "valid": 20
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 16,
+          "origin_hits": {
+            "slow": 15,
+            "table": 20,
+            "large": 1,
+            "html": 64
+          },
+          "readiness_samples": {
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9841917952,
+          "runner_mean_cpu_cores": 1.4
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 100,
+          "peak_in_flight_client_requests": 100,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.211,
+          "total": 100,
+          "valid": 100,
+          "valid_per_second": 474.22,
+          "all_latency": {
+            "p50_ms": 32.43,
+            "p95_ms": 207.24,
+            "p99_ms": 208.05
+          },
+          "valid_latency": {
+            "p50_ms": 32.43,
+            "p95_ms": 207.24,
+            "p99_ms": 208.05
+          },
+          "outcomes": {
+            "valid": 100
+          },
+          "by_workload": {
+            "html": {
+              "valid": 64
+            },
+            "large": {
+              "valid": 1
+            },
+            "slow": {
+              "valid": 15
+            },
+            "table": {
+              "valid": 20
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 15,
+          "origin_hits": {
+            "slow": 15,
+            "table": 20,
+            "large": 1,
+            "html": 64
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9829736448,
+          "runner_mean_cpu_cores": 0.95
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.26,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 961.57,
+          "all_latency": {
+            "p50_ms": 84.61,
+            "p95_ms": 243.46,
+            "p99_ms": 244.69
+          },
+          "valid_latency": {
+            "p50_ms": 84.61,
+            "p95_ms": 243.46,
+            "p99_ms": 244.69
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "html": {
+              "valid": 142
+            },
+            "large": {
+              "valid": 3
+            },
+            "slow": {
+              "valid": 45
+            },
+            "table": {
+              "valid": 60
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 45,
+          "origin_hits": {
+            "slow": 45,
+            "table": 60,
+            "large": 3,
+            "html": 142
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9826308096,
+          "runner_mean_cpu_cores": 2.03
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 250,
+          "peak_in_flight_client_requests": 250,
+          "minimum_hold_seconds": 0,
+          "seconds": 2.38,
+          "total": 250,
+          "valid": 250,
+          "valid_per_second": 105.03,
+          "all_latency": {
+            "p50_ms": 2331.37,
+            "p95_ms": 2356.02,
+            "p99_ms": 2356.76
+          },
+          "valid_latency": {
+            "p50_ms": 2331.37,
+            "p95_ms": 2356.02,
+            "p99_ms": 2356.76
+          },
+          "outcomes": {
+            "valid": 250
+          },
+          "by_workload": {
+            "html": {
+              "valid": 142
+            },
+            "large": {
+              "valid": 3
+            },
+            "slow": {
+              "valid": 45
+            },
+            "table": {
+              "valid": 60
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 31,
+          "origin_hits": {
+            "slow": 45,
+            "table": 60,
+            "large": 3,
+            "html": 142
+          },
+          "readiness_samples": {
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9804804096,
+          "runner_mean_cpu_cores": 1.56
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 500,
+          "peak_in_flight_client_requests": 500,
+          "minimum_hold_seconds": 0,
+          "seconds": 5.147,
+          "total": 500,
+          "valid": 500,
+          "valid_per_second": 97.14,
+          "all_latency": {
+            "p50_ms": 2457.91,
+            "p95_ms": 4878.41,
+            "p99_ms": 5088.47
+          },
+          "valid_latency": {
+            "p50_ms": 2457.91,
+            "p95_ms": 4878.41,
+            "p99_ms": 5088.47
+          },
+          "outcomes": {
+            "valid": 500
+          },
+          "by_workload": {
+            "html": {
+              "valid": 320
+            },
+            "large": {
+              "valid": 5
+            },
+            "slow": {
+              "valid": 75
+            },
+            "table": {
+              "valid": 100
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 35,
+          "origin_hits": {
+            "slow": 75,
+            "table": 100,
+            "large": 5,
+            "html": 320
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 3
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9766703104,
+          "runner_mean_cpu_cores": 1.47
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 500,
+          "peak_in_flight_client_requests": 500,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.339,
+          "total": 500,
+          "valid": 500,
+          "valid_per_second": 1475.14,
+          "all_latency": {
+            "p50_ms": 168.78,
+            "p95_ms": 305.2,
+            "p99_ms": 310.19
+          },
+          "valid_latency": {
+            "p50_ms": 168.78,
+            "p95_ms": 305.2,
+            "p99_ms": 310.19
+          },
+          "outcomes": {
+            "valid": 500
+          },
+          "by_workload": {
+            "html": {
+              "valid": 320
+            },
+            "large": {
+              "valid": 5
+            },
+            "slow": {
+              "valid": 75
+            },
+            "table": {
+              "valid": 100
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 76,
+          "origin_hits": {
+            "slow": 75,
+            "table": 100,
+            "html": 320,
+            "large": 5
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9773850624,
+          "runner_mean_cpu_cores": 2.63
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 0.61,
+          "total": 1000,
+          "valid": 1000,
+          "valid_per_second": 1638.14,
+          "all_latency": {
+            "p50_ms": 433.34,
+            "p95_ms": 545.42,
+            "p99_ms": 573.73
+          },
+          "valid_latency": {
+            "p50_ms": 433.34,
+            "p95_ms": 545.42,
+            "p99_ms": 573.73
+          },
+          "outcomes": {
+            "valid": 1000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 640
+            },
+            "large": {
+              "valid": 10
+            },
+            "slow": {
+              "valid": 150
+            },
+            "table": {
+              "valid": 200
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 151,
+          "origin_hits": {
+            "slow": 150,
+            "table": 200,
+            "large": 10,
+            "html": 640
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9791414272,
+          "runner_mean_cpu_cores": 3.08
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 7.402,
+          "total": 1000,
+          "valid": 1000,
+          "valid_per_second": 135.11,
+          "all_latency": {
+            "p50_ms": 7244.03,
+            "p95_ms": 7321.79,
+            "p99_ms": 7345.19
+          },
+          "valid_latency": {
+            "p50_ms": 7244.03,
+            "p95_ms": 7321.79,
+            "p99_ms": 7345.19
+          },
+          "outcomes": {
+            "valid": 1000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 640
+            },
+            "large": {
+              "valid": 10
+            },
+            "slow": {
+              "valid": 150
+            },
+            "table": {
+              "valid": 200
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 121,
+          "origin_hits": {
+            "slow": 150,
+            "table": 200,
+            "large": 10,
+            "html": 640
+          },
+          "readiness_samples": {
+            "200": 1,
+            "0": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9806852096,
+          "runner_mean_cpu_cores": 1.43
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 2500,
+          "peak_in_flight_client_requests": 2500,
+          "minimum_hold_seconds": 0,
+          "seconds": 22.487,
+          "total": 2500,
+          "valid": 2323,
+          "valid_per_second": 103.31,
+          "all_latency": {
+            "p50_ms": 10722.31,
+            "p95_ms": 21004.5,
+            "p99_ms": 22081.25
+          },
+          "valid_latency": {
+            "p50_ms": 9797.46,
+            "p95_ms": 21230.89,
+            "p99_ms": 22109.33
+          },
+          "outcomes": {
+            "valid": 2323,
+            "transport_error": 177
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1493,
+              "transport_error": 107
+            },
+            "large": {
+              "valid": 23,
+              "transport_error": 2
+            },
+            "slow": {
+              "valid": 347,
+              "transport_error": 28
+            },
+            "table": {
+              "valid": 460,
+              "transport_error": 40
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 177
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 76,
+          "origin_hits": {
+            "slow": 347,
+            "table": 460,
+            "large": 23,
+            "html": 1493
+          },
+          "readiness_samples": {
+            "0": 6,
+            "200": 10
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9859891200,
+          "runner_mean_cpu_cores": 1.44
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 2500,
+          "peak_in_flight_client_requests": 2500,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.833,
+          "total": 2500,
+          "valid": 2500,
+          "valid_per_second": 1363.88,
+          "all_latency": {
+            "p50_ms": 1217.08,
+            "p95_ms": 1452.18,
+            "p99_ms": 1512.66
+          },
+          "valid_latency": {
+            "p50_ms": 1217.08,
+            "p95_ms": 1452.18,
+            "p99_ms": 1512.66
+          },
+          "outcomes": {
+            "valid": 2500
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1600
+            },
+            "large": {
+              "valid": 25
+            },
+            "slow": {
+              "valid": 375
+            },
+            "table": {
+              "valid": 500
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 316,
+          "origin_hits": {
+            "slow": 375,
+            "table": 500,
+            "large": 25,
+            "html": 1600
+          },
+          "readiness_samples": {
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9896157184,
+          "runner_mean_cpu_cores": 2.78
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 3.68,
+          "total": 5000,
+          "valid": 5000,
+          "valid_per_second": 1358.53,
+          "all_latency": {
+            "p50_ms": 2337.79,
+            "p95_ms": 3057.87,
+            "p99_ms": 3088.22
+          },
+          "valid_latency": {
+            "p50_ms": 2337.79,
+            "p95_ms": 3057.87,
+            "p99_ms": 3088.22
+          },
+          "outcomes": {
+            "valid": 5000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3200
+            },
+            "large": {
+              "valid": 50
+            },
+            "slow": {
+              "valid": 750
+            },
+            "table": {
+              "valid": 1000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 316,
+          "origin_hits": {
+            "slow": 750,
+            "table": 1000,
+            "large": 50,
+            "html": 3200
+          },
+          "readiness_samples": {
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 10008862720,
+          "runner_mean_cpu_cores": 2.83
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 5000,
+          "peak_in_flight_client_requests": 5000,
+          "minimum_hold_seconds": 0,
+          "seconds": 23.368,
+          "total": 5000,
+          "valid": 5000,
+          "valid_per_second": 213.97,
+          "all_latency": {
+            "p50_ms": 22308.3,
+            "p95_ms": 22740.33,
+            "p99_ms": 23063.57
+          },
+          "valid_latency": {
+            "p50_ms": 22308.3,
+            "p95_ms": 22740.33,
+            "p99_ms": 23063.57
+          },
+          "outcomes": {
+            "valid": 5000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3200
+            },
+            "large": {
+              "valid": 50
+            },
+            "slow": {
+              "valid": 750
+            },
+            "table": {
+              "valid": 1000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 663,
+          "origin_hits": {
+            "slow": 750,
+            "table": 1000,
+            "large": 50,
+            "html": 3200
+          },
+          "readiness_samples": {
+            "200": 2,
+            "0": 6
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9965006848,
+          "runner_mean_cpu_cores": 1.68
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 37.329,
+          "total": 10000,
+          "valid": 5895,
+          "valid_per_second": 157.92,
+          "all_latency": {
+            "p50_ms": 20538.3,
+            "p95_ms": 35897.21,
+            "p99_ms": 35993.52
+          },
+          "valid_latency": {
+            "p50_ms": 20605.2,
+            "p95_ms": 29147.94,
+            "p99_ms": 30957.41
+          },
+          "outcomes": {
+            "transport_error": 3183,
+            "valid": 5895,
+            "client_timeout": 922
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 2039,
+              "valid": 3755,
+              "client_timeout": 606
+            },
+            "large": {
+              "transport_error": 33,
+              "valid": 58,
+              "client_timeout": 9
+            },
+            "slow": {
+              "transport_error": 471,
+              "valid": 902,
+              "client_timeout": 127
+            },
+            "table": {
+              "transport_error": 640,
+              "valid": 1180,
+              "client_timeout": 180
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 3183
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 391,
+          "origin_hits": {
+            "slow": 917,
+            "table": 1200,
+            "large": 59,
+            "html": 3824
+          },
+          "readiness_samples": {
+            "0": 7,
+            "200": 14
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 10007818240,
+          "runner_mean_cpu_cores": 1.54
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 10000,
+          "peak_in_flight_client_requests": 10000,
+          "minimum_hold_seconds": 0,
+          "seconds": 11.341,
+          "total": 10000,
+          "valid": 10000,
+          "valid_per_second": 881.75,
+          "all_latency": {
+            "p50_ms": 6997.38,
+            "p95_ms": 8948.22,
+            "p99_ms": 9466.88
+          },
+          "valid_latency": {
+            "p50_ms": 6997.38,
+            "p95_ms": 8948.22,
+            "p99_ms": 9466.88
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "large": {
+              "valid": 100
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 763,
+          "origin_hits": {
+            "html": 6742,
+            "large": 106,
+            "table": 2120,
+            "slow": 1582
+          },
+          "readiness_samples": {
+            "200": 3,
+            "503": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 10154737664,
+          "runner_mean_cpu_cores": 3.0
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 20000,
+          "peak_in_flight_client_requests": 20000,
+          "minimum_hold_seconds": 0,
+          "seconds": 22.269,
+          "total": 20000,
+          "valid": 16468,
+          "valid_per_second": 739.49,
+          "all_latency": {
+            "p50_ms": 12125.55,
+            "p95_ms": 16623.86,
+            "p99_ms": 19733.78
+          },
+          "valid_latency": {
+            "p50_ms": 12473.56,
+            "p95_ms": 17570.99,
+            "p99_ms": 20379.84
+          },
+          "outcomes": {
+            "valid": 16468,
+            "http_500": 3532
+          },
+          "by_workload": {
+            "html": {
+              "valid": 10506,
+              "http_500": 2294
+            },
+            "large": {
+              "http_500": 35,
+              "valid": 165
+            },
+            "slow": {
+              "valid": 2489,
+              "http_500": 511
+            },
+            "table": {
+              "valid": 3308,
+              "http_500": 692
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 3532
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 924,
+          "origin_hits": {
+            "slow": 2489,
+            "table": 3308,
+            "html": 10506,
+            "large": 165
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 2,
+            "503": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 10839035904,
+          "runner_mean_cpu_cores": 2.33
+        },
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 20000,
+          "peak_in_flight_client_requests": 20000,
+          "minimum_hold_seconds": 0,
+          "seconds": 46.488,
+          "total": 20000,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 35654.05,
+            "p95_ms": 38525.47,
+            "p99_ms": 38642.55
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "client_timeout": 20000
+          },
+          "by_workload": {
+            "html": {
+              "client_timeout": 12800
+            },
+            "large": {
+              "client_timeout": 200
+            },
+            "slow": {
+              "client_timeout": 3000
+            },
+            "table": {
+              "client_timeout": 4000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 2581,
+          "origin_hits": {
+            "slow": 2985,
+            "table": 3991,
+            "large": 200,
+            "html": 12785
+          },
+          "readiness_samples": {
+            "0": 11
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 10885591040,
+          "runner_mean_cpu_cores": 1.54
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "mixed-soak": {
+      "sha256_on_runner": "7c855f63e6474e01b6b3546dfa915216c64fb5cee9c6c0458af60ae3a457f44a",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "mixed",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 60,
+          "seconds": 71.466,
+          "total": 6446,
+          "valid": 6138,
+          "valid_per_second": 85.89,
+          "all_latency": {
+            "p50_ms": 8289.85,
+            "p95_ms": 35328.8,
+            "p99_ms": 35434.0
+          },
+          "valid_latency": {
+            "p50_ms": 8282.4,
+            "p95_ms": 12869.66,
+            "p99_ms": 34990.74
+          },
+          "outcomes": {
+            "valid": 6138,
+            "client_timeout": 308
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 125,
+              "client_timeout": 5
+            },
+            "html": {
+              "valid": 3907,
+              "client_timeout": 199
+            },
+            "large": {
+              "valid": 61,
+              "client_timeout": 4
+            },
+            "search": {
+              "valid": 620,
+              "client_timeout": 30
+            },
+            "slow": {
+              "valid": 188,
+              "client_timeout": 7
+            },
+            "table": {
+              "valid": 1237,
+              "client_timeout": 63
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 15,
+          "origin_hits": {
+            "browser": 128,
+            "search": 640,
+            "slow": 195,
+            "table": 1300,
+            "large": 65,
+            "html": 4098
+          },
+          "readiness_samples": {
+            "200": 13,
+            "0": 17
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 11216142336,
+          "runner_mean_cpu_cores": 1.81
+        },
+        {
+          "stack": "rust",
+          "profile": "mixed",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 60,
+          "seconds": 92.715,
+          "total": 77653,
+          "valid": 77358,
+          "valid_per_second": 834.37,
+          "all_latency": {
+            "p50_ms": 291.98,
+            "p95_ms": 846.07,
+            "p99_ms": 35020.56
+          },
+          "valid_latency": {
+            "p50_ms": 290.59,
+            "p95_ms": 829.57,
+            "p99_ms": 33213.15
+          },
+          "outcomes": {
+            "valid": 77358,
+            "client_timeout": 295
+          },
+          "by_workload": {
+            "browser": {
+              "valid": 1259,
+              "client_timeout": 295
+            },
+            "html": {
+              "valid": 49681
+            },
+            "large": {
+              "valid": 777
+            },
+            "search": {
+              "valid": 7770
+            },
+            "slow": {
+              "valid": 2331
+            },
+            "table": {
+              "valid": 15540
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 31,
+          "origin_hits": {
+            "browser": 1333,
+            "search": 7780,
+            "html": 49689,
+            "table": 15540,
+            "slow": 2331,
+            "large": 777
+          },
+          "readiness_samples": {
+            "200": 82
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 10796548096,
+          "runner_mean_cpu_cores": 3.27
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "volume-100k": {
+      "sha256_on_runner": "e7b2b4f78aa260d395aade85cac3198c1d781c597556ffeeb207b678172693ca",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 256,
+          "peak_in_flight_client_requests": 256,
+          "minimum_hold_seconds": 0,
+          "seconds": 514.677,
+          "total": 100000,
+          "valid": 100000,
+          "valid_per_second": 194.3,
+          "all_latency": {
+            "p50_ms": 1301.06,
+            "p95_ms": 1546.65,
+            "p99_ms": 1625.26
+          },
+          "valid_latency": {
+            "p50_ms": 1301.06,
+            "p95_ms": 1546.65,
+            "p99_ms": 1625.26
+          },
+          "outcomes": {
+            "valid": 100000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 64000
+            },
+            "large": {
+              "valid": 1000
+            },
+            "slow": {
+              "valid": 15000
+            },
+            "table": {
+              "valid": 20000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 31,
+          "origin_hits": {
+            "slow": 15000,
+            "table": 20000,
+            "large": 1000,
+            "html": 64000
+          },
+          "readiness_samples": {
+            "200": 418
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9375064064,
+          "runner_mean_cpu_cores": 1.72
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 256,
+          "peak_in_flight_client_requests": 256,
+          "minimum_hold_seconds": 0,
+          "seconds": 45.405,
+          "total": 100000,
+          "valid": 100000,
+          "valid_per_second": 2202.38,
+          "all_latency": {
+            "p50_ms": 88.47,
+            "p95_ms": 288.8,
+            "p99_ms": 315.52
+          },
+          "valid_latency": {
+            "p50_ms": 88.47,
+            "p95_ms": 288.8,
+            "p99_ms": 315.52
+          },
+          "outcomes": {
+            "valid": 100000
+          },
+          "by_workload": {
+            "html": {
+              "valid": 64000
+            },
+            "large": {
+              "valid": 1000
+            },
+            "slow": {
+              "valid": 15000
+            },
+            "table": {
+              "valid": 20000
+            }
+          },
+          "error_codes": {},
+          "error_examples": {},
+          "origin_peak": 96,
+          "origin_hits": {
+            "slow": 15000,
+            "table": 20000,
+            "large": 1000,
+            "html": 64000
+          },
+          "readiness_samples": {
+            "200": 43
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9358741504,
+          "runner_mean_cpu_cores": 3.63
+        }
+      ],
+      "client_timeout_seconds": 35
+    },
+    "rust-1": {
+      "sha256_on_runner": "c7687b2208335f61f47267207f0b81fafb6d04a89931f8c61d313a3245f620ce",
+      "complete": true,
+      "results": [
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 13.792,
+          "started_unix": 1797584156.9550083,
+          "total": 12500,
+          "valid": 2,
+          "valid_per_second": 0.15,
+          "all_latency": {
+            "p50_ms": 7188.62,
+            "p95_ms": 9647.07,
+            "p99_ms": 10579.84
+          },
+          "valid_latency": {
+            "p50_ms": 8566.48,
+            "p95_ms": 13695.57,
+            "p99_ms": 13695.57
+          },
+          "outcomes": {
+            "http_500": 11491,
+            "transport_error": 1007,
+            "valid": 2
+          },
+          "by_workload": {
+            "html": {
+              "http_500": 7349,
+              "transport_error": 649,
+              "valid": 2
+            },
+            "large": {
+              "http_500": 115,
+              "transport_error": 10
+            },
+            "slow": {
+              "http_500": 1732,
+              "transport_error": 143
+            },
+            "table": {
+              "http_500": 2295,
+              "transport_error": 205
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 11491,
+            "ClientOSError": 1007
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double",
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 1,
+          "origin_hits": {
+            "html": 2
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 4
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9843888128,
+          "runner_mean_cpu_cores": 3.31
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "rust-2": {
+      "sha256_on_runner": "9d30211b63a0b4f3de0a3c3fddb2eaea14191662e1f916e89a55f908a9d3a011",
+      "complete": true,
+      "results": [
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 10.39,
+          "started_unix": 1797584156.9550092,
+          "total": 12500,
+          "valid": 4,
+          "valid_per_second": 0.38,
+          "all_latency": {
+            "p50_ms": 5538.57,
+            "p95_ms": 8498.46,
+            "p99_ms": 8868.99
+          },
+          "valid_latency": {
+            "p50_ms": 9328.97,
+            "p95_ms": 9880.33,
+            "p99_ms": 9880.33
+          },
+          "outcomes": {
+            "http_500": 11442,
+            "transport_error": 1054,
+            "valid": 4
+          },
+          "by_workload": {
+            "html": {
+              "http_500": 7290,
+              "transport_error": 708,
+              "valid": 2
+            },
+            "large": {
+              "http_500": 114,
+              "transport_error": 11
+            },
+            "slow": {
+              "http_500": 1720,
+              "transport_error": 153,
+              "valid": 2
+            },
+            "table": {
+              "http_500": 2318,
+              "transport_error": 182
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 11442,
+            "ClientOSError": 1054
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double",
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 2,
+          "origin_hits": {
+            "slow": 2,
+            "html": 2
+          },
+          "readiness_samples": {
+            "0": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9799847936,
+          "runner_mean_cpu_cores": 4.04
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "rust-3": {
+      "sha256_on_runner": "22ca48e4b098186e94d1cd69a6dd44870a37064b59224746aa2bb8215019b537",
+      "complete": true,
+      "results": [
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 19.727,
+          "started_unix": 1797584156.9557717,
+          "total": 12500,
+          "valid": 188,
+          "valid_per_second": 9.53,
+          "all_latency": {
+            "p50_ms": 8182.88,
+            "p95_ms": 9186.98,
+            "p99_ms": 10149.03
+          },
+          "valid_latency": {
+            "p50_ms": 10149.1,
+            "p95_ms": 16060.88,
+            "p99_ms": 16062.58
+          },
+          "outcomes": {
+            "transport_error": 930,
+            "http_500": 11382,
+            "valid": 188
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 648,
+              "http_500": 7239,
+              "valid": 113
+            },
+            "large": {
+              "transport_error": 8,
+              "http_500": 115,
+              "valid": 2
+            },
+            "slow": {
+              "http_500": 1724,
+              "transport_error": 118,
+              "valid": 33
+            },
+            "table": {
+              "http_500": 2304,
+              "transport_error": 156,
+              "valid": 40
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 930,
+            "SCRAPE_ALL_ENGINES_FAILED": 11382
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 32] Broken pipe",
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 18,
+          "origin_hits": {
+            "html": 113,
+            "slow": 33,
+            "table": 40,
+            "large": 2
+          },
+          "readiness_samples": {
+            "0": 2,
+            "200": 10
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9813331968,
+          "runner_mean_cpu_cores": 2.55
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "rust-4": {
+      "sha256_on_runner": "4c67e511eea3688acb297eab36d90762bde4b67c04bf1c0657c77109ce9ce188",
+      "complete": true,
+      "results": [
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 11.442,
+          "started_unix": 1797584156.9565175,
+          "total": 12500,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 8241.98,
+            "p95_ms": 10616.36,
+            "p99_ms": 10684.24
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "http_500": 11756,
+            "transport_error": 744
+          },
+          "by_workload": {
+            "html": {
+              "http_500": 7508,
+              "transport_error": 492
+            },
+            "large": {
+              "http_500": 117,
+              "transport_error": 8
+            },
+            "slow": {
+              "http_500": 1767,
+              "transport_error": 108
+            },
+            "table": {
+              "http_500": 2364,
+              "transport_error": 136
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 11756,
+            "ClientOSError": 744
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double",
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 0,
+          "origin_hits": {},
+          "readiness_samples": {
+            "0": 1,
+            "200": 2
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 9812946944,
+          "runner_mean_cpu_cores": 3.89
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "original-1": {
+      "sha256_on_runner": "0c99b18202bd8b8beb750754bf8e86bb37507215fc567156601ce5138eec67b9",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 39.967,
+          "started_unix": 1797584196.138981,
+          "total": 12500,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 35410.33,
+            "p95_ms": 36081.78,
+            "p99_ms": 36200.27
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "transport_error": 1269,
+            "http_500": 413,
+            "client_timeout": 10818
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 795,
+              "http_500": 259,
+              "client_timeout": 6946
+            },
+            "large": {
+              "transport_error": 13,
+              "http_500": 5,
+              "client_timeout": 107
+            },
+            "slow": {
+              "transport_error": 192,
+              "http_500": 60,
+              "client_timeout": 1623
+            },
+            "table": {
+              "transport_error": 269,
+              "http_500": 89,
+              "client_timeout": 2142
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 1269,
+            "SCRAPE_ALL_ENGINES_FAILED": 413
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer",
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 0,
+          "origin_hits": {},
+          "readiness_samples": {
+            "0": 13
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 11569004544,
+          "runner_mean_cpu_cores": 2.04
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "original-2": {
+      "sha256_on_runner": "f530418b9f60435c827b0fc1db65d46478eb90a1a5c1783f273318a38ffcab23",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 40.313,
+          "started_unix": 1797584196.1350057,
+          "total": 12500,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 35540.67,
+            "p95_ms": 36022.62,
+            "p99_ms": 36089.82
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "transport_error": 1336,
+            "http_500": 1010,
+            "client_timeout": 10154
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 914,
+              "http_500": 610,
+              "client_timeout": 6476
+            },
+            "large": {
+              "transport_error": 14,
+              "http_500": 12,
+              "client_timeout": 99
+            },
+            "slow": {
+              "transport_error": 170,
+              "http_500": 168,
+              "client_timeout": 1537
+            },
+            "table": {
+              "transport_error": 238,
+              "http_500": 220,
+              "client_timeout": 2042
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 1336,
+            "SCRAPE_ALL_ENGINES_FAILED": 1010
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer",
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 0,
+          "origin_hits": {},
+          "readiness_samples": {
+            "0": 13
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 11589644288,
+          "runner_mean_cpu_cores": 2.03
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "original-3": {
+      "sha256_on_runner": "220956479991131acbc4dcdaf85f0363eda444dbd95f8ffaf658ef8c36976eb4",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 39.849,
+          "started_unix": 1797584196.134748,
+          "total": 12500,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 35445.02,
+            "p95_ms": 36090.83,
+            "p99_ms": 36152.46
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "transport_error": 475,
+            "http_500": 796,
+            "client_timeout": 11229
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 306,
+              "http_500": 510,
+              "client_timeout": 7184
+            },
+            "large": {
+              "transport_error": 6,
+              "http_500": 6,
+              "client_timeout": 113
+            },
+            "slow": {
+              "transport_error": 68,
+              "http_500": 126,
+              "client_timeout": 1681
+            },
+            "table": {
+              "transport_error": 95,
+              "http_500": 154,
+              "client_timeout": 2251
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 475,
+            "SCRAPE_ALL_ENGINES_FAILED": 796
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer",
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 0,
+          "origin_hits": {},
+          "readiness_samples": {
+            "0": 13
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 11562196992,
+          "runner_mean_cpu_cores": 2.04
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    },
+    "original-4": {
+      "sha256_on_runner": "ab8348126e6850b618f37e268ce0b68d913e1d1a4cb0c899e78ae93b71d6e42d",
+      "complete": true,
+      "results": [
+        {
+          "stack": "original",
+          "profile": "http",
+          "configured_clients": 12500,
+          "peak_in_flight_client_requests": 12500,
+          "minimum_hold_seconds": 0,
+          "seconds": 39.967,
+          "started_unix": 1797584196.133743,
+          "total": 12500,
+          "valid": 0,
+          "valid_per_second": 0.0,
+          "all_latency": {
+            "p50_ms": 35280.04,
+            "p95_ms": 36036.08,
+            "p99_ms": 36086.16
+          },
+          "valid_latency": {
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null
+          },
+          "outcomes": {
+            "transport_error": 1378,
+            "http_500": 1467,
+            "client_timeout": 9655
+          },
+          "by_workload": {
+            "html": {
+              "transport_error": 814,
+              "http_500": 904,
+              "client_timeout": 6282
+            },
+            "large": {
+              "transport_error": 15,
+              "http_500": 14,
+              "client_timeout": 96
+            },
+            "slow": {
+              "transport_error": 245,
+              "http_500": 229,
+              "client_timeout": 1401
+            },
+            "table": {
+              "transport_error": 304,
+              "http_500": 320,
+              "client_timeout": 1876
+            }
+          },
+          "error_codes": {
+            "ClientOSError": 1378,
+            "SCRAPE_ALL_ENGINES_FAILED": 1467
+          },
+          "error_examples": {
+            "ClientOSError": "[Errno 104] Connection reset by peer",
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 16,
+          "origin_hits": {
+            "slow": 30,
+            "table": 40,
+            "large": 2,
+            "html": 73
+          },
+          "readiness_samples": {
+            "0": 13
+          },
+          "readiness_after": 0,
+          "runner_peak_sampled_memory_bytes": 11569004544,
+          "runner_mean_cpu_cores": 2.04
+        }
+      ],
+      "load_generator_errors": {},
+      "client_timeout_seconds": 35
+    }
+  },
+  "excluded_diagnostics": {
+    "reason": "The initial launcher reset the Rust API open-file limit to 1024. The 20000-client original stage also exhausted the load generator epoll watch budget. Use the corrected matched-limit runs for comparison.",
+    "initial_http_sha256": "de2c02ef55e1362594a34eeacef89f63d35ec8435a4c40a0cde51214ff40fc08",
+    "rust_file_limit_rerun_sha256": "183d95e403827a0f3b2fe8680d84b024457de4a1059c0ee8ebecf413210bae73",
+    "rust_file_limit_rerun": {
+      "complete": true,
+      "results": [
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 1000,
+          "peak_in_flight_client_requests": 1000,
+          "minimum_hold_seconds": 0,
+          "seconds": 1.125,
+          "total": 1000,
+          "valid": 180,
+          "valid_per_second": 159.94,
+          "all_latency": {
+            "p50_ms": 147.86,
+            "p95_ms": 1034.7,
+            "p99_ms": 1040.42
+          },
+          "valid_latency": {
+            "p50_ms": 238.76,
+            "p95_ms": 1029.77,
+            "p99_ms": 1031.12
+          },
+          "outcomes": {
+            "http_500": 820,
+            "valid": 180
+          },
+          "by_workload": {
+            "html": {
+              "http_500": 519,
+              "valid": 121
+            },
+            "large": {
+              "http_500": 9,
+              "valid": 1
+            },
+            "slow": {
+              "http_500": 120,
+              "valid": 30
+            },
+            "table": {
+              "http_500": 172,
+              "valid": 28
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 820
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double"
+          },
+          "origin_peak": 31,
+          "origin_hits": {
+            "slow": 30,
+            "table": 28,
+            "html": 121,
+            "large": 1
+          },
+          "readiness_samples": {
+            "200": 1
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 5698945024,
+          "runner_mean_cpu_cores": 0.54
+        },
+        {
+          "stack": "rust",
+          "profile": "http",
+          "configured_clients": 2500,
+          "peak_in_flight_client_requests": 2500,
+          "minimum_hold_seconds": 0,
+          "seconds": 35.604,
+          "total": 2500,
+          "valid": 496,
+          "valid_per_second": 13.93,
+          "all_latency": {
+            "p50_ms": 14230.31,
+            "p95_ms": 20649.57,
+            "p99_ms": 35336.02
+          },
+          "valid_latency": {
+            "p50_ms": 19728.98,
+            "p95_ms": 27551.89,
+            "p99_ms": 27725.76
+          },
+          "outcomes": {
+            "http_500": 1426,
+            "valid": 496,
+            "transport_error": 535,
+            "client_timeout": 43
+          },
+          "by_workload": {
+            "html": {
+              "http_500": 943,
+              "transport_error": 335,
+              "valid": 279,
+              "client_timeout": 43
+            },
+            "large": {
+              "http_500": 12,
+              "transport_error": 7,
+              "valid": 6
+            },
+            "slow": {
+              "http_500": 206,
+              "valid": 89,
+              "transport_error": 80
+            },
+            "table": {
+              "http_500": 265,
+              "transport_error": 113,
+              "valid": 122
+            }
+          },
+          "error_codes": {
+            "SCRAPE_ALL_ENGINES_FAILED": 1426,
+            "ClientOSError": 535
+          },
+          "error_examples": {
+            "SCRAPE_ALL_ENGINES_FAILED": "All scraping engines failed to retrieve content from this URL. Engines tried: [fetch]. This usually happens when: (1) The URL is invalid or the page doesn't exist (404), (2) The website is blocking automated access, (3) The website is down or unreachable, (4) The page requires authentication. Double",
+            "ClientOSError": "[Errno 104] Connection reset by peer"
+          },
+          "origin_peak": 31,
+          "origin_hits": {
+            "slow": 89,
+            "table": 122,
+            "html": 279,
+            "large": 6
+          },
+          "readiness_samples": {
+            "0": 1,
+            "200": 33
+          },
+          "readiness_after": 200,
+          "runner_peak_sampled_memory_bytes": 5734793216,
+          "runner_mean_cpu_cores": 0.06
+        }
+      ],
+      "client_timeout_seconds": 35
+    }
+  },
+  "complete": true
+}

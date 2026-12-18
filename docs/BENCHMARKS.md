@@ -20,6 +20,8 @@ Both stacks passed all **144** checks in the 48-client burst. During the 120-sec
 
 Batch, crawl, and map are individual workflow timings. The upstream batch took 2.519 seconds in the preceding run on the same runner with the prior Rust build. This spread limits what one run can establish about batch speed.
 
+The [capacity and overload report](LOAD-TEST.md) records bursts through 50,000 clients, a 1,000-client mixed soak, and a separate 100,000-request HTTP test limited to 256 concurrent clients.
+
 ## Compatibility
 
 The historical replay produced **47 normalized matches out of 74 cases**. Five cases returned different HTTP statuses. Eleven returned the same HTTP 400 status with different error wording. The remaining eleven differed in successful response bodies, including Markdown rendering, document HTML, duplicate robots metadata, and the time of the last successful scrape. The comparator normalizes volatile fields and formatting differences. Its match count measures API compatibility on those cases.

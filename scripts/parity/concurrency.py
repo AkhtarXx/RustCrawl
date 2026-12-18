@@ -98,7 +98,7 @@ async def probe(session, base):
         return 0
 
 
-async def stage(session, base, origin_url, origin, label, profile, width, hold_seconds, timeout, request_count):
+async def stage(session, base, origin_url, origin, label, profile, width, hold_seconds, timeout, request_count, start_at):
     origin.peak = origin.active
     origin.hits.clear()
     rows = []
@@ -198,8 +198,11 @@ async def stage(session, base, origin_url, origin, label, profile, width, hold_s
     if before != 200:
         raise RuntimeError(f"{label} readiness returned {before} before {width}-client stage")
     tasks = [asyncio.create_task(client()) for _ in range(width)]
-    watcher = asyncio.create_task(watch())
+    if start_at:
+        await asyncio.sleep(max(0, start_at - time.time()))
     started = time.monotonic()
+    started_unix = time.time()
+    watcher = asyncio.create_task(watch())
     ready.set()
     try:
         await asyncio.gather(*tasks)
@@ -213,7 +216,7 @@ async def stage(session, base, origin_url, origin, label, profile, width, hold_s
     for kind in sorted({kind for kind, _, _ in rows}):
         breakdown[kind] = dict(Counter(outcome for name, outcome, _ in rows if name == kind))
     return {"profile": profile, "configured_clients": width, "peak_in_flight_client_requests": peak,
-            "minimum_hold_seconds": hold_seconds, "seconds": round(seconds, 3),
+            "minimum_hold_seconds": hold_seconds, "seconds": round(seconds, 3), "started_unix": started_unix,
             "total": len(rows), "valid": len(valid), "valid_per_second": round(len(valid) / seconds, 2),
             "all_latency": latency([ms for _, _, ms in rows]), "valid_latency": latency(valid),
             "outcomes": dict(Counter(outcome for _, outcome, _ in rows)), "by_workload": breakdown,
@@ -232,17 +235,35 @@ async def run(args):
     app.router.add_get("/{kind}/{token}", fixture.serve)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    results = {"complete": False, "results": [], "client_timeout_seconds": args.timeout + 5}
+    results = {"complete": False, "results": [], "load_generator_errors": {}, "client_timeout_seconds": args.timeout + 5}
+    loop = asyncio.get_running_loop()
+    previous_exception_handler = loop.get_exception_handler()
+
+    def collect_loop_errors(loop, context):
+        error = context.get("exception")
+        if isinstance(error, OSError):
+            reason = f"{type(error).__name__} errno {error.errno}"
+            counts = results["load_generator_errors"]
+            counts[reason] = counts.get(reason, 0) + 1
+            if counts[reason] == 1:
+                loop.default_exception_handler(context)
+        elif previous_exception_handler:
+            previous_exception_handler(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(collect_loop_errors)
     try:
         await web.TCPSite(runner, "127.0.0.1", args.fixture_port, backlog=2048).start()
         origin = f"http://127.0.0.1:{args.fixture_port}"
-        async with ClientSession(connector=TCPConnector(limit=max(args.levels) + 20), timeout=ClientTimeout(total=args.timeout + 5), raise_for_status=False) as session:
+        local_addr = (args.source_ip, 0) if args.source_ip else None
+        async with ClientSession(connector=TCPConnector(limit=max(args.levels) + 20, local_addr=local_addr), timeout=ClientTimeout(total=args.timeout + 5), raise_for_status=False) as session:
             stacks = [("original", args.original), ("rust", args.rust)]
             if args.only:
                 stacks = [pair for pair in stacks if pair[0] == args.only]
             for i, width in enumerate(args.levels):
                 for label, base in stacks if i % 2 == 0 else reversed(stacks):
-                    sample = await stage(session, base, origin, fixture, label, args.profile, width, args.hold if width == max(args.levels) else 0, args.timeout, args.requests)
+                    sample = await stage(session, base, origin, fixture, label, args.profile, width, args.hold if width == max(args.levels) else 0, args.timeout, args.requests, args.start_at)
                     results["results"].append({"stack": label, **sample})
                     args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
                     print(label, width, f"{sample['valid']}/{sample['total']} valid", sample["all_latency"], flush=True)
@@ -251,6 +272,7 @@ async def run(args):
     finally:
         args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         await runner.cleanup()
+        loop.set_exception_handler(previous_exception_handler)
 
 
 if __name__ == "__main__":
@@ -263,9 +285,18 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=["original", "rust"], help="run diagnostics for one stack")
     parser.add_argument("--hold", type=int, default=60)
     parser.add_argument("--requests", type=int, default=0, help="run this many total requests per stack at each client level")
+    parser.add_argument("--start-at", type=float, help="Unix timestamp for a synchronized load-generator start")
+    parser.add_argument("--source-ip", help="local 127/8 IPv4 address for outgoing sockets")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--fixture-port", type=int, default=18200)
     args = parser.parse_args()
     if min(args.levels) < 1 or args.timeout < 1 or args.hold < 0 or args.requests < 0:
         parser.error("client counts and timeout must be positive; hold and request count must be nonnegative")
+    if args.source_ip:
+        from ipaddress import IPv4Address
+        try:
+            if not IPv4Address(args.source_ip).is_loopback:
+                raise ValueError
+        except ValueError:
+            parser.error("source IP must be an IPv4 loopback address")
     asyncio.run(run(args))

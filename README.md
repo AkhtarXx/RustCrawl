@@ -10,6 +10,8 @@
 
 Both stacks passed **144/144** checks at 48 concurrent requests, **28/29** strict scrape cases, and **5/5** live-source checks. During a two-minute mixed soak, RustCrawl delivered **30.94 valid responses/s** and pinned self-hosted Firecrawl delivered **15.80 valid responses/s**. The API compatibility replay recorded **47/74** normalized matches. The 18 December comparison used one private four-vCPU Linux runner. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
 
+At 256 concurrent clients, both stacks completed **100,000/100,000** controlled HTTP scrapes. RustCrawl took **45.4 s** and pinned Firecrawl took **514.7 s**. In a separate 20,000-client burst, RustCrawl completed **16,468/20,000** and returned HTTP 500 for the rest. [Capacity tests and overload results](docs/LOAD-TEST.md)
+
 ## Quickstart
 
 Run from the repository root with Docker Compose v2 and BuildKit.
