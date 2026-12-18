@@ -52,3 +52,34 @@ async fn rustxng_live_respects_domain_filter() -> Result<(), Box<dyn std::error:
   }));
   Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a running RustXNG standard profile with live image and news providers"]
+async fn rustxng_live_categorizes_images_and_news() -> Result<(), Box<dyn std::error::Error>> {
+  let config = config_for(std::env::var("RUSTXNG_ENDPOINT")?);
+  let request: SearchRequest =
+    serde_json::from_str(r#"{"query":"Eiffel Tower","sources":["images"],"limit":5}"#)?;
+  let response = search(&config, &request).await?;
+  assert!(response.web.is_none());
+  let images = response.images.unwrap_or_default();
+  assert!(!images.is_empty());
+  assert!(images.iter().all(|result| {
+    result
+      .image_url
+      .as_deref()
+      .is_some_and(|url| url.starts_with("http"))
+  }));
+  let request: SearchRequest =
+    serde_json::from_str(r#"{"query":"science research","sources":["news"],"limit":5}"#)?;
+  let response = search(&config, &request).await?;
+  assert!(response.web.is_none());
+  let news = response.news.unwrap_or_default();
+  assert!(!news.is_empty());
+  assert!(news.iter().all(|result| {
+    result
+      .title
+      .as_deref()
+      .is_some_and(|title| !title.is_empty())
+  }));
+  Ok(())
+}

@@ -80,6 +80,7 @@ jobs:
           search_ip=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$search_container")
           curl -fsS "http://$search_ip:29483/readyz" | python -c 'import json,sys; assert json.load(sys.stdin)["ready"]'
           curl -fsS --max-time 45 http://127.0.0.1:13092/v2/search -H 'Content-Type: application/json' -d '{"query":"Rust programming language","limit":3,"timeout":30000}' | python -c 'import json,sys; d=json.load(sys.stdin); assert d["success"] and any(r.get("url") and r.get("title") for r in d["data"].get("web", []))'
+          curl -fsS --max-time 45 http://127.0.0.1:13092/v2/search -H 'Content-Type: application/json' -d '{"query":"science research","sources":["news"],"limit":3,"timeout":30000}' | python -c 'import json,sys; d=json.load(sys.stdin); assert d["success"] and isinstance(d["data"]["news"], list) and "web" not in d["data"]'
           curl -fsS http://127.0.0.1:13092/v2/parse/formats | python -c 'import json,sys; assert any("png" in str(f).lower() for f in json.load(sys.stdin)["data"]["formats"])'
       - name: Compose logs and cleanup
         if: always()

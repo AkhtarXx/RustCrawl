@@ -78,7 +78,9 @@ async fn reply(stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
     ],
     "news" => vec![
       json!({"url":"https://example.com/news","title":"Article","category":"news","content":"Summary","publishedDate":"2026-12-16"}),
-      json!({"url":"https://example.com/wrong","title":"Web result","category":"general"}),
+      json!({"url":"https://news.ycombinator.com/item?id=1","title":"Dated news","category":"","publishedDate":"2026-12-17T12:00:00Z"}),
+      json!({"url":"https://example.com/wrong","title":"Web result","category":"general","publishedDate":"2026-12-16"}),
+      json!({"url":"https://example.com/undated","title":"Unclassified result"}),
     ],
     _ if query == "malformed" => vec![
       json!({}),
@@ -179,7 +181,7 @@ async fn image_and_news_sources_are_dispatched_separately() -> Result<(), Box<dy
     Some(1200)
   );
   let news = response.news.unwrap_or_default();
-  assert_eq!(news.len(), 1);
+  assert_eq!(news.len(), 2);
   assert_eq!(
     news.first().and_then(|article| article.date.as_deref()),
     Some("2026-12-16")

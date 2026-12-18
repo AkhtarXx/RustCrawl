@@ -187,12 +187,22 @@ impl SearxngApiResult {
     {
       return None;
     }
+    // RustXNG engines such as Hacker News may leave category blank even for
+    // a news-only request. A publication date still identifies those hits.
+    let category = self
+      .category
+      .as_deref()
+      .filter(|value| !value.trim().is_empty());
     match options.kind {
-      SearchKind::Web if matches!(self.category.as_deref(), Some("images" | "news")) => None,
+      SearchKind::Web if matches!(category, Some("images" | "news")) => None,
       SearchKind::Images => result_key(self.img_src.as_deref()?),
       SearchKind::News
-        if self.category.as_deref() != Some("news")
-          && (self.category.is_some() || self.published_date.is_none()) =>
+        if category != Some("news")
+          && (category.is_some()
+            || self
+              .published_date
+              .as_deref()
+              .is_none_or(|date| date.trim().is_empty())) =>
       {
         None
       }
