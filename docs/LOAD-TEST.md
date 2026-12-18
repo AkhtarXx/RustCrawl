@@ -6,6 +6,51 @@ RustCrawl build `077eeae` gives `/v2/scrape` and `/v2/search` a shared per-repli
 
 The release passed **11 of 11** controlled fault checks. A refused origin connection returned HTTP 502. The API and browser returned HTTP 503 with `Retry-After: 1` when their queues filled. The browser also returned HTTP 503 after its queue deadline and HTTP 504 after a navigation timeout. Readiness remained HTTP 200 during API saturation. The browser health endpoint reported its single busy page slot and stayed HTTP 200 during saturation. Both services returned valid fixture content once capacity was available.
 
+## Independent Cloudflare generators
+
+The follow-up run compared RustCrawl `cf862a7` with the pinned Firecrawl deployment. Ten four-vCPU API replicas served the same controlled origin on loopback. Ten additional four-vCPU VMs each sent requests to one API replica through an authenticated Cloudflare Worker and Durable Object. The tests verified 20 distinct VM identities before launch and stored generator results outside the VMs.
+
+The Rust API kept 256 active request slots per replica. In this deployment, each replica had 10,000 waiting slots, a 20-second admission deadline, and a listen backlog of 32,768. These are staging settings. The calibration sent 10,000 HTTP requests at 640 aggregate concurrency per stack. Both returned 10,000 valid results. RustCrawl completed the calibration in 2.04 seconds and Firecrawl took 6.61 seconds.
+
+The Rust volume test recorded **9,999,488 valid responses out of 10,000,000 attempts** at up to 2,560 concurrent clients. The other 512 attempts returned transport errors. The first run stopped before all shards finished. Its checkpoints account for 7,524,955 attempts, and the continuation used distinct fixture IDs for the remaining 2,475,045. Throughput for the combined Rust volume is excluded because the interruptions changed the timing and the active shard count.
+
+Pinned Firecrawl completed all **10,000,000 attempts** in one pass at the same concurrency, with **10,000,000 valid responses** and zero failed scrapes. It took **6,451.912 seconds** end to end and delivered **1,549.93 valid responses/s**. The valid-response p99 range across replicas was **1,221–2,082 ms**. All ten replicas passed readiness afterward.
+
+Three Rust shards completed their full million attempts before the interruption. Each has a paired Firecrawl shard with the same 256-client workload. Both stacks validated every response in these six measurements.
+
+| Replica | Firecrawl time | RustCrawl time | Valid throughput ratio | Firecrawl valid p99 | RustCrawl valid p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 3,928.97 s | 696.53 s | 5.64× | 1,267 ms | 407 ms |
+| 4 | 4,058.50 s | 803.53 s | 5.05× | 1,322 ms | 488 ms |
+| 6 | 4,549.67 s | 978.82 s | 4.65× | 1,452 ms | 546 ms |
+
+| 100,000 offered HTTP/1.1 clients | Firecrawl | RustCrawl |
+| --- | ---: | ---: |
+| Valid responses | 23,742 | 28,204 |
+| Client transport errors | 76,007 | 71,796 |
+| HTTP 502 from container ingress | 251 | 0 |
+| HTTP 503 or 500 responses observed | 0 | 0 |
+| Replicas ready afterward | 10/10 | 10/10 |
+
+Each generator scheduled one logical client per offered request. Both deployments lost most requests before a response reached the client. On the Firecrawl run, 76,001 of the 76,007 client transport errors were broken pipes. The experiment leaves end-to-end capacity at 100,000 simultaneous offers unverified.
+
+A second paired burst offered the same 100,000 logical clients through HTTP/2, using a limit of 128 connections per generator. The clients recorded HTTP/2 for every received response.
+
+| 100,000 offered HTTP/2 clients | Firecrawl | RustCrawl |
+| --- | ---: | ---: |
+| Valid responses | 59,561 | 72,515 |
+| Client protocol errors | 40,437 | 18,376 |
+| Edge HTTP 403 responses | 2 | 9,109 |
+| HTTP 503 or 500 responses observed | 0 | 0 |
+| End-to-end wall time | 40.36 s | 19.27 s |
+| Replicas ready afterward | 10/10 | 10/10 |
+
+The HTTP/2 run returned more valid responses for both deployments. The protocol errors and edge HTTP 403 responses still prevented full completion of the 100,000-request burst.
+
+The separate paired accuracy run produced 47 of 74 normalized API matches. Both stacks passed 28 of 29 strict scrape cases, all 24 browser burst checks, and all 144 complex burst checks at 48 clients. The complex burst p95 was 1.92 seconds for RustCrawl and 5.71 seconds for Firecrawl.
+
+[Independent-generator measurements and per-case validation](benchmarks/cloudflare-2026-12-18-independent.json)
+
 ## Four-replica comparison
 
 Each of four Cloudflare Containers ran the two pinned stacks against the same loopback fixture in an isolated network namespace. Each container had four vCPUs and 12 GiB of memory. The APIs were measured one stack at a time within each replica. The generators had separate processes and shared their replica's compute. Both stacks had a 65,536-file-descriptor limit and ten browser page slots. The tested Rust API had a listen backlog of 32,768, 256 active requests, 1,024 waiting requests, and a five-second admission deadline. The pinned Firecrawl listener had a backlog of 511. The kernel backlog ceiling was 32,768.

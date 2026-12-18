@@ -6,6 +6,8 @@
 
 ## Performance
 
+With ten Cloudflare API replicas and ten separate generator VMs, RustCrawl validated **9,999,488 of 10,000,000 HTTP attempts**, and pinned Firecrawl validated **10,000,000 of 10,000,000**. RustCrawl delivered **4.65–5.64×** Firecrawl's valid throughput on three completed, matched one-million-request shards. The Rust volume run used a checkpointed continuation. [Independent-generator results](docs/LOAD-TEST.md#independent-cloudflare-generators)
+
 [![Four-replica capacity test. Both stacks validated 1.02 million HTTP scrapes. RustCrawl delivered 8,813 valid responses per second and pinned Firecrawl delivered 933. Burst results show successful response shares at 50,000 and 100,000 offered clients.](docs/assets/capacity.png)](docs/LOAD-TEST.md)
 
 Both stacks validated every response in a **1,020,000-request** HTTP run at **1,024 concurrent clients** across four private Cloudflare replicas. RustCrawl completed the run in **1 min 56 s** and pinned self-hosted Firecrawl completed it in **18 min 13 s**, a **9.44×** difference in verified throughput for this workload. At 100,000 offered clients, RustCrawl returned 5,120 valid responses and 94,880 capacity responses while all four replicas stayed ready. Firecrawl returned zero valid responses and all four API processes exited. [Capacity tests, per-runner results, and limitations](docs/LOAD-TEST.md)
