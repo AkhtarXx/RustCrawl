@@ -1,5 +1,15 @@
 # Performance and correctness
 
+## Admission-control release
+
+RustCrawl `077eeae` was compared with the same pinned self-hosted Firecrawl release. Both stacks returned **28/29** valid responses on the strict scrape corpus and **144/144** in the 48-client complex burst. The burst p95 was **1.76 s** for RustCrawl and **5.57 s** for Firecrawl. Both stacks returned all 32 batch documents, all 48 crawl documents, and all expected sitemap links. Both returned HTTP 500 for the empty-origin fixture.
+
+The configured release passed **16/16** production edge tests and **11/11** overload and recovery checks. The API replay reproduced **47 of 74** normalized matches with the same case outcomes as the preceding release. Five cases had different HTTP statuses, eleven differed in HTTP 400 error wording, and eleven differed in successful response content or metadata. See the [capacity and overload report](LOAD-TEST.md) for admission, browser, and search results.
+
+The [release measurements](benchmarks/cloudflare-2026-12-18-overload.json) include every compatibility difference and the per-case accuracy results.
+
+## Previous paired release
+
 **18 December 2026 · Rust build `d4e2db7` · Private Cloudflare Linux runner · Four vCPUs**
 
 The tests compared the pinned self-hosted Firecrawl API image with a source-built Rust release on the same runner and fixture origin. The upstream runtime used PostgreSQL/RabbitMQ and its TypeScript Playwright sidecar. Rust used BullMQ on Redis and built-in Chromium. Both APIs used the same pinned RustXNG service for live search. Results measure both complete deployments. The [evaluation protocol](EVALUATION.md) describes the separate work needed for public ground-truth quality scores.

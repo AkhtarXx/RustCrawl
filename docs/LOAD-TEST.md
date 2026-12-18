@@ -1,10 +1,98 @@
 # Capacity and overload testing
 
+## Admission controls
+
+RustCrawl build `077eeae` gives `/v2/scrape` and `/v2/search` a shared per-replica admission limit. The TCP backlog, number of active requests, waiting room size, and admission deadline are configurable. Browser processes have a separate cap on open pages and waiting page requests. See [Concurrency configuration](CONFIGURATION.md#concurrency).
+
+The release passed **11 of 11** controlled fault checks. A refused origin connection returned HTTP 502. The API and browser returned HTTP 503 with `Retry-After: 1` when their queues filled. The browser also returned HTTP 503 after its queue deadline and HTTP 504 after a navigation timeout. Readiness remained HTTP 200 during API saturation. The browser health endpoint reported its single busy page slot and stayed HTTP 200 during saturation. Both services returned valid fixture content once capacity was available.
+
+## Four-replica comparison
+
+Each of four Cloudflare Containers ran the two pinned stacks against the same loopback fixture in an isolated network namespace. Each container had four vCPUs and 12 GiB of memory. The APIs were measured one stack at a time within each replica. The generators had separate processes and shared their replica's compute. Both stacks had a 65,536-file-descriptor limit and ten browser page slots. The tested Rust API had a listen backlog of 32,768, 256 active requests, 1,024 waiting requests, and a five-second admission deadline. The pinned Firecrawl listener had a backlog of 511. The kernel backlog ceiling was 32,768.
+
+The fixed-volume workload assigned 255,000 requests to each replica with a maximum of 256 in flight. The burst workload used two synchronized processes per replica. Each burst included a fresh unique marker in every request. The evaluator required the expected Markdown and any applicable table or end-of-document markers. Burst concurrency is the offered logical client count. The kernel counters and API outcomes describe how much traffic the deployment admitted.
+
+### Fixed volume at 1,024 concurrent clients
+
+| Metric | Firecrawl | RustCrawl |
+| --- | ---: | ---: |
+| Content-verified responses | 1,020,000/1,020,000 | 1,020,000/1,020,000 |
+| Wall time across four replicas | 1,092.701 s | 115.737 s |
+| Valid responses per second | 933.47 | 8,813.08 |
+| Per-replica valid p99 range | 1,210–1,372 ms | 291–314 ms |
+| Replicas ready after the run | 4/4 | 4/4 |
+
+RustCrawl delivered **9.44×** the verified HTTP throughput for this workload. Each stack returned all 10,200 large pages, 153,000 delayed pages, 204,000 tables, and 652,800 plain HTML responses. The wall interval starts at the first generator start and ends at the last generator completion. The generator starts were within 53 ms for Firecrawl and 3 ms for RustCrawl.
+
+| Four-vCPU replica | Firecrawl valid responses/s | RustCrawl valid responses/s |
+| --- | ---: | ---: |
+| 1 | 239 | 2,203 |
+| 2 | 233 | 2,226 |
+| 3 | 271 | 2,552 |
+| 4 | 238 | 2,226 |
+
+Each runner validated 255,000 requests for each stack. RustCrawl also completed a separate 1,020,000-request staggered pilot, for **2,040,000 verified Rust responses** across the two runs. The synchronized run supplies the timing comparison.
+
+### Per-replica concurrency sweep
+
+Each RustCrawl replica served another 20,000 HTTP requests at each client level. Every stage returned **80,000/80,000** valid responses across the four replicas.
+
+| Clients per replica | Median valid responses/s per replica | Valid p99 range across replicas |
+| --- | ---: | ---: |
+| 64 | 1,878 | 186–187 ms |
+| 128 | 2,193 | 216–229 ms |
+| 256 | 2,254 | 293–318 ms |
+| 512 | 2,243 | 406–458 ms |
+| 1,024 | 2,158 | 652–714 ms |
+
+The median throughput leveled off around 128–256 clients per replica. Increasing concurrency to 1,024 roughly doubled valid-response p99 compared with 256 clients and reduced median goodput.
+
+### Synchronized bursts
+
+| Offered clients | Firecrawl valid | RustCrawl valid | Firecrawl wall time | RustCrawl wall time |
+| --- | ---: | ---: | ---: | ---: |
+| 50,000 | 17,166/50,000 | 5,120/50,000 | 38.05 s | 2.78 s |
+| 100,000 | 0/100,000 | 5,120/100,000 | 30.68 s | 5.74 s |
+
+RustCrawl returned 44,880 and 94,880 `API_OVERLOADED` responses, respectively. Its clients recorded zero transport errors and zero HTTP 500s in those bursts. All eight RustCrawl post-stage readiness probes succeeded each time. Firecrawl recorded 32,834 client timeouts at 50,000 clients. At 100,000 clients, all four Firecrawl API processes exited with code 134 and the clients recorded 100,000 server disconnects. The immediate readiness probes returned five HTTP 200 responses at 50,000 clients and zero at 100,000 clients.
+
+The Rust network namespaces recorded zero listen drops. They recorded 12,795 and 21,068 `TCPAbortOnMemory` increments during the respective bursts. These counters include fixture and backend sockets as well as API traffic. Firecrawl recorded 2,947 and 4,615 listen drops. The results show the response behavior under overload and the capacity limit imposed by the tested admission settings.
+
+### Capacity planning for request volume
+
+These estimates assume the same HTTP fixture mix and a balanced stream. The four-replica estimate uses the measured 8,813 valid responses/s. The ten-replica estimate assumes throughput scales linearly and uses 70% of the slowest measured Rust replica as a planning rate. Browser, live search, ingress, provider quotas, and shared backend capacity require their own measurements.
+
+| Total HTTP requests | Four replicas at measured goodput | Ten replicas at the planning rate |
+| --- | ---: | ---: |
+| 1 million | 1 min 53 s | 1 min 5 s |
+| 2 million | 3 min 47 s | 2 min 10 s |
+| 10 million | 18 min 55 s | 10 min 48 s |
+
+For a time target, divide the request volume by the allowed seconds, then divide by the valid responses per second budgeted for each replica and round up. At a planning rate of about 1,542 valid HTTP responses/s per replica, 10 million requests in 10 minutes calls for 11 replicas before redundancy. Run the load drivers on their own VMs through the intended ingress and use a steady arrival rate. Monitor valid responses/s, p99, capacity errors, disconnects, and queue depth while testing HTTP, search, and rendering separately.
+
+## Browser, search, and mixed traffic
+
+These runs used a separate four-vCPU evaluation container and ten page slots per stack. The tuned Rust run used an API queue of 4,096 with a 12-second admission deadline and a browser queue of 256 with a 20-second deadline. The search provider was a controlled SearXNG-compatible fixture. Every successful response had to contain the expected content.
+
+| Burst | Firecrawl valid | RustCrawl valid | RustCrawl with larger queues |
+| --- | ---: | ---: | ---: |
+| Browser, 100 clients | 100/100 | 74/100 | 100/100 |
+| Browser, 500 clients | 500/500 | 74/500 | 500/500 |
+| Browser, 1,000 clients | 714/1,000 | 74/1,000 | 532/1,000 |
+| Search, 1,000 clients | 1,000/1,000 | 1,000/1,000 | — |
+| Search, 5,000 clients | 2,930/5,000 | 1,281/5,000 | 4,352/5,000 |
+| Mixed, 1,000 clients | 1,000/1,000 | 1,000/1,000 | — |
+| Mixed, 10,000 clients | 1,571/10,000 | 1,280/10,000 | — |
+
+At 1,000 browser clients, the default Rust queue returned 926 retryable 503s and completed 74 renders. The larger queues accepted more work and increased valid-response p99 from 3.58 seconds to 22.84 seconds. At 1,000 mixed clients, all outputs validated and the all-response p99 was 0.95 seconds for RustCrawl and 4.96 seconds for Firecrawl. At 10,000 mixed clients, the default Rust API returned 8,720 retryable 503s.
+
+## Single-runner baseline
+
 The 18 December 2026 capacity run used one private four-vCPU Cloudflare Linux runner with a 12 GiB memory limit. It compared source-built RustCrawl `d4e2db7` with the same pinned self-hosted Firecrawl and browser images as the [paired release replay](BENCHMARKS.md). The API and browser launchers inherited the same 65,536-file-descriptor limit. The network namespace had loopback only. A controlled backend provided search results, so the load run measured the search API path without sending traffic to public search providers.
 
 The scrape fixture checked a unique marker in every response. The workload included ordinary HTML, delayed origins, tables, and roughly 400 KiB pages with a required end marker. The browser profile required JavaScript-rendered text. The mixed profile included 10% search and 2% rendering requests. A valid search response had four distinct, correctly labeled fixture results. Each API request had a 30-second budget, and the load client allowed 35 seconds. Reported p99 includes failed requests. Client concurrency counts offered in-flight requests. Origin concurrency and actual successful throughput are recorded separately.
 
-## Burst results
+### Burst results
 
 | Workload | Simultaneous clients | Firecrawl valid | RustCrawl valid | Firecrawl p99 | RustCrawl p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -24,11 +112,11 @@ At 20,000 HTTP clients, RustCrawl returned 3,532 `SCRAPE_ALL_ENGINES_FAILED` res
 
 Four 12,500-client drivers started within 6 ms of one another on the same runner. Every driver recorded its full in-flight client count and completed its measurement. RustCrawl produced **194/50,000** usable responses, 46,071 HTTP 500s and 3,735 transport errors, then returned HTTP 200 to all four readiness probes. Firecrawl produced **0/50,000** usable responses, with 41,856 client timeouts, 3,686 HTTP 500s and 4,458 transport errors. Its four immediate readiness probes timed out. These results establish severe overload on this topology. Higher simultaneous tiers need independent load generators, isolated origins and multiple API replicas so the test can distinguish deployment limits from generator limits.
 
-## Sustained mixed load
+### Sustained mixed load
 
 With 1,000 clients and a 60-second submission window, RustCrawl completed **77,358/77,653** valid results, including the drain period. Firecrawl completed **6,138/6,446**. Valid throughput over each full measured interval was **834.37/s** and **85.89/s**, respectively. All **295** RustCrawl failures were browser timeouts. RustCrawl's p95 was **846 ms** and p99 was **35.02 s**, reflecting the difference between the common HTTP path and the browser queue. Both readiness endpoints recovered after the stage.
 
-## Fixed-volume test
+### Fixed-volume test
 
 Both stacks completed **100,000/100,000** HTTP scrapes with a maximum of 256 in-flight requests. Each stack returned all 1,000 large pages, all 15,000 delayed pages, and every table and ordinary HTML response.
 
@@ -40,7 +128,7 @@ Both stacks completed **100,000/100,000** HTTP scrapes with a maximum of 256 in-
 | p99 | 1,625.26 ms | 315.52 ms |
 | Mean runner CPU usage | 1.72 cores | 3.63 cores |
 
-## Bottlenecks to verify next
+### Bottlenecks identified in the baseline
 
 - **Connection admission.** Linux reported a listen backlog of 128 for the Rust API, 511 for Firecrawl, and 2,048 for the fixture. The namespace recorded 201,422 listen overflows and 1,791 TCP aborts under memory pressure during the combined run. Those counters are cumulative across sockets. Test a configurable API listen backlog and bounded overload responses with per-stage counter deltas before assigning the connection failures to a specific listener.
 - **Browser queue.** Track time waiting for a renderer separately from rendering time. Re-run the 500 and 1,000 client browser profiles after introducing a bounded wait and scaling renderer slots independently.
@@ -62,3 +150,5 @@ Use the `browser`, `search`, or `http` profile to isolate each path. `--requests
 The first diagnostic run exposed a launcher error. `runuser` lowered RustCrawl's effective file limit to 1,024 and its fetch engine logged `Too many open files`. The same diagnostic also exhausted the load generator's socket-watch allowance at 20,000 clients. Those two observations describe the test setup. The published comparison uses checked, equal API file limits and a separate load-generator user.
 
 The [recorded results](benchmarks/cloudflare-2026-12-18-load.json) include outcomes by workload, successful and all-response latency, fixture hits, readiness, runner resource use, and per-shard counts. The single-driver 50,000-client attempt saturated its own event loop and was replaced with the synchronized run above.
+
+The [four-replica release results](benchmarks/cloudflare-2026-12-18-overload.json) include the pinned image digests, Rust binary checksums, generator timestamps, individual replica results, per-stage network counters, and the accuracy replay. Regenerate the capacity figure with `python scripts/audit/render_benchmark.py --capacity docs/benchmarks/cloudflare-2026-12-18-overload.json`.

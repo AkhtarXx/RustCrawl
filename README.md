@@ -6,11 +6,11 @@
 
 ## Performance
 
-[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.35 seconds for upstream and 1.71 seconds for RustCrawl. A 48-document crawl took 15.07 seconds for upstream and 2.06 seconds for RustCrawl.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
+[![Four-replica capacity test. Both stacks validated 1.02 million HTTP scrapes. RustCrawl delivered 8,813 valid responses per second and pinned Firecrawl delivered 933. Burst results show successful response shares at 50,000 and 100,000 offered clients.](docs/assets/capacity.png)](docs/LOAD-TEST.md)
 
-Both stacks passed **144/144** checks at 48 concurrent requests, **28/29** strict scrape cases, and **5/5** live-source checks. During a two-minute mixed soak, RustCrawl delivered **30.94 valid responses/s** and pinned self-hosted Firecrawl delivered **15.80 valid responses/s**. The API compatibility replay recorded **47/74** normalized matches. The 18 December comparison used one private four-vCPU Linux runner. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
+Both stacks validated every response in a **1,020,000-request** HTTP run at **1,024 concurrent clients** across four private Cloudflare replicas. RustCrawl completed the run in **1 min 56 s** and pinned self-hosted Firecrawl completed it in **18 min 13 s**, a **9.44×** difference in verified throughput for this workload. At 100,000 offered clients, RustCrawl returned 5,120 valid responses and 94,880 capacity responses while all four replicas stayed ready. Firecrawl returned zero valid responses and all four API processes exited. [Capacity tests, per-runner results, and limitations](docs/LOAD-TEST.md)
 
-At 256 concurrent clients, both stacks completed **100,000/100,000** controlled HTTP scrapes. RustCrawl took **45.4 s** and pinned Firecrawl took **514.7 s**. In a separate 20,000-client burst, RustCrawl completed **16,468/20,000** and returned HTTP 500 for the rest. [Capacity tests and overload results](docs/LOAD-TEST.md)
+Both stacks passed **144/144** checks at 48 concurrent requests and **28/29** strict scrape cases. The API compatibility replay recorded **47/74** normalized matches. [Accuracy tests and per-case differences](docs/BENCHMARKS.md)
 
 ## Quickstart
 
