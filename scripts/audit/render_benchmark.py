@@ -12,7 +12,7 @@ from matplotlib.patches import FancyBboxPatch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-REPORT = ROOT / "docs/benchmarks/cloudflare-2026-12-17-final.json"
+REPORT = ROOT / "docs/benchmarks/cloudflare-2026-12-18-final.json"
 ASSET = ROOT / "docs/assets/benchmark.png"
 INK, SUBTLE, AMBER, GREY = "#F8FAFC", "#A8B4C5", "#FEB36D", "#8295AD"
 GROUND, PANEL, LINE = "#101824", "#182334", "#29384C"
@@ -45,13 +45,14 @@ def main():
              color=SUBTLE, fontsize=12)
     card(axs[0, 0], "48 concurrent requests", "p95 latency  /  lower is better",
          upstream["burst-c48"]["p95_ms"] / 1000, rust["burst-c48"]["p95_ms"] / 1000, "s", True)
-    card(axs[0, 1], "60-second soak", "Successful requests  /  higher is better",
+    card(axs[0, 1], "120-second soak", "Successful requests  /  higher is better",
          upstream["soak-c16"]["successful_per_second"], rust["soak-c16"]["successful_per_second"], "/s", False)
-    card(axs[1, 0], "32-document batch", "Time to completion  /  lower is better",
-         upstream["workflows"]["batch"]["seconds"], rust["workflows"]["batch"]["seconds"], "s", True)
+    card(axs[1, 0], "8 concurrent requests", "p95 latency  /  lower is better",
+         upstream["mixed-c8"]["p95_ms"] / 1000, rust["mixed-c8"]["p95_ms"] / 1000, "s", True)
     card(axs[1, 1], "48-document crawl", "Time to completion  /  lower is better",
          upstream["workflows"]["crawl"]["seconds"], rust["workflows"]["crawl"]["seconds"], "s", True)
-    fig.text(0.05, 0.061, "4 vCPU  ·  Same fixtures  ·  Both stacks passed 144/144 checks in the 48-client burst",
+    burst_original, burst_rust = upstream["burst-c48"], rust["burst-c48"]
+    fig.text(0.05, 0.061, f"4 vCPU  ·  Same fixtures  ·  48-client burst checks: Firecrawl {burst_original['passed']}/{burst_original['total']}, RustCrawl {burst_rust['passed']}/{burst_rust['total']}",
              color=SUBTLE, fontsize=10)
     ASSET.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(ASSET, dpi=150, facecolor=GROUND)

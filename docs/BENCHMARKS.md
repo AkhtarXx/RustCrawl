@@ -1,22 +1,24 @@
 # Performance and correctness
 
-**17 December 2026 · Final Rust build `6c8f788` · Private Cloudflare Linux runner · Four vCPUs**
+**18 December 2026 · Rust build `d4e2db7` · Private Cloudflare Linux runner · Four vCPUs**
 
-The tests compared the original Firecrawl API image with a source-built Rust release on the same runner and fixture origin. The upstream runtime used PostgreSQL/RabbitMQ and its TypeScript Playwright sidecar. Rust used BullMQ on Redis and built-in Chromium. Results measure both complete deployments.
+The tests compared the pinned self-hosted Firecrawl API image with a source-built Rust release on the same runner and fixture origin. The upstream runtime used PostgreSQL/RabbitMQ and its TypeScript Playwright sidecar. Rust used BullMQ on Redis and built-in Chromium. Both APIs used the same pinned RustXNG service for live search. Results measure both complete deployments. The [evaluation protocol](EVALUATION.md) describes the separate work needed for public ground-truth quality scores.
 
 | Workload | Original Firecrawl | Rust |
 | --- | ---: | ---: |
-| Mixed scrape, 8 concurrent, p95 | 1.310 s | 0.436 s |
-| Browser scrape, 6 concurrent, p95 | 0.607 s | 0.503 s |
-| Mixed burst, 24 concurrent, p95 | 2.794 s | 1.104 s |
-| Mixed burst, 48 concurrent, p95 | 5.754 s | 1.775 s |
-| Mixed burst, 48 concurrent, valid results per second | 17.20 | 34.53 |
-| Mixed soak, 16 concurrent, valid results per second | 15.36 | 29.43 |
-| 32-document batch, completion | 5.241 s | 1.790 s |
-| 48-document crawl, completion | 14.809 s | 2.001 s |
-| 48-link sitemap map, single request | 33.14 ms | 53.45 ms |
+| Mixed scrape, 8 concurrent, p95 | 1.206 s | 0.391 s |
+| Browser scrape, 6 concurrent, p95 | 0.582 s | 0.513 s |
+| Mixed burst, 24 concurrent, p95 | 2.749 s | 0.981 s |
+| Mixed burst, 48 concurrent, p95 | 5.347 s | 1.714 s |
+| Mixed burst, 48 concurrent, valid results per second | 18.01 | 37.09 |
+| 120-second mixed soak, 16 concurrent, valid results per second | 15.80 | 30.94 |
+| 32-document batch, completion | 11.210 s | 1.997 s |
+| 48-document crawl, completion | 15.065 s | 2.060 s |
+| 48-link sitemap map, single request | 37.98 ms | 52.29 ms |
 
-The replay checked actual content, metadata, status, and completed documents. Both stacks passed all **144** checks in the 48-client burst. In the 60-second-minimum soak, upstream passed **960/960** and Rust passed **1,792/1,792**. Both passed **28 of 29** strict scrape cases, including an 8,000-record HTML page, 900-level nesting, legacy encodings, rendered JavaScript, and a 24-page PDF with and without a three-page cap. Both returned HTTP 500 for the empty-origin fixture. Both returned every expected document in the batch and crawl and found every expected sitemap link.
+Both stacks passed all **144** checks in the 48-client burst. During the 120-second-minimum soak, upstream passed **1,920/1,920** and Rust passed **3,776/3,776**. Both passed **28 of 29** strict scrape cases, including an 8,000-record HTML page, 900-level nesting, legacy encodings, rendered JavaScript, and a 24-page PDF with and without a three-page cap. Both returned HTTP 500 for the empty-origin fixture. Both returned every expected batch and crawl document and found every expected sitemap link.
+
+Batch, crawl, and map are individual workflow timings. The upstream batch took 2.519 seconds in the preceding run on the same runner with the prior Rust build. This spread limits what one run can establish about batch speed.
 
 ## Compatibility
 
@@ -30,19 +32,22 @@ Both stacks passed **5/5** checks against public sources. The corpus checked Jav
 
 - **Raw Markdown.** The initial API runs found HTTP 200 responses that changed Markdown tables and code fences. The fix preserves the raw body. The subsequent paired run, Rust sidecar, and separate Chromium regression passed.
 - **Multi-page PDF.** The earlier paired test found that the native parser discarded numbered text on 23 of 24 pages. The final release preserved all 24 markers through the API and honored the three-page cap.
+- **Local OCR.** RustCrawl recovered the expected text from a scanned PDF, a raster upload, and a mixed text-and-image PDF. It honored a two-page scanned PDF cap. The pinned self-hosted Firecrawl configuration missed those checks. HTTP responses and extracted text are in the edge results.
 
-The final workspace passed **707 tests** locally, with the live-browser and Redis integration tests gated in the default suite. The live Chromium regression passed separately. Workspace-wide Clippy passed with warnings denied.
+RustCrawl passed **16/16** controlled API edge checks, including preserving partial search results under a deadline, deduplicating pages, rejecting malformed hits, and idempotent Redis lease repair. Both stacks passed **3/3** live web-search checks against the shared RustXNG instance. RustCrawl also returned five usable hits each for the live image and news queries and passed **17/17** RustXNG integration checks. Live provider latency is sensitive to network and cache state.
+
+The default workspace suite passed **715 tests**. External-tool and live integration tests are gated in that suite. The three live RustXNG integration tests ran separately.
 
 ## Recovery and replica tests
 
 | Scenario | Observed behavior |
 | --- | --- |
-| Worker killed during a 24-document batch | All 24 distinct documents recovered in 95.41 seconds. The origin saw one retry. |
-| Redis process paused | On the final build, readiness returned HTTP 503 after 1.01 seconds while liveness stayed HTTP 200. Readiness returned HTTP 200 after Redis resumed. A fixture scrape then succeeded. |
+| Worker killed during a 24-document batch | All 24 distinct documents recovered in 95.28 seconds. The origin saw one retry. |
+| Redis process paused | Readiness returned HTTP 503 after 1.01 seconds while liveness stayed HTTP 200. Readiness returned HTTP 200 after Redis resumed. A fixture scrape then succeeded. |
 | One worker, configured team limit 5 | Five simultaneous origin requests. |
 | Two workers, configured team limit 5 | Five simultaneous origin requests on the final build, down from ten in the previous run. All 28 expected documents returned in both replica configurations. |
 
-The replica and readiness tests used one Redis instance. Replicated Redis failover, longer soaks, scanned-document OCR, and model accuracy require separate validation.
+The replica and readiness tests used one Redis instance. Replicated Redis failover, production-length soaks, broad OCR quality and model accuracy require separate validation.
 
 ## Reproduce
 
@@ -54,7 +59,7 @@ python scripts/parity/hardening.py \
   --rust http://127.0.0.1:13092 \
   --pdf scripts/parity/fx/parse-text.pdf \
   --multipage-pdf scripts/parity/fx/parse-multipage.pdf \
-  --soak-seconds 60 \
+  --soak-seconds 120 \
   --output results.json
 ```
 
@@ -73,4 +78,4 @@ python scripts/parity/live_corpus.py \
   --output live-sources.json
 ```
 
-The [final recorded results](benchmarks/cloudflare-2026-12-17-final.json) contain the per-case outcomes, release binary hashes, upstream image digests, and failure exercises. The [previous run](benchmarks/cloudflare-2026-12-17.json) records the behavior before the Redis and worker fixes. Regenerate the README figure from the final JSON with `python scripts/audit/render_benchmark.py` and Matplotlib.
+The [18 December recorded results](benchmarks/cloudflare-2026-12-18-final.json) contain the per-case outcomes, release binary hashes, upstream image digests, and failure exercises. The [17 December release run](benchmarks/cloudflare-2026-12-17-final.json) and [initial comparison](benchmarks/cloudflare-2026-12-17.json) provide earlier baselines. Regenerate the README figure with `python scripts/audit/render_benchmark.py` and Matplotlib.

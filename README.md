@@ -2,13 +2,13 @@
 
 **A self-hosted Rust port of Firecrawl for web scraping, crawling, and document extraction.** RustCrawl uses a v2 HTTP API, Redis-backed jobs, and Chromium rendering. [Upstream Firecrawl](https://github.com/firecrawl/firecrawl)
 
-[Quickstart](#quickstart) · [Benchmarks](docs/BENCHMARKS.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
+[Quickstart](#quickstart) · [Benchmarks](docs/BENCHMARKS.md) · [Evaluation protocol](docs/EVALUATION.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
 
 ## Performance
 
-[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.75 seconds for upstream and 1.78 seconds for RustCrawl. A 48-document crawl took 14.81 seconds for upstream and 2.00 seconds for RustCrawl.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
+[![Paired Firecrawl benchmark. At 48 concurrent clients, p95 latency was 5.35 seconds for upstream and 1.71 seconds for RustCrawl. A 48-document crawl took 15.07 seconds for upstream and 2.06 seconds for RustCrawl.](docs/assets/benchmark.png)](docs/BENCHMARKS.md)
 
-Both stacks passed **144/144** checks at 48 concurrent requests, **28/29** strict scrape cases, and **5/5** live source checks. Both returned every expected document in the batch and crawl tests. The historical API replay recorded **47/74** normalized matches. The 17 December 2026 comparison used a private four-vCPU Linux runner, the same fixture origin, and each stack’s own queue and browser configuration. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
+Both stacks passed **144/144** checks at 48 concurrent requests, **28/29** strict scrape cases, and **5/5** live-source checks. During a two-minute mixed soak, RustCrawl delivered **30.94 valid responses/s** and pinned self-hosted Firecrawl delivered **15.80 valid responses/s**. The API compatibility replay recorded **47/74** normalized matches. The 18 December comparison used one private four-vCPU Linux runner. [Exact measurements, reproduction, and limits](docs/BENCHMARKS.md)
 
 ## Quickstart
 
