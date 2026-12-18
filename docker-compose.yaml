@@ -157,7 +157,9 @@ services:
       playwright-service:
         condition: service_started
     ports:
-      - "${PORT:-3002}:${INTERNAL_PORT:-3002}"
+      - target: ${INTERNAL_PORT:-3002}
+        published: "${PORT:-3002}"
+        host_ip: ${API_PUBLISH_HOST:-127.0.0.1}
     command: ["/usr/local/bin/firecrawl-api"]
     # Resource limits for Docker Compose (not Swarm)
     # Increase if you have more CPU cores/RAM available

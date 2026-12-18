@@ -2,7 +2,7 @@
 
 **A self-hosted Rust port of Firecrawl for web scraping, crawling, and document extraction.** RustCrawl uses a v2 HTTP API, Redis-backed jobs, and Chromium rendering. [Upstream Firecrawl](https://github.com/firecrawl/firecrawl)
 
-[Quickstart](#quickstart) · [Benchmarks](docs/BENCHMARKS.md) · [Evaluation protocol](docs/EVALUATION.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
+[Quickstart](#quickstart) · [Review guide](docs/REVIEW.md) · [Benchmarks](docs/BENCHMARKS.md) · [Port coverage](docs/PORTING.md) · [Configuration](docs/CONFIGURATION.md) · [License](LICENSE)
 
 ## Performance
 
@@ -31,7 +31,7 @@ curl --fail-with-body http://127.0.0.1:3002/v2/scrape \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
 
-This starts the API on port 3002, a Redis-backed worker, a Chromium sidecar, and the bundled RustXNG metasearch service for `/v2/search`. The example assumes a trusted development network. If you set `TEST_API_KEY` in `.env`, include `Authorization: Bearer <your key>` in each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
+This publishes the API on `127.0.0.1:3002` and starts a Redis-backed worker, a Chromium sidecar, and the bundled RustXNG search service. Check `/health/readiness` to verify the API can reach Redis. Set `API_PUBLISH_HOST` to an explicit address for clients on other machines. If you set `TEST_API_KEY` in `.env`, send `Authorization: Bearer <your key>` with each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
 
 ## What runs in Rust
 

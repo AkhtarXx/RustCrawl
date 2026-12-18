@@ -20,6 +20,7 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | -------- | ------- | ------- |
 | `PORT` | `3002` | HTTP listen port (compose publishes it on the host) |
 | `HOST` | `localhost` (compose: `0.0.0.0`) | Bind address |
+| `API_PUBLISH_HOST` | `127.0.0.1` | Host interface for the API port published by Compose. Set an explicit address for clients on other machines. |
 | `REDIS_URL` | unset | Redis for BullMQ queues, crawl state |
 | `REDIS_RATE_LIMIT_URL` | unset | Checked by the admin health route; nothing is rate limited, as in self-hosted upstream |
 | `PLAYWRIGHT_MICROSERVICE_URL` | unset | Browser service endpoint (compose: `http://playwright-service:3000/scrape`) |

@@ -72,7 +72,7 @@ jobs:
         run: |
           docker tag firecrawl-rs:ci firecrawl-rs:local
           docker tag firecrawl-rs-browser:ci firecrawl-rs-browser:local
-          docker compose -p rustcrawl-ci config --quiet
+          docker compose -p rustcrawl-ci config --format json | python -c 'import json,sys; ports=json.load(sys.stdin)["services"]["api"]["ports"]; assert ports[0]["host_ip"] == "127.0.0.1"'
           docker compose -p rustcrawl-ci build rustxng
           docker compose -p rustcrawl-ci up -d --no-build --wait --wait-timeout 120
           curl --retry 30 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:13092/health/readiness
