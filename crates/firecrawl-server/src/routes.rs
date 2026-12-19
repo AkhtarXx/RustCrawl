@@ -46,7 +46,7 @@ pub fn build_router(state: AppState) -> Router {
     .route("/e2e-test", get(c::e2e_test_controller))
     .route("/is-production", get(c::is_production_controller))
     // The original serves liveness and readiness at /health/liveness and
-    // /health/readiness also checks the queue's Redis connection.
+    // /health/readiness also checks that the queue's Redis accepts writes.
     .route("/health", get(c::health_controller))
     .route("/health/liveness", get(c::health_controller))
     .route("/health/readiness", get(c::readiness_controller))

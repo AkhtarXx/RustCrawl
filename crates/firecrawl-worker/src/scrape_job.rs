@@ -729,23 +729,8 @@ async fn finish_scrape_job(
       }
     }
 
-    // --- bookkeeping + page webhook -------------------------------------------
-    if let Err(err) = state
-      .store
-      .add_crawl_job_done(&crawl_id, job_id, true)
-      .await
-    {
-      // The scrape itself succeeded; a bookkeeping failure must not route it
-      // through the failure path. The crawl sweeper repairs the missing
-      // completion marker from BullMQ's stored document.
-      tracing::error!(
-        ?err,
-        ?crawl_id,
-        job_id,
-        "Failed to mark successful crawl job as done"
-      );
-    }
-
+    // Page webhooks describe the scrape. The worker records crawl completion
+    // separately once BullMQ has stored the result.
     let team_id = stored
       .get("team_id")
       .and_then(Value::as_str)

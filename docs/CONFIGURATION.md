@@ -87,7 +87,7 @@ file next to `docker-compose.yaml`.
 
 ## Health checks and worker replicas
 
-Use `GET /health/liveness` to check that the API can respond. Use `GET /health/readiness` to check the same API and its queue connection. Readiness returns HTTP 503 when Redis fails its one-second probe.
+Use `GET /health/liveness` to check that the API can respond. `GET /health/readiness` sends a write to the queue's Redis with a one-second deadline. Readiness returns HTTP 503 when Redis is unreachable, read-only, or cannot write the `bull:firecrawl:readiness` key. The key expires after five seconds. A replicated deployment should point `REDIS_URL` at a stable endpoint that routes to the writable primary.
 
 Workers in one deployment should use the same Redis database and `MAX_CONCURRENT_JOBS` value. Every replica must run a release that uses Redis leases to participate in the same team limit. The limit applies to queued scrape jobs handled by those workers.
 

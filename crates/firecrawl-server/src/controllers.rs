@@ -550,7 +550,19 @@ pub async fn scrape_controller(
 /// rides as the plain string. Shared with the WebSocket status stream
 /// (`crate::ws`).
 pub(crate) async fn job_json(state: &AppState, job_id: &str) -> Option<Value> {
-  let job = state.queue.scrape_queue().get_job(job_id).await.ok()??;
+  read_job_json(state, job_id).await.ok().flatten()
+}
+
+async fn read_job_json(state: &AppState, job_id: &str) -> Result<Option<Value>, ApiError> {
+  let Some(job) = state
+    .queue
+    .scrape_queue()
+    .get_job(job_id)
+    .await
+    .map_err(|error| queue_error(error.into()))?
+  else {
+    return Ok(None);
+  };
   // An empty stored returnvalue is Node BullMQ's `null`: jobs that have not
   // finished (or failed) carry no return value at all.
   let returnvalue = if job.returnvalue().is_empty() {
@@ -558,14 +570,14 @@ pub(crate) async fn job_json(state: &AppState, job_id: &str) -> Option<Value> {
   } else {
     serde_json::from_str::<Value>(job.returnvalue()).unwrap_or_else(|_| json!(job.returnvalue()))
   };
-  Some(json!({
+  Ok(Some(json!({
     "id": job.id(),
     "name": job.name(),
     "data": job.data().clone(),
     "returnvalue": returnvalue,
     "failedReason": job.failed_reason(),
     "finishedOn": job.finished_on(),
-  }))
+  })))
 }
 
 /// `extractDocument` from `controllers/v2/crawl-status.ts`: the stored
@@ -1320,7 +1332,7 @@ pub(crate) async fn assemble_crawl_status(
   let mut iterated: u64 = 0;
   let mut bytes: usize = 0;
   for job_id in &done_ids {
-    let document = match job_json(state, job_id).await {
+    let document = match read_job_json(state, job_id).await? {
       Some(job) => extract_document(job.get("returnvalue")),
       None => None,
     };
@@ -2330,10 +2342,10 @@ pub async fn health_controller() -> Json<Value> {
   Json(json!({ "status": "ok" }))
 }
 
-/// Readiness also requires a responsive connection to the queue's Redis.
+/// Readiness requires a writable connection to the queue's Redis.
 pub async fn readiness_controller(State(state): State<Arc<AppState>>) -> Response {
   if matches!(
-    tokio::time::timeout(Duration::from_secs(1), state.store.ping()).await,
+    tokio::time::timeout(Duration::from_secs(1), state.store.check_writable()).await,
     Ok(Ok(()))
   ) {
     health_controller().await.into_response()

@@ -375,6 +375,20 @@ impl CrawlStore {
     self.exec(&mut redis::cmd("PING")).await
   }
 
+  /// Verify write access to the same Redis used for queue and crawl state.
+  /// The shared probe key expires without a follow-up command.
+  pub async fn check_writable(&self) -> Result<(), QueueError> {
+    self
+      .exec(
+        redis::cmd("SET")
+          .arg("bull:firecrawl:readiness")
+          .arg("1")
+          .arg("EX")
+          .arg(5),
+      )
+      .await
+  }
+
   /// Runs a command once, propagating failures (the original's
   /// non-retried pipelines report the first error and throw).
   async fn exec<T: redis::FromRedisValue>(&self, cmd: &mut redis::Cmd) -> Result<T, QueueError> {

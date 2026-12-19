@@ -28,7 +28,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use bullmq::worker::CancellationToken;
+use bullmq::worker::{CancellationToken, WorkerEvent};
 use bullmq::{Job, Worker};
 use serde_json::{Value, json};
 
@@ -241,6 +241,25 @@ pub(crate) fn dispatch(
   })
 }
 
+async fn record_scrape_completion(state: &WorkerState, job_id: &str) -> Result<(), WorkerError> {
+  let Some(job) = state.queue.scrape_queue().get_job(job_id).await? else {
+    return Ok(());
+  };
+  if let Some(crawl_id) = job
+    .data()
+    .get("crawl_id")
+    .or_else(|| job.data().get("crawlId"))
+    .and_then(Value::as_str)
+  {
+    state
+      .store
+      .add_crawl_job_done(crawl_id, job_id, true)
+      .await
+      .map_err(queue_error)?;
+  }
+  Ok(())
+}
+
 /// Runs the scrape-queue and crawl-queue workers until a shutdown signal
 /// arrives. The original's worker processes every queue its harness starts;
 /// the scrape queue carries member scrapes and sitemap fetches, and the crawl
@@ -279,20 +298,44 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
     Arc::new(move |job: Job, _token: CancellationToken| dispatch(Arc::clone(&state), job))
   };
 
-  let worker = Worker::with_options(SCRAPE_QUEUE_NAME, processor.clone(), options.clone()).await?;
+  let worker =
+    Arc::new(Worker::with_options(SCRAPE_QUEUE_NAME, processor.clone(), options.clone()).await?);
   tracing::info!(
     queue = SCRAPE_QUEUE_NAME,
     concurrency,
     "🐂 Worker started, waiting for jobs"
   );
 
-  let crawl_worker = Worker::with_options(CRAWL_QUEUE_NAME, processor, options).await?;
+  let crawl_worker = Arc::new(Worker::with_options(CRAWL_QUEUE_NAME, processor, options).await?);
   tracing::info!(
     queue = CRAWL_QUEUE_NAME,
     concurrency,
     "🐂 Crawl worker started, waiting for jobs"
   );
 
+  let events = tokio::spawn({
+    let state = Arc::clone(&state);
+    let worker = Arc::clone(&worker);
+    let crawl_worker = Arc::clone(&crawl_worker);
+    async move {
+      loop {
+        tokio::select! {
+          Some(event) = worker.next_event() => {
+            // BullMQ emits Completed after storing the return value. The
+            // sweeper can repair the crawl marker if this write fails.
+            if let WorkerEvent::Completed { job_id, result } = event
+              && result.get("metadata").is_some()
+              && let Err(error) = record_scrape_completion(&state, &job_id).await
+            {
+              tracing::warn!(%job_id, %error, "Failed to record committed crawl result");
+            }
+          }
+          Some(_) = crawl_worker.next_event() => {}
+          else => break,
+        }
+      }
+    }
+  });
   let sweeper = tokio::spawn(crawl_logic::run_crawl_sweeper(Arc::clone(&state)));
   let health = tokio::spawn(health::serve(Arc::clone(&state)));
 
@@ -300,8 +343,11 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
   tracing::info!("Shutdown signal received, closing workers");
   sweeper.abort();
   health.abort();
-  worker.close(SHUTDOWN_GRACE_MS).await?;
-  crawl_worker.close(SHUTDOWN_GRACE_MS).await?;
+  let scrape_closed = worker.close(SHUTDOWN_GRACE_MS).await;
+  let crawl_closed = crawl_worker.close(SHUTDOWN_GRACE_MS).await;
+  events.abort();
+  scrape_closed?;
+  crawl_closed?;
   firecrawl_scrape::shutdown_browser().await;
   tracing::info!("Workers closed");
   Ok(())
