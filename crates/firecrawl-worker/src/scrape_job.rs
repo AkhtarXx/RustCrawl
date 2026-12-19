@@ -349,7 +349,6 @@ pub(crate) async fn process_scrape_job(
   // Cloned out so `input` can move into the wrapped body while the trace
   // context reference lives in the wrapper future.
   let trace_context = input.trace_context.clone();
-  let crawl_id = input.crawl_id.clone();
   let zero_data_retention = input.zero_data_retention;
   let outcome = Box::pin(firecrawl_telemetry::with_zero_data_retention(
     zero_data_retention,
@@ -365,22 +364,6 @@ pub(crate) async fn process_scrape_job(
   .await;
   if matches!(outcome, Err(bullmq::Error::Delayed)) {
     return outcome;
-  }
-  // However the job failed, its crawl must not wait for it. This repeats what
-  // `handle_scrape_failure` does and covers errors that never reach it.
-  if outcome.is_err()
-    && let Some(crawl_id) = crawl_id.as_deref()
-    && let Err(err) = state
-      .store
-      .add_crawl_job_done(crawl_id, job_id, false)
-      .await
-  {
-    tracing::error!(
-      ?err,
-      crawl_id,
-      job_id,
-      "Failed to declare failed crawl job as done"
-    );
   }
   let status = if outcome.is_ok() { "success" } else { "failed" };
   firecrawl_telemetry::record_job_duration(&mode, status, started.elapsed().as_secs_f64());
@@ -936,18 +919,6 @@ pub(crate) async fn handle_scrape_failure(
       record_robots_blocked(state, &crawl_id, std::slice::from_ref(url)).await;
     }
     if let Err(err) = state
-      .store
-      .add_crawl_job_done(&crawl_id, job_id, false)
-      .await
-    {
-      tracing::error!(
-        ?err,
-        ?crawl_id,
-        job_id,
-        "Failed to declare failed crawl job as done"
-      );
-    }
-    if let Err(err) = state
       .redis
       .visited_unique_remove(&crawl_id, &normalized)
       .await
@@ -957,9 +928,6 @@ pub(crate) async fn handle_scrape_failure(
         ?crawl_id,
         "Failed to unmark visited URL after failure"
       );
-    }
-    if let Err(err) = state.redis.jobs_qualified_remove(&crawl_id, job_id).await {
-      tracing::warn!(?err, ?crawl_id, "Failed to remove job from qualified set");
     }
 
     // "at this point we don't have a document, send a minimal payload to let

@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use bullmq::options::{QueueOptions, RedisConnectionOptions};
 use bullmq::queue::BulkJob;
-use bullmq::types::{KeepJobs, RemoveOnFinish};
+use bullmq::types::{BackoffStrategy, KeepJobs, RemoveOnFinish};
 use bullmq::{JobOptions, Queue};
 use firecrawl_types::Config;
 use uuid::Uuid;
 
 use crate::error::QueueError;
-use crate::job::ScrapeJobData;
+use crate::job::{JobMode, ScrapeJobData};
 use crate::priority::DEFAULT_JOB_PRIORITY;
 
 /// The scrape queue: every `single_urls` job — standalone scrapes, crawl
@@ -112,7 +112,7 @@ fn resolved_priority(explicit: Option<i32>, data: &ScrapeJobData) -> u32 {
 /// Queue-level defaults ported from the BullMQ-era `queue-service.ts`:
 /// finished/failed jobs are swept after their retention age. The original
 /// performs no queue-level retries (the scrape waterfall retries inside the
-/// job), so attempts stay at 1.
+/// job), so the default stays at one attempt.
 fn default_job_options(retention_seconds: u64) -> JobOptions {
   let keep = KeepJobs {
     age: Some(retention_seconds),
@@ -126,6 +126,15 @@ fn default_job_options(retention_seconds: u64) -> JobOptions {
     ..JobOptions::default()
   }
 }
+
+fn is_crawl_member(data: &ScrapeJobData) -> bool {
+  data.mode == JobMode::SingleUrls && data.crawl_id.is_some()
+}
+
+// Preserve terminal scrape failures while giving transient worker errors
+// time to recover after a Redis promotion or connection interruption.
+const CRAWL_MEMBER_ATTEMPTS: u32 = 3;
+const CRAWL_MEMBER_BACKOFF_MS: u64 = 2_000;
 
 /// Builds the Redis connection options every queue (and the worker's
 /// BullMQ workers) share, from the process configuration.
@@ -199,11 +208,18 @@ impl QueueService {
     job_id: String,
     priority: Option<i32>,
   ) -> Result<String, QueueError> {
-    let job = queue
+    let builder = queue
       .add(data.job_name().as_str(), data)
       .job_id(job_id)
-      .priority(resolved_priority(priority, data))
-      .await?;
+      .priority(resolved_priority(priority, data));
+    let builder = if is_crawl_member(data) {
+      builder
+        .attempts(CRAWL_MEMBER_ATTEMPTS)
+        .backoff(BackoffStrategy::Exponential(CRAWL_MEMBER_BACKOFF_MS))
+    } else {
+      builder
+    };
+    let job = builder.await?;
     Ok(job.id().to_string())
   }
 
@@ -253,9 +269,16 @@ impl QueueService {
     let bulk: Vec<BulkJob> = jobs
       .iter()
       .map(|job| {
-        BulkJob::new(job.data.job_name().as_str(), &job.data)
+        let builder = BulkJob::new(job.data.job_name().as_str(), &job.data)
           .job_id(job.job_id.clone())
-          .priority(resolved_priority(job.priority, &job.data))
+          .priority(resolved_priority(job.priority, &job.data));
+        if is_crawl_member(&job.data) {
+          builder
+            .attempts(CRAWL_MEMBER_ATTEMPTS)
+            .backoff(BackoffStrategy::Exponential(CRAWL_MEMBER_BACKOFF_MS))
+        } else {
+          builder
+        }
       })
       .collect();
     let added = queue.add_bulk(bulk).await?;

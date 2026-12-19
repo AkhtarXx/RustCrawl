@@ -28,6 +28,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use bullmq::types::JobState;
 use bullmq::worker::{CancellationToken, WorkerEvent};
 use bullmq::{Job, Worker};
 use serde_json::{Value, json};
@@ -241,19 +242,33 @@ pub(crate) fn dispatch(
   })
 }
 
-async fn record_scrape_completion(state: &WorkerState, job_id: &str) -> Result<(), WorkerError> {
+async fn record_scrape_terminal(
+  state: &WorkerState,
+  job_id: &str,
+  success: bool,
+) -> Result<(), WorkerError> {
   let Some(job) = state.queue.scrape_queue().get_job(job_id).await? else {
     return Ok(());
   };
+  if !matches!(job.name(), "scrape" | "batch_scrape" | "single_urls") {
+    return Ok(());
+  }
   if let Some(crawl_id) = job
     .data()
     .get("crawl_id")
     .or_else(|| job.data().get("crawlId"))
     .and_then(Value::as_str)
   {
+    if !success {
+      // BullMQ emits Failed for transient attempts as well as final failures.
+      if state.queue.scrape_queue().get_job_state(job_id).await? != JobState::Failed {
+        return Ok(());
+      }
+      state.redis.jobs_qualified_remove(crawl_id, job_id).await?;
+    }
     state
       .store
-      .add_crawl_job_done(crawl_id, job_id, true)
+      .add_crawl_job_done(crawl_id, job_id, success)
       .await
       .map_err(queue_error)?;
   }
@@ -323,11 +338,13 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
           Some(event) = worker.next_event() => {
             // BullMQ emits Completed after storing the return value. The
             // sweeper can repair the crawl marker if this write fails.
-            if let WorkerEvent::Completed { job_id, result } = event
-              && result.get("metadata").is_some()
-              && let Err(error) = record_scrape_completion(&state, &job_id).await
-            {
-              tracing::warn!(%job_id, %error, "Failed to record committed crawl result");
+            let (job_id, success) = match event {
+              WorkerEvent::Completed { job_id, result } if result.get("metadata").is_some() => (job_id, true),
+              WorkerEvent::Failed { job_id, .. } => (job_id, false),
+              _ => continue,
+            };
+            if let Err(error) = record_scrape_terminal(&state, &job_id, success).await {
+              tracing::warn!(%job_id, %error, "Failed to record terminal crawl result");
             }
           }
           Some(_) = crawl_worker.next_event() => {}
