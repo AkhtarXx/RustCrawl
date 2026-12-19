@@ -1,0 +1,4033 @@
+{
+  "40000": {
+    "rust": {
+      "summary": {
+        "total": 100000,
+        "valid": 100000,
+        "wall_seconds": 16.375,
+        "valid_per_second": 6106.85,
+        "peak_logical_clients_sum": 68676,
+        "start_spread_ms": 43.06,
+        "valid_p99_range_ms": [
+          5533,
+          9322
+        ],
+        "outcomes": {
+          "valid": 100000
+        },
+        "layers": {
+          "api": 100000
+        },
+        "error_codes": {},
+        "by_workload": {
+          "html": {
+            "valid": 64000
+          },
+          "slow": {
+            "valid": 15000
+          },
+          "table": {
+            "valid": 20000
+          },
+          "large": {
+            "valid": 1000
+          },
+          "search": {},
+          "browser": {}
+        },
+        "ready_after": 10,
+        "configured_dispatch_cap": 40000,
+        "requests_with_headers_written": 100000,
+        "measured_sent_pending_peak": 35999,
+        "sent_pending_peak_upper_bound": 36004,
+        "sum_of_individual_sent_pending_peaks": 38113,
+        "all_attempt_p99_range_ms": [
+          5533,
+          9322
+        ],
+        "valid_dispatch_p99_range_ms": [
+          5495,
+          7906
+        ],
+        "edge_challenges": 0,
+        "prewarm_statuses": {
+          "200": 630
+        }
+      },
+      "drivers": [
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 0,
+          "started_unix": 1797654399.0646403,
+          "seconds": 16.332,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7336,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3993,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5666,
+            "p95_ms": 6948,
+            "p99_ms": 7389
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7848,
+            "p95_ms": 9134,
+            "p99_ms": 9322
+          },
+          "latency_valid": {
+            "p50_ms": 7848,
+            "p95_ms": 9134,
+            "p99_ms": 9322
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 1,
+          "started_unix": 1797654399.0215793,
+          "seconds": 13.709,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 6703,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3751,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4508,
+            "p95_ms": 6397,
+            "p99_ms": 6973
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 5941,
+            "p95_ms": 7034,
+            "p99_ms": 7199
+          },
+          "latency_valid": {
+            "p50_ms": 5941,
+            "p95_ms": 7034,
+            "p99_ms": 7199
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 2,
+          "started_unix": 1797654399.064168,
+          "seconds": 16.153,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7253,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3770,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5343,
+            "p95_ms": 7429,
+            "p99_ms": 7906
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7810,
+            "p95_ms": 8851,
+            "p99_ms": 9026
+          },
+          "latency_valid": {
+            "p50_ms": 7810,
+            "p95_ms": 8851,
+            "p99_ms": 9026
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 3,
+          "started_unix": 1797654399.0415082,
+          "seconds": 15.405,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7001,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3749,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4990,
+            "p95_ms": 6835,
+            "p99_ms": 7405
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7262,
+            "p95_ms": 8273,
+            "p99_ms": 8445
+          },
+          "latency_valid": {
+            "p50_ms": 7262,
+            "p95_ms": 8273,
+            "p99_ms": 8445
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 4,
+          "started_unix": 1797654399.0636375,
+          "seconds": 12.079,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 5602,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3702,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 3719,
+            "p95_ms": 5258,
+            "p99_ms": 5495
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 4366,
+            "p95_ms": 5290,
+            "p99_ms": 5533
+          },
+          "latency_valid": {
+            "p50_ms": 4366,
+            "p95_ms": 5290,
+            "p99_ms": 5533
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 5,
+          "started_unix": 1797654399.0263004,
+          "seconds": 15.577,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7164,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3746,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5155,
+            "p95_ms": 6849,
+            "p99_ms": 7233
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7401,
+            "p95_ms": 8381,
+            "p99_ms": 8569
+          },
+          "latency_valid": {
+            "p50_ms": 7401,
+            "p95_ms": 8381,
+            "p99_ms": 8569
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 6,
+          "started_unix": 1797654399.0634735,
+          "seconds": 15.315,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 6910,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3880,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5013,
+            "p95_ms": 6889,
+            "p99_ms": 7295
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7298,
+            "p95_ms": 8295,
+            "p99_ms": 8516
+          },
+          "latency_valid": {
+            "p50_ms": 7298,
+            "p95_ms": 8295,
+            "p99_ms": 8516
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 7,
+          "started_unix": 1797654399.0602775,
+          "seconds": 13.3,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 6477,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3798,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4251,
+            "p95_ms": 6091,
+            "p99_ms": 6586
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 5514,
+            "p95_ms": 6598,
+            "p99_ms": 6739
+          },
+          "latency_valid": {
+            "p50_ms": 5514,
+            "p95_ms": 6598,
+            "p99_ms": 6739
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 8,
+          "started_unix": 1797654399.0639696,
+          "seconds": 16.082,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7136,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3769,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5302,
+            "p95_ms": 7284,
+            "p99_ms": 7850
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7788,
+            "p95_ms": 8926,
+            "p99_ms": 9099
+          },
+          "latency_valid": {
+            "p50_ms": 7788,
+            "p95_ms": 8926,
+            "p99_ms": 9099
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-rust",
+          "replica": 9,
+          "started_unix": 1797654399.0637255,
+          "seconds": 15.698,
+          "total": 10000,
+          "valid": 10000,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7094,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 3955,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 10000
+          },
+          "layers": {
+            "api": 10000
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5147,
+            "p95_ms": 6749,
+            "p99_ms": 7344
+          },
+          "error_codes": {},
+          "by_workload": {
+            "html": {
+              "valid": 6400
+            },
+            "slow": {
+              "valid": 1500
+            },
+            "table": {
+              "valid": 2000
+            },
+            "large": {
+              "valid": 100
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7513,
+            "p95_ms": 8516,
+            "p99_ms": 8741
+          },
+          "latency_valid": {
+            "p50_ms": 7513,
+            "p95_ms": 8516,
+            "p99_ms": 8741
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        }
+      ]
+    },
+    "original": {
+      "summary": {
+        "total": 100000,
+        "valid": 58542,
+        "wall_seconds": 34.444,
+        "valid_per_second": 1699.65,
+        "peak_logical_clients_sum": 83428,
+        "start_spread_ms": 32.2,
+        "valid_p99_range_ms": [
+          17804,
+          28307
+        ],
+        "outcomes": {
+          "valid": 58542,
+          "http_502": 41458
+        },
+        "layers": {
+          "api": 58542,
+          "container-ingress": 41458
+        },
+        "error_codes": {
+          "http_502": 41458
+        },
+        "by_workload": {
+          "html": {
+            "valid": 37427,
+            "http_502": 26573
+          },
+          "slow": {
+            "valid": 8751,
+            "http_502": 6249
+          },
+          "table": {
+            "valid": 11784,
+            "http_502": 8216
+          },
+          "large": {
+            "valid": 580,
+            "http_502": 420
+          },
+          "search": {},
+          "browser": {}
+        },
+        "ready_after": 10,
+        "configured_dispatch_cap": 40000,
+        "requests_with_headers_written": 100000,
+        "measured_sent_pending_peak": 40000,
+        "sent_pending_peak_upper_bound": 40002,
+        "sum_of_individual_sent_pending_peaks": 40000,
+        "all_attempt_p99_range_ms": [
+          17179,
+          26813
+        ],
+        "valid_dispatch_p99_range_ms": [
+          14263,
+          26712
+        ],
+        "edge_challenges": 0,
+        "prewarm_statuses": {
+          "200": 630
+        }
+      },
+      "drivers": [
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 0,
+          "started_unix": 1797654505.6513736,
+          "seconds": 31.972,
+          "total": 10000,
+          "valid": 6372,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8482,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 6372,
+            "http_502": 3628
+          },
+          "layers": {
+            "api": 6372,
+            "container-ingress": 3628
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4189,
+            "p95_ms": 11316,
+            "p99_ms": 14263
+          },
+          "error_codes": {
+            "http_502": 3628
+          },
+          "by_workload": {
+            "html": {
+              "valid": 4103,
+              "http_502": 2297
+            },
+            "slow": {
+              "valid": 935,
+              "http_502": 565
+            },
+            "table": {
+              "valid": 1272,
+              "http_502": 728
+            },
+            "large": {
+              "valid": 62,
+              "http_502": 38
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 9709,
+            "p95_ms": 14019,
+            "p99_ms": 19279
+          },
+          "latency_valid": {
+            "p50_ms": 9340,
+            "p95_ms": 14245,
+            "p99_ms": 18236
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 1,
+          "started_unix": 1797654505.651467,
+          "seconds": 29.287,
+          "total": 10000,
+          "valid": 5443,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7826,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5443,
+            "http_502": 4557
+          },
+          "layers": {
+            "api": 5443,
+            "container-ingress": 4557
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4619,
+            "p95_ms": 10550,
+            "p99_ms": 18719
+          },
+          "error_codes": {
+            "http_502": 4557
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3472,
+              "http_502": 2928
+            },
+            "slow": {
+              "valid": 792,
+              "http_502": 708
+            },
+            "table": {
+              "valid": 1120,
+              "http_502": 880
+            },
+            "large": {
+              "valid": 59,
+              "http_502": 41
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7686,
+            "p95_ms": 12287,
+            "p99_ms": 18465
+          },
+          "latency_valid": {
+            "p50_ms": 7324,
+            "p95_ms": 12719,
+            "p99_ms": 18728
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 2,
+          "started_unix": 1797654505.6510997,
+          "seconds": 33.758,
+          "total": 10000,
+          "valid": 6354,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8457,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 6354,
+            "http_502": 3646
+          },
+          "layers": {
+            "api": 6354,
+            "container-ingress": 3646
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4919,
+            "p95_ms": 12408,
+            "p99_ms": 26712
+          },
+          "error_codes": {
+            "http_502": 3646
+          },
+          "by_workload": {
+            "html": {
+              "valid": 4041,
+              "http_502": 2359
+            },
+            "slow": {
+              "valid": 960,
+              "http_502": 540
+            },
+            "table": {
+              "valid": 1291,
+              "http_502": 709
+            },
+            "large": {
+              "valid": 62,
+              "http_502": 38
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 9618,
+            "p95_ms": 17044,
+            "p99_ms": 26673
+          },
+          "latency_valid": {
+            "p50_ms": 9596,
+            "p95_ms": 16458,
+            "p99_ms": 28307
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 3,
+          "started_unix": 1797654505.6518638,
+          "seconds": 34.394,
+          "total": 10000,
+          "valid": 6190,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 9027,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 6190,
+            "http_502": 3810
+          },
+          "layers": {
+            "api": 6190,
+            "container-ingress": 3810
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5483,
+            "p95_ms": 12775,
+            "p99_ms": 14659
+          },
+          "error_codes": {
+            "http_502": 3810
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3947,
+              "http_502": 2453
+            },
+            "slow": {
+              "valid": 945,
+              "http_502": 555
+            },
+            "table": {
+              "valid": 1239,
+              "http_502": 761
+            },
+            "large": {
+              "valid": 59,
+              "http_502": 41
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 11180,
+            "p95_ms": 16144,
+            "p99_ms": 20541
+          },
+          "latency_valid": {
+            "p50_ms": 11245,
+            "p95_ms": 16495,
+            "p99_ms": 20023
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 4,
+          "started_unix": 1797654505.6517851,
+          "seconds": 29.271,
+          "total": 10000,
+          "valid": 5607,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7737,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5607,
+            "http_502": 4393
+          },
+          "layers": {
+            "api": 5607,
+            "container-ingress": 4393
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 4660,
+            "p95_ms": 10399,
+            "p99_ms": 18436
+          },
+          "error_codes": {
+            "http_502": 4393
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3535,
+              "http_502": 2865
+            },
+            "slow": {
+              "valid": 840,
+              "http_502": 660
+            },
+            "table": {
+              "valid": 1169,
+              "http_502": 831
+            },
+            "large": {
+              "valid": 63,
+              "http_502": 37
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 7362,
+            "p95_ms": 12777,
+            "p99_ms": 18702
+          },
+          "latency_valid": {
+            "p50_ms": 7080,
+            "p95_ms": 12941,
+            "p99_ms": 18458
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 5,
+          "started_unix": 1797654505.6509798,
+          "seconds": 31.392,
+          "total": 10000,
+          "valid": 5691,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8818,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5691,
+            "http_502": 4309
+          },
+          "layers": {
+            "api": 5691,
+            "container-ingress": 4309
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5466,
+            "p95_ms": 10883,
+            "p99_ms": 14868
+          },
+          "error_codes": {
+            "http_502": 4309
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3643,
+              "http_502": 2757
+            },
+            "slow": {
+              "valid": 852,
+              "http_502": 648
+            },
+            "table": {
+              "valid": 1144,
+              "http_502": 856
+            },
+            "large": {
+              "valid": 52,
+              "http_502": 48
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 9177,
+            "p95_ms": 14903,
+            "p99_ms": 19820
+          },
+          "latency_valid": {
+            "p50_ms": 8984,
+            "p95_ms": 14761,
+            "p99_ms": 19031
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 6,
+          "started_unix": 1797654505.6511855,
+          "seconds": 34.412,
+          "total": 10000,
+          "valid": 5739,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8336,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5739,
+            "http_502": 4261
+          },
+          "layers": {
+            "api": 5739,
+            "container-ingress": 4261
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5539,
+            "p95_ms": 11825,
+            "p99_ms": 20447
+          },
+          "error_codes": {
+            "http_502": 4261
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3672,
+              "http_502": 2728
+            },
+            "slow": {
+              "valid": 851,
+              "http_502": 649
+            },
+            "table": {
+              "valid": 1160,
+              "http_502": 840
+            },
+            "large": {
+              "valid": 56,
+              "http_502": 44
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 9507,
+            "p95_ms": 16264,
+            "p99_ms": 21302
+          },
+          "latency_valid": {
+            "p50_ms": 9418,
+            "p95_ms": 16325,
+            "p99_ms": 20844
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 7,
+          "started_unix": 1797654505.6467512,
+          "seconds": 30.322,
+          "total": 10000,
+          "valid": 5395,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 7908,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5395,
+            "http_502": 4605
+          },
+          "layers": {
+            "api": 5395,
+            "container-ingress": 4605
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 3714,
+            "p95_ms": 10216,
+            "p99_ms": 17534
+          },
+          "error_codes": {
+            "http_502": 4605
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3491,
+              "http_502": 2909
+            },
+            "slow": {
+              "valid": 801,
+              "http_502": 699
+            },
+            "table": {
+              "valid": 1055,
+              "http_502": 945
+            },
+            "large": {
+              "valid": 48,
+              "http_502": 52
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 8102,
+            "p95_ms": 11847,
+            "p99_ms": 17179
+          },
+          "latency_valid": {
+            "p50_ms": 7137,
+            "p95_ms": 12643,
+            "p99_ms": 17804
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 8,
+          "started_unix": 1797654505.6196647,
+          "seconds": 34.424,
+          "total": 10000,
+          "valid": 5953,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8413,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5953,
+            "http_502": 4047
+          },
+          "layers": {
+            "api": 5953,
+            "container-ingress": 4047
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5364,
+            "p95_ms": 11837,
+            "p99_ms": 18068
+          },
+          "error_codes": {
+            "http_502": 4047
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3790,
+              "http_502": 2610
+            },
+            "slow": {
+              "valid": 902,
+              "http_502": 598
+            },
+            "table": {
+              "valid": 1204,
+              "http_502": 796
+            },
+            "large": {
+              "valid": 57,
+              "http_502": 43
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 10028,
+            "p95_ms": 16586,
+            "p99_ms": 26813
+          },
+          "latency_valid": {
+            "p50_ms": 10175,
+            "p95_ms": 16301,
+            "p99_ms": 20815
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-4000-paced-original",
+          "replica": 9,
+          "started_unix": 1797654505.6515281,
+          "seconds": 32.32,
+          "total": 10000,
+          "valid": 5798,
+          "configured_clients": 10000,
+          "peak_inflight_clients": 8424,
+          "peak_active_dispatches": 4000,
+          "dispatch_cap": 4000,
+          "scheduled_arrivals_per_second": 1250,
+          "http2_requests_headers_written": 10000,
+          "peak_http2_sent_pending": 4000,
+          "prewarm_statuses": {
+            "200": 63
+          },
+          "outcomes": {
+            "valid": 5798,
+            "http_502": 4202
+          },
+          "layers": {
+            "api": 5798,
+            "container-ingress": 4202
+          },
+          "http_protocol": {
+            "HTTP/2": 10000
+          },
+          "connection_limit": 63,
+          "http2_session_pools": 63,
+          "max_attempts_per_http2_pool": 159,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 5325,
+            "p95_ms": 11153,
+            "p99_ms": 15766
+          },
+          "error_codes": {
+            "http_502": 4202
+          },
+          "by_workload": {
+            "html": {
+              "valid": 3733,
+              "http_502": 2667
+            },
+            "slow": {
+              "valid": 873,
+              "http_502": 627
+            },
+            "table": {
+              "valid": 1130,
+              "http_502": 870
+            },
+            "large": {
+              "valid": 62,
+              "http_502": 38
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 9455,
+            "p95_ms": 14765,
+            "p99_ms": 19660
+          },
+          "latency_valid": {
+            "p50_ms": 8987,
+            "p95_ms": 15035,
+            "p99_ms": 18854
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6
+          },
+          "readiness_after": 200
+        }
+      ]
+    }
+  },
+  "100000": {
+    "rust": {
+      "summary": {
+        "total": 200000,
+        "valid": 15680,
+        "wall_seconds": 57.391,
+        "valid_per_second": 273.22,
+        "peak_logical_clients_sum": 191588,
+        "start_spread_ms": 47.86,
+        "valid_p99_range_ms": [
+          10314,
+          11356
+        ],
+        "outcomes": {
+          "valid": 15680,
+          "http_403": 142,
+          "http_502": 142,
+          "transport_error": 184036
+        },
+        "layers": {
+          "api": 15680,
+          "edge": 142,
+          "container-ingress": 142
+        },
+        "error_codes": {
+          "http_403": 142,
+          "http_502": 142,
+          "WriteError": 183647,
+          "ReadError": 7,
+          "WriteTimeout": 382
+        },
+        "by_workload": {
+          "html": {
+            "valid": 10704,
+            "http_403": 93,
+            "http_502": 81,
+            "transport_error": 117122
+          },
+          "slow": {
+            "valid": 1585,
+            "http_403": 26,
+            "http_502": 26,
+            "transport_error": 28363
+          },
+          "table": {
+            "valid": 3391,
+            "http_403": 23,
+            "http_502": 34,
+            "transport_error": 36552
+          },
+          "large": {
+            "transport_error": 1999,
+            "http_502": 1
+          },
+          "search": {},
+          "browser": {}
+        },
+        "ready_after": 10,
+        "configured_dispatch_cap": 100000,
+        "requests_with_headers_written": 110286,
+        "measured_sent_pending_peak": 99036,
+        "sent_pending_peak_upper_bound": 99037,
+        "sum_of_individual_sent_pending_peaks": 99487,
+        "all_attempt_p99_range_ms": [
+          13264,
+          51816
+        ],
+        "valid_dispatch_p99_range_ms": [
+          10279,
+          11318
+        ],
+        "edge_challenges": 142,
+        "prewarm_statuses": {
+          "200": 1488,
+          "403": 82
+        }
+      },
+      "drivers": [
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 0,
+          "started_unix": 1797654770.9864376,
+          "seconds": 22.56,
+          "total": 20000,
+          "valid": 1056,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19552,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10616,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 128,
+            "403": 29
+          },
+          "outcomes": {
+            "valid": 1056,
+            "http_403": 40,
+            "http_502": 142,
+            "transport_error": 18762
+          },
+          "layers": {
+            "api": 1056,
+            "edge": 40,
+            "container-ingress": 142
+          },
+          "http_protocol": {
+            "HTTP/2": 1238
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18762
+            },
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 40
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9854,
+            "p95_ms": 10978,
+            "p99_ms": 11185
+          },
+          "error_codes": {
+            "http_403": 40,
+            "http_502": 142,
+            "WriteError": 18762
+          },
+          "by_workload": {
+            "html": {
+              "valid": 759,
+              "http_403": 25,
+              "http_502": 81,
+              "transport_error": 11935
+            },
+            "slow": {
+              "valid": 56,
+              "http_403": 6,
+              "http_502": 26,
+              "transport_error": 2912
+            },
+            "table": {
+              "valid": 241,
+              "http_403": 9,
+              "http_502": 34,
+              "transport_error": 3716
+            },
+            "large": {
+              "transport_error": 199,
+              "http_502": 1
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 13382,
+            "p95_ms": 16080,
+            "p99_ms": 16667
+          },
+          "latency_valid": {
+            "p50_ms": 9911,
+            "p95_ms": 11044,
+            "p99_ms": 11238
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 1,
+          "started_unix": 1797654770.9861317,
+          "seconds": 19.723,
+          "total": 20000,
+          "valid": 2728,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 18349,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 11725,
+          "peak_http2_sent_pending": 9814,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 2728,
+            "transport_error": 17272
+          },
+          "layers": {
+            "api": 2728
+          },
+          "http_protocol": {
+            "HTTP/2": 2728
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 17270,
+              "ReadError": 2
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 8954,
+            "p95_ms": 9653,
+            "p99_ms": 10467
+          },
+          "error_codes": {
+            "WriteError": 17270,
+            "ReadError": 2
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1780,
+              "transport_error": 11020
+            },
+            "slow": {
+              "valid": 387,
+              "transport_error": 2613
+            },
+            "table": {
+              "valid": 561,
+              "transport_error": 3439
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 10182,
+            "p95_ms": 12473,
+            "p99_ms": 13264
+          },
+          "latency_valid": {
+            "p50_ms": 9030,
+            "p95_ms": 9706,
+            "p99_ms": 10507
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 2,
+          "started_unix": 1797654770.9872942,
+          "seconds": 22.179,
+          "total": 20000,
+          "valid": 1205,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19461,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10754,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "403": 35,
+            "200": 122
+          },
+          "outcomes": {
+            "valid": 1205,
+            "http_403": 30,
+            "transport_error": 18765
+          },
+          "layers": {
+            "api": 1205,
+            "edge": 30
+          },
+          "http_protocol": {
+            "HTTP/2": 1235
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18765
+            },
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 30
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9637,
+            "p95_ms": 10940,
+            "p99_ms": 11089
+          },
+          "error_codes": {
+            "http_403": 30,
+            "WriteError": 18765
+          },
+          "by_workload": {
+            "html": {
+              "valid": 848,
+              "http_403": 20,
+              "transport_error": 11932
+            },
+            "slow": {
+              "valid": 78,
+              "http_403": 8,
+              "transport_error": 2914
+            },
+            "table": {
+              "valid": 279,
+              "http_403": 2,
+              "transport_error": 3719
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 12940,
+            "p95_ms": 15899,
+            "p99_ms": 17239
+          },
+          "latency_valid": {
+            "p50_ms": 9720,
+            "p95_ms": 10981,
+            "p99_ms": 11103
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 3,
+          "started_unix": 1797654770.9452224,
+          "seconds": 22.355,
+          "total": 20000,
+          "valid": 1238,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19429,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10699,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 1238,
+            "transport_error": 18762
+          },
+          "layers": {
+            "api": 1238
+          },
+          "http_protocol": {
+            "HTTP/2": 1238
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18762
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9713,
+            "p95_ms": 10860,
+            "p99_ms": 11318
+          },
+          "error_codes": {
+            "WriteError": 18762
+          },
+          "by_workload": {
+            "html": {
+              "valid": 903,
+              "transport_error": 11897
+            },
+            "slow": {
+              "valid": 59,
+              "transport_error": 2941
+            },
+            "table": {
+              "valid": 276,
+              "transport_error": 3724
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 13144,
+            "p95_ms": 16193,
+            "p99_ms": 17463
+          },
+          "latency_valid": {
+            "p50_ms": 9775,
+            "p95_ms": 10903,
+            "p99_ms": 11356
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 4,
+          "started_unix": 1797654770.939434,
+          "seconds": 19.65,
+          "total": 20000,
+          "valid": 1988,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 18752,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 11555,
+          "peak_http2_sent_pending": 9853,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 1988,
+            "transport_error": 18012
+          },
+          "layers": {
+            "api": 1988
+          },
+          "http_protocol": {
+            "HTTP/2": 1988
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18012
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 8478,
+            "p95_ms": 9864,
+            "p99_ms": 10490
+          },
+          "error_codes": {
+            "WriteError": 18012
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1290,
+              "transport_error": 11510
+            },
+            "slow": {
+              "valid": 295,
+              "transport_error": 2705
+            },
+            "table": {
+              "valid": 403,
+              "transport_error": 3597
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 10590,
+            "p95_ms": 14020,
+            "p99_ms": 14562
+          },
+          "latency_valid": {
+            "p50_ms": 8531,
+            "p95_ms": 9950,
+            "p99_ms": 10544
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 5,
+          "started_unix": 1797654770.986079,
+          "seconds": 21.195,
+          "total": 20000,
+          "valid": 1529,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 18975,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 11258,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 1529,
+            "transport_error": 18471
+          },
+          "layers": {
+            "api": 1529
+          },
+          "http_protocol": {
+            "HTTP/2": 1529
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18470,
+              "ReadError": 1
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 8816,
+            "p95_ms": 10318,
+            "p99_ms": 10467
+          },
+          "error_codes": {
+            "WriteError": 18470,
+            "ReadError": 1
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1011,
+              "transport_error": 11789
+            },
+            "slow": {
+              "valid": 183,
+              "transport_error": 2817
+            },
+            "table": {
+              "valid": 335,
+              "transport_error": 3665
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 12265,
+            "p95_ms": 14151,
+            "p99_ms": 14889
+          },
+          "latency_valid": {
+            "p50_ms": 8891,
+            "p95_ms": 10393,
+            "p99_ms": 10515
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 6,
+          "started_unix": 1797654770.9866214,
+          "seconds": 22.619,
+          "total": 20000,
+          "valid": 1303,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19464,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10692,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 1303,
+            "transport_error": 18697
+          },
+          "layers": {
+            "api": 1303
+          },
+          "http_protocol": {
+            "HTTP/2": 1303
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18697
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9712,
+            "p95_ms": 10706,
+            "p99_ms": 11071
+          },
+          "error_codes": {
+            "WriteError": 18697
+          },
+          "by_workload": {
+            "html": {
+              "valid": 944,
+              "transport_error": 11856
+            },
+            "slow": {
+              "valid": 49,
+              "transport_error": 2951
+            },
+            "table": {
+              "valid": 310,
+              "transport_error": 3690
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 13231,
+            "p95_ms": 14856,
+            "p99_ms": 15811
+          },
+          "latency_valid": {
+            "p50_ms": 9790,
+            "p95_ms": 10766,
+            "p99_ms": 11107
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3,
+            "502": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 7,
+          "started_unix": 1797654770.946267,
+          "seconds": 19.897,
+          "total": 20000,
+          "valid": 2294,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 18449,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 11638,
+          "peak_http2_sent_pending": 9844,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 2294,
+            "transport_error": 17706
+          },
+          "layers": {
+            "api": 2294
+          },
+          "http_protocol": {
+            "HTTP/2": 2294
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 17706
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 8678,
+            "p95_ms": 9648,
+            "p99_ms": 10279
+          },
+          "error_codes": {
+            "WriteError": 17706
+          },
+          "by_workload": {
+            "html": {
+              "valid": 1496,
+              "transport_error": 11304
+            },
+            "slow": {
+              "valid": 338,
+              "transport_error": 2662
+            },
+            "table": {
+              "valid": 460,
+              "transport_error": 3540
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 10528,
+            "p95_ms": 12886,
+            "p99_ms": 13961
+          },
+          "latency_valid": {
+            "p50_ms": 8715,
+            "p95_ms": 9727,
+            "p99_ms": 10314
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 8,
+          "started_unix": 1797654770.9861236,
+          "seconds": 57.344,
+          "total": 20000,
+          "valid": 938,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19858,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10472,
+          "peak_http2_sent_pending": 9976,
+          "prewarm_statuses": {
+            "403": 18,
+            "200": 139
+          },
+          "outcomes": {
+            "valid": 938,
+            "http_403": 72,
+            "transport_error": 18990
+          },
+          "layers": {
+            "api": 938,
+            "edge": 72
+          },
+          "http_protocol": {
+            "HTTP/2": 1010
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18608,
+              "WriteTimeout": 382
+            },
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 72
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:32:52 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 10509,
+            "p95_ms": 11043,
+            "p99_ms": 11164
+          },
+          "error_codes": {
+            "http_403": 72,
+            "WriteError": 18608,
+            "WriteTimeout": 382
+          },
+          "by_workload": {
+            "html": {
+              "valid": 685,
+              "http_403": 48,
+              "transport_error": 12067
+            },
+            "slow": {
+              "valid": 39,
+              "http_403": 12,
+              "transport_error": 2949
+            },
+            "table": {
+              "valid": 214,
+              "http_403": 12,
+              "transport_error": 3774
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 13503,
+            "p95_ms": 15818,
+            "p99_ms": 51816
+          },
+          "latency_valid": {
+            "p50_ms": 10573,
+            "p95_ms": 11093,
+            "p99_ms": 11177
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 11
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-rust",
+          "replica": 9,
+          "started_unix": 1797654770.9735303,
+          "seconds": 22.63,
+          "total": 20000,
+          "valid": 1401,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19299,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 10877,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 1401,
+            "transport_error": 18599
+          },
+          "layers": {
+            "api": 1401
+          },
+          "http_protocol": {
+            "HTTP/2": 1401
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {
+              "WriteError": 18595,
+              "ReadError": 4
+            },
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": [
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              },
+              {
+                "signature": "WriteError",
+                "message": ""
+              }
+            ]
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9503,
+            "p95_ms": 10862,
+            "p99_ms": 11174
+          },
+          "error_codes": {
+            "WriteError": 18595,
+            "ReadError": 4
+          },
+          "by_workload": {
+            "html": {
+              "valid": 988,
+              "transport_error": 11812
+            },
+            "slow": {
+              "valid": 101,
+              "transport_error": 2899
+            },
+            "table": {
+              "valid": 312,
+              "transport_error": 3688
+            },
+            "large": {
+              "transport_error": 200
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 13208,
+            "p95_ms": 15000,
+            "p99_ms": 16147
+          },
+          "latency_valid": {
+            "p50_ms": 9575,
+            "p95_ms": 10883,
+            "p99_ms": 11268
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5
+          },
+          "readiness_after": 200
+        }
+      ]
+    },
+    "original": {
+      "summary": {
+        "total": 200000,
+        "valid": 86255,
+        "wall_seconds": 46.09,
+        "valid_per_second": 1871.43,
+        "peak_logical_clients_sum": 193801,
+        "start_spread_ms": 45.35,
+        "valid_p99_range_ms": [
+          24746,
+          37018
+        ],
+        "outcomes": {
+          "valid": 86255,
+          "http_500": 691,
+          "http_502": 108170,
+          "http_403": 4884
+        },
+        "layers": {
+          "api": 86255,
+          "edge": 5575,
+          "container-ingress": 108170
+        },
+        "error_codes": {
+          "http_500": 691,
+          "http_502": 108170,
+          "http_403": 4884
+        },
+        "by_workload": {
+          "html": {
+            "valid": 55016,
+            "http_502": 69410,
+            "http_500": 421,
+            "http_403": 3153
+          },
+          "slow": {
+            "valid": 13072,
+            "http_500": 115,
+            "http_502": 16089,
+            "http_403": 724
+          },
+          "table": {
+            "valid": 17305,
+            "http_502": 21593,
+            "http_500": 148,
+            "http_403": 954
+          },
+          "large": {
+            "valid": 862,
+            "http_502": 1078,
+            "http_500": 7,
+            "http_403": 53
+          },
+          "search": {},
+          "browser": {}
+        },
+        "ready_after": 10,
+        "configured_dispatch_cap": 100000,
+        "requests_with_headers_written": 200000,
+        "measured_sent_pending_peak": 99688,
+        "sent_pending_peak_upper_bound": 99689,
+        "sum_of_individual_sent_pending_peaks": 99833,
+        "all_attempt_p99_range_ms": [
+          23552,
+          33062
+        ],
+        "valid_dispatch_p99_range_ms": [
+          23292,
+          29398
+        ],
+        "edge_challenges": 4884,
+        "prewarm_statuses": {
+          "200": 1570
+        }
+      },
+      "drivers": [
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 0,
+          "started_unix": 1797654633.0200667,
+          "seconds": 35.725,
+          "total": 20000,
+          "valid": 9038,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19394,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 9038,
+            "http_500": 145,
+            "http_502": 9738,
+            "http_403": 1079
+          },
+          "layers": {
+            "api": 9038,
+            "edge": 1224,
+            "container-ingress": 9738
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 1079
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 14410,
+            "p95_ms": 25933,
+            "p99_ms": 28738
+          },
+          "error_codes": {
+            "http_500": 145,
+            "http_502": 9738,
+            "http_403": 1079
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5779,
+              "http_502": 6257,
+              "http_500": 73,
+              "http_403": 691
+            },
+            "slow": {
+              "valid": 1358,
+              "http_500": 30,
+              "http_502": 1454,
+              "http_403": 158
+            },
+            "table": {
+              "valid": 1809,
+              "http_502": 1934,
+              "http_500": 40,
+              "http_403": 217
+            },
+            "large": {
+              "valid": 92,
+              "http_502": 93,
+              "http_500": 2,
+              "http_403": 13
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 23921,
+            "p95_ms": 27216,
+            "p99_ms": 28368
+          },
+          "latency_valid": {
+            "p50_ms": 24174,
+            "p95_ms": 27556,
+            "p99_ms": 29109
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4,
+            "0": 2
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 1,
+          "started_unix": 1797654633.065419,
+          "seconds": 40.112,
+          "total": 20000,
+          "valid": 8531,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 17675,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8531,
+            "http_502": 10923,
+            "http_500": 546
+          },
+          "layers": {
+            "api": 8531,
+            "container-ingress": 10923,
+            "edge": 546
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 9891,
+            "p95_ms": 21366,
+            "p99_ms": 26685
+          },
+          "error_codes": {
+            "http_502": 10923,
+            "http_500": 546
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5452,
+              "http_502": 7000,
+              "http_500": 348
+            },
+            "slow": {
+              "valid": 1260,
+              "http_502": 1655,
+              "http_500": 85
+            },
+            "table": {
+              "valid": 1737,
+              "http_502": 2155,
+              "http_500": 108
+            },
+            "large": {
+              "valid": 82,
+              "http_502": 113,
+              "http_500": 5
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 17441,
+            "p95_ms": 21322,
+            "p99_ms": 24189
+          },
+          "latency_valid": {
+            "p50_ms": 17993,
+            "p95_ms": 21831,
+            "p99_ms": 27977
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "0": 1,
+            "502": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 2,
+          "started_unix": 1797654633.0608413,
+          "seconds": 44.088,
+          "total": 20000,
+          "valid": 9451,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19926,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 9451,
+            "http_502": 8404,
+            "http_403": 2145
+          },
+          "layers": {
+            "api": 9451,
+            "container-ingress": 8404,
+            "edge": 2145
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 2145
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 15818,
+            "p95_ms": 27524,
+            "p99_ms": 28578
+          },
+          "error_codes": {
+            "http_502": 8404,
+            "http_403": 2145
+          },
+          "by_workload": {
+            "html": {
+              "valid": 6031,
+              "http_502": 5388,
+              "http_403": 1381
+            },
+            "slow": {
+              "valid": 1443,
+              "http_502": 1235,
+              "http_403": 322
+            },
+            "table": {
+              "valid": 1882,
+              "http_502": 1696,
+              "http_403": 422
+            },
+            "large": {
+              "http_502": 85,
+              "http_403": 20,
+              "valid": 95
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 25900,
+            "p95_ms": 28703,
+            "p99_ms": 30265
+          },
+          "latency_valid": {
+            "p50_ms": 26790,
+            "p95_ms": 29250,
+            "p99_ms": 31758
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4,
+            "502": 1,
+            "0": 2
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 3,
+          "started_unix": 1797654633.0650685,
+          "seconds": 43.851,
+          "total": 20000,
+          "valid": 8439,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19678,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8439,
+            "http_502": 11561
+          },
+          "layers": {
+            "api": 8439,
+            "container-ingress": 11561
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 13403,
+            "p95_ms": 24093,
+            "p99_ms": 26203
+          },
+          "error_codes": {
+            "http_502": 11561
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5452,
+              "http_502": 7348
+            },
+            "slow": {
+              "valid": 1244,
+              "http_502": 1756
+            },
+            "table": {
+              "valid": 1659,
+              "http_502": 2341
+            },
+            "large": {
+              "http_502": 116,
+              "valid": 84
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 21751,
+            "p95_ms": 24607,
+            "p99_ms": 27143
+          },
+          "latency_valid": {
+            "p50_ms": 22332,
+            "p95_ms": 25727,
+            "p99_ms": 28023
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 5,
+            "502": 1,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 4,
+          "started_unix": 1797654633.020191,
+          "seconds": 39.644,
+          "total": 20000,
+          "valid": 8863,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 18846,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 9836,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8863,
+            "http_502": 11137
+          },
+          "layers": {
+            "api": 8863,
+            "container-ingress": 11137
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 11414,
+            "p95_ms": 20918,
+            "p99_ms": 23292
+          },
+          "error_codes": {
+            "http_502": 11137
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5575,
+              "http_502": 7225
+            },
+            "slow": {
+              "valid": 1382,
+              "http_502": 1618
+            },
+            "table": {
+              "valid": 1820,
+              "http_502": 2180
+            },
+            "large": {
+              "http_502": 114,
+              "valid": 86
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 17521,
+            "p95_ms": 21037,
+            "p99_ms": 23800
+          },
+          "latency_valid": {
+            "p50_ms": 17897,
+            "p95_ms": 21502,
+            "p99_ms": 24746
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4,
+            "502": 1,
+            "0": 2
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 5,
+          "started_unix": 1797654633.062928,
+          "seconds": 42.11,
+          "total": 20000,
+          "valid": 8307,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19566,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8307,
+            "http_502": 11693
+          },
+          "layers": {
+            "api": 8307,
+            "container-ingress": 11693
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 11933,
+            "p95_ms": 21817,
+            "p99_ms": 23497
+          },
+          "error_codes": {
+            "http_502": 11693
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5272,
+              "http_502": 7528
+            },
+            "slow": {
+              "valid": 1276,
+              "http_502": 1724
+            },
+            "table": {
+              "valid": 1679,
+              "http_502": 2321
+            },
+            "large": {
+              "http_502": 120,
+              "valid": 80
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 19033,
+            "p95_ms": 22072,
+            "p99_ms": 23552
+          },
+          "latency_valid": {
+            "p50_ms": 19714,
+            "p95_ms": 22297,
+            "p99_ms": 25380
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "502": 2
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 6,
+          "started_unix": 1797654633.0253766,
+          "seconds": 46.085,
+          "total": 20000,
+          "valid": 7826,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19709,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 7826,
+            "http_502": 12174
+          },
+          "layers": {
+            "api": 7826,
+            "container-ingress": 12174
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 13980,
+            "p95_ms": 26686,
+            "p99_ms": 27977
+          },
+          "error_codes": {
+            "http_502": 12174
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5009,
+              "http_502": 7791
+            },
+            "slow": {
+              "valid": 1162,
+              "http_502": 1838
+            },
+            "table": {
+              "valid": 1571,
+              "http_502": 2429
+            },
+            "large": {
+              "http_502": 116,
+              "valid": 84
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 22728,
+            "p95_ms": 25515,
+            "p99_ms": 27821
+          },
+          "latency_valid": {
+            "p50_ms": 23204,
+            "p95_ms": 26992,
+            "p99_ms": 31902
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 3,
+            "502": 1,
+            "0": 3
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 7,
+          "started_unix": 1797654633.0653837,
+          "seconds": 41.081,
+          "total": 20000,
+          "valid": 8824,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19396,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 9997,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8824,
+            "http_502": 11176
+          },
+          "layers": {
+            "api": 8824,
+            "container-ingress": 11176
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 11597,
+            "p95_ms": 21548,
+            "p99_ms": 24453
+          },
+          "error_codes": {
+            "http_502": 11176
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5683,
+              "http_502": 7117
+            },
+            "slow": {
+              "valid": 1343,
+              "http_502": 1657
+            },
+            "table": {
+              "valid": 1709,
+              "http_502": 2291
+            },
+            "large": {
+              "http_502": 111,
+              "valid": 89
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 18612,
+            "p95_ms": 21765,
+            "p99_ms": 24024
+          },
+          "latency_valid": {
+            "p50_ms": 18941,
+            "p95_ms": 21952,
+            "p99_ms": 26083
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "502": 1,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 8,
+          "started_unix": 1797654633.043114,
+          "seconds": 45.632,
+          "total": 20000,
+          "valid": 8567,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19957,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8567,
+            "http_502": 9773,
+            "http_403": 1660
+          },
+          "layers": {
+            "api": 8567,
+            "container-ingress": 9773,
+            "edge": 1660
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {
+              "{\"code\": null, \"mitigation\": \"challenge\", \"title\": \"Just a moment...\", \"type\": \"text/html\"}": 1660
+            },
+            "denial_samples": [
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              },
+              {
+                "code": null,
+                "mitigation": "challenge",
+                "type": "text/html",
+                "title": "Just a moment...",
+                "server": "cloudflare",
+                "datetime": "Sat, 19 Dec 2026 04:30:46 GMT",
+                "worker_marker": null,
+                "error_type": null,
+                "retry_after": null
+              }
+            ],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 13972,
+            "p95_ms": 26373,
+            "p99_ms": 29398
+          },
+          "error_codes": {
+            "http_502": 9773,
+            "http_403": 1660
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5416,
+              "http_502": 6303,
+              "http_403": 1081
+            },
+            "slow": {
+              "valid": 1311,
+              "http_502": 1445,
+              "http_403": 244
+            },
+            "table": {
+              "valid": 1756,
+              "http_502": 1929,
+              "http_403": 315
+            },
+            "large": {
+              "http_502": 96,
+              "http_403": 20,
+              "valid": 84
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 24150,
+            "p95_ms": 27230,
+            "p99_ms": 33062
+          },
+          "latency_valid": {
+            "p50_ms": 24952,
+            "p95_ms": 27676,
+            "p99_ms": 37018
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 6,
+            "502": 1,
+            "0": 1
+          },
+          "readiness_after": 200
+        },
+        {
+          "complete": true,
+          "stage": "burst-step-10000-paced-original",
+          "replica": 9,
+          "started_unix": 1797654633.0245097,
+          "seconds": 45.426,
+          "total": 20000,
+          "valid": 8409,
+          "configured_clients": 20000,
+          "peak_inflight_clients": 19654,
+          "peak_active_dispatches": 10000,
+          "dispatch_cap": 10000,
+          "scheduled_arrivals_per_second": 2000,
+          "http2_requests_headers_written": 20000,
+          "peak_http2_sent_pending": 10000,
+          "prewarm_statuses": {
+            "200": 157
+          },
+          "outcomes": {
+            "valid": 8409,
+            "http_502": 11591
+          },
+          "layers": {
+            "api": 8409,
+            "container-ingress": 11591
+          },
+          "http_protocol": {
+            "HTTP/2": 20000
+          },
+          "connection_limit": 157,
+          "http2_session_pools": 157,
+          "max_attempts_per_http2_pool": 128,
+          "diagnostics": {
+            "protocol_signatures": {},
+            "denial_signatures": {},
+            "denial_samples": [],
+            "protocol_samples": []
+          },
+          "latency_dispatch_valid": {
+            "p50_ms": 13422,
+            "p95_ms": 24570,
+            "p99_ms": 26468
+          },
+          "error_codes": {
+            "http_502": 11591
+          },
+          "by_workload": {
+            "html": {
+              "valid": 5347,
+              "http_502": 7453
+            },
+            "slow": {
+              "valid": 1293,
+              "http_502": 1707
+            },
+            "table": {
+              "valid": 1683,
+              "http_502": 2317
+            },
+            "large": {
+              "http_502": 114,
+              "valid": 86
+            },
+            "search": {},
+            "browser": {}
+          },
+          "latency_all": {
+            "p50_ms": 21881,
+            "p95_ms": 24793,
+            "p99_ms": 27296
+          },
+          "latency_valid": {
+            "p50_ms": 22561,
+            "p95_ms": 25288,
+            "p99_ms": 29253
+          },
+          "readiness_before": 200,
+          "readiness_during": {
+            "200": 4,
+            "0": 3
+          },
+          "readiness_after": 200
+        }
+      ]
+    }
+  }
+}

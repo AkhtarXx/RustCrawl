@@ -1,0 +1,240 @@
+{
+  "run_date_utc": "2026-12-19",
+  "rust_commit": "4ad46caf01428e782db4f388de3feba6b4842bd6",
+  "rust_binary_profile": "dev, Windows x86_64",
+  "rust_binaries_sha256": {
+    "firecrawl-api": "745b501ff419612f496d7501cd4d8100c05bb158f6826e5d8f70dcf9d7188965",
+    "firecrawl-worker": "9622511a536b76a21246e692f22d35d1e1bd262e9fb143af841f228be5558216"
+  },
+  "redis_image": "redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2",
+  "proxy_image": "haproxy@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62",
+  "topology": {
+    "redis_primary": 1,
+    "redis_replica": 1,
+    "sentinels": 3,
+    "quorum": 2,
+    "sentinel_down_after_ms": 4000,
+    "endpoint": "HAProxy TCP health check selects the Redis primary",
+    "fault": "stop the active Redis primary during a batch with a replicated marker"
+  },
+  "readiness_probe": {
+    "ping_only": {
+      "ready_when_writable": 200,
+      "redis_ping": "PONG",
+      "redis_write": "READONLY You can't write against a read only replica.",
+      "replica_readiness": 200,
+      "replica_liveness": 200,
+      "ready_after_promotion": 200
+    },
+    "write_probe": {
+      "ready_when_writable": 200,
+      "redis_ping": "PONG",
+      "redis_write": "READONLY You can't write against a read only replica.",
+      "replica_readiness": 503,
+      "replica_liveness": 200,
+      "ready_after_promotion": 200
+    }
+  },
+  "intermediate_trials": {
+    "writable_probe_only": {
+      "before": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "readiness_during": 503,
+      "liveness_during": 200,
+      "ready_after_seconds": 7.469,
+      "ready_after": 200,
+      "promoted_role": "master",
+      "completed_preserved": {
+        "status": "completed",
+        "expected": 8,
+        "data": 7,
+        "content_verified": 7,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "new": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "inflight": {
+        "status": "completed",
+        "expected": 16,
+        "data": 15,
+        "content_verified": 15,
+        "duplicates": 0,
+        "origin_attempts": 16
+      }
+    },
+    "commit_before_completion_one_worker": {
+      "before": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "readiness_during": 503,
+      "liveness_during": 200,
+      "ready_after_seconds": 6.046,
+      "ready_after": 200,
+      "promoted_role": "master",
+      "completed_preserved": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "new": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "inflight": {
+        "status": "completed",
+        "expected": 16,
+        "data": 16,
+        "content_verified": 16,
+        "duplicates": 0,
+        "origin_attempts": 18
+      }
+    },
+    "commit_before_completion_two_workers": {
+      "worker_processes": 2,
+      "before": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "readiness_during": 503,
+      "liveness_during": 200,
+      "ready_after_seconds": 8.547,
+      "ready_after": 200,
+      "promoted_role": "master",
+      "completed_preserved": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "new": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "inflight": {
+        "status": "completed",
+        "expected": 16,
+        "data": 15,
+        "content_verified": 15,
+        "duplicates": 0,
+        "origin_attempts": 16
+      }
+    }
+  },
+  "final_two_worker_trials": [
+    {
+      "worker_processes": 2,
+      "before": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "readiness_during": 503,
+      "liveness_during": 200,
+      "ready_after_seconds": 6.578,
+      "ready_after": 200,
+      "promoted_role": "master",
+      "completed_preserved": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "new": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "inflight": {
+        "status": "completed",
+        "expected": 16,
+        "data": 16,
+        "content_verified": 16,
+        "duplicates": 0,
+        "origin_attempts": 18
+      }
+    },
+    {
+      "worker_processes": 2,
+      "before": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "readiness_during": 503,
+      "liveness_during": 200,
+      "ready_after_seconds": 29.14,
+      "ready_after": 200,
+      "promoted_role": "master",
+      "completed_preserved": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "new": {
+        "status": "completed",
+        "expected": 8,
+        "data": 8,
+        "content_verified": 8,
+        "duplicates": 0,
+        "origin_attempts": 8
+      },
+      "inflight": {
+        "status": "completed",
+        "expected": 16,
+        "data": 16,
+        "content_verified": 16,
+        "duplicates": 0,
+        "origin_attempts": 17
+      }
+    }
+  ]
+}

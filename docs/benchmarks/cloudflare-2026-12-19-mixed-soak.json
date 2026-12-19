@@ -1,0 +1,118 @@
+{
+  "rust_commit": "cf862a7795699dfb275c8dc0417439e116ebb957",
+  "rust_release_archive_sha256": "d861b2da41d53b770d86cd0553f1b7daf9eab112fcadd4fdc170aac36c85bfcb",
+  "original_commit": "182a014c39a5d240762404e0072726900a31ba31",
+  "original_image": "ghcr.io/firecrawl/firecrawl@sha256:dcebec7b3940e428a1223c74302ef3f599120eaa6d29164b341e301451b4e9e7",
+  "original_browser_image": "ghcr.io/firecrawl/playwright-service@sha256:b862474848d057db0c28d049576f0906706d16cac1ae390fa60ce49ee3e69c0e",
+  "run_date_utc": "2026-12-19",
+  "api_replicas": 2,
+  "independent_generators": 2,
+  "vcpu_per_vm": 4,
+  "dispatch_cap_per_stack": 64,
+  "admission_seconds": 1800,
+  "retry_count": 0,
+  "results": {
+    "rust": {
+      "started_unix": 1797655651.5644314,
+      "seconds": 1800.326,
+      "total": 2145333,
+      "valid": 2145333,
+      "configured_clients": 64,
+      "peak_inflight_clients": 64,
+      "latency_all": {
+        "p50_ms": 31,
+        "p95_ms": 207,
+        "p99_ms": 395
+      },
+      "latency_valid": {
+        "p50_ms": 31,
+        "p95_ms": 207,
+        "p99_ms": 395
+      },
+      "outcomes": {
+        "valid": 2145333
+      },
+      "error_codes": {},
+      "by_workload": {
+        "html": {
+          "valid": 1372992
+        },
+        "slow": {
+          "valid": 150178
+        },
+        "table": {
+          "valid": 429078
+        },
+        "large": {
+          "valid": 21453
+        },
+        "search": {
+          "valid": 128724
+        },
+        "browser": {
+          "valid": 42908
+        }
+      },
+      "http_protocol": {
+        "HttpVersion(major=1, minor=1)": 2145333
+      },
+      "readiness_before": 200,
+      "readiness_after": 200,
+      "readiness_during": {
+        "200": 357
+      },
+      "valid_per_second": 1191.64
+    },
+    "original": {
+      "started_unix": 1797655651.6089332,
+      "seconds": 1800.278,
+      "total": 440670,
+      "valid": 440670,
+      "configured_clients": 64,
+      "peak_inflight_clients": 64,
+      "latency_all": {
+        "p50_ms": 249,
+        "p95_ms": 447,
+        "p99_ms": 595
+      },
+      "latency_valid": {
+        "p50_ms": 249,
+        "p95_ms": 447,
+        "p99_ms": 595
+      },
+      "outcomes": {
+        "valid": 440670
+      },
+      "error_codes": {},
+      "by_workload": {
+        "html": {
+          "valid": 282018
+        },
+        "slow": {
+          "valid": 30849
+        },
+        "table": {
+          "valid": 88140
+        },
+        "large": {
+          "valid": 4407
+        },
+        "search": {
+          "valid": 26442
+        },
+        "browser": {
+          "valid": 8814
+        }
+      },
+      "http_protocol": {
+        "HttpVersion(major=1, minor=1)": 440670
+      },
+      "readiness_before": 200,
+      "readiness_after": 200,
+      "readiness_during": {
+        "200": 351
+      },
+      "valid_per_second": 244.78
+    }
+  }
+}

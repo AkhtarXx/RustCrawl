@@ -11,6 +11,7 @@ import zlib
 
 
 TIERS = (256, 512, 1000, 2000, 4000, 6000, 8000, 10000)
+PACED_TIERS = {4000: (10_000, 1250), 10000: (20_000, 2000)}
 
 
 def wire_peak(drivers):
@@ -42,13 +43,15 @@ def wire_peak(drivers):
     return observed, upper
 
 
-def summarize(data, cap):
+def summarize(data, cap, total_per_driver=10_000, arrival_rate=None):
     drivers = data["drivers"]
     if len(drivers) != 10 or len({row["generator"] for row in drivers}) != 10:
         raise ValueError("expected ten distinct generator VMs")
     for row in drivers:
-        if not row["complete"] or row["dispatch_cap"] != cap or row["total"] != 10_000:
+        if not row["complete"] or row["dispatch_cap"] != cap or row["total"] != total_per_driver:
             raise ValueError("incomplete or mismatched shard")
+        if row.get("scheduled_arrivals_per_second") != arrival_rate:
+            raise ValueError("unexpected offer rate")
         if sum(row["outcomes"].values()) != row["total"]:
             raise ValueError("an attempt has no outcome")
         if row["valid"] and set(row["http_protocol"]) != {"HTTP/2"}:
@@ -77,7 +80,7 @@ def summarize(data, cap):
         "edge_challenges": edge_challenges,
         "prewarm_statuses": dict(sum((Counter(row["prewarm_statuses"]) for row in drivers), Counter())),
     }
-    if observed > upper or upper > 100_000:
+    if observed > upper or upper > len(drivers) * total_per_driver:
         raise ValueError("impossible in-flight count")
     for row in drivers:
         row.pop("generator")
@@ -90,18 +93,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoints", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--paced", action="store_true", help="summarize the paired paced-arrival reruns")
     parser.add_argument("--wire-traces", type=Path, help="store the wire events in a separate gzip JSON file")
     args = parser.parse_args()
     results = {}
-    for cap in TIERS:
+    tiers = PACED_TIERS if args.paced else dict.fromkeys(TIERS, (10_000, None))
+    variant = "-paced" if args.paced else ""
+    for cap, (count, rate) in tiers.items():
         for stack in ("rust", "original"):
-            file = args.checkpoints / f"evidence-burst-step-{cap}-{stack}.json"
+            file = args.checkpoints / f"evidence-burst-step-{cap}{variant}-{stack}.json"
             if file.is_file():
                 results.setdefault(str(cap * 10), {})[stack] = summarize(
-                    json.loads(file.read_text(encoding="utf-8")), cap
+                    json.loads(file.read_text(encoding="utf-8")), cap, count, rate
                 )
     if args.wire_traces:
-        if len(results) != len(TIERS) or any(len(stacks) != 2 for stacks in results.values()):
+        if len(results) != len(tiers) or any(len(stacks) != 2 for stacks in results.values()):
             raise ValueError("publication requires all paired tiers")
         traces = {}
         for cap, stacks in results.items():

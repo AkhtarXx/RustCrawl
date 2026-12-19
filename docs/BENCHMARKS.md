@@ -36,6 +36,16 @@ The [capacity and overload report](LOAD-TEST.md) records bursts through 50,000 c
 
 The historical replay produced **47 normalized matches out of 74 cases**. Five cases returned different HTTP statuses. Eleven returned the same HTTP 400 status with different error wording. The remaining eleven differed in successful response bodies, including Markdown rendering, document HTML, duplicate robots metadata, and the time of the last successful scrape. The comparator normalizes volatile fields and formatting differences. Its match count measures API compatibility on those cases.
 
+On 19 December 2026, a fresh Linux release build of RustCrawl `4ad46ca` reproduced all 74 case classifications and HTTP statuses against pinned Firecrawl. Both passed 28 of 29 strict scrape cases, 24 of 24 browser checks, and 144 of 144 complex checks at 48 clients. The complex burst p95 was 1.63 s for RustCrawl and 4.79 s for Firecrawl. Both completed the 32-document batch, 48-document crawl, and 48-link sitemap checks. [Final-build replay and binary hashes](benchmarks/cloudflare-2026-12-19-candidate-replay.json) · [Earlier `cf862a7` replay](benchmarks/cloudflare-2026-12-19-correctness-recheck.json)
+
+| Case | Pinned Firecrawl | RustCrawl | Observed difference |
+| --- | ---: | ---: | --- |
+| Screenshot with the configured engines | 500 | 200 | RustCrawl returned an image from its Chromium path. |
+| Browser actions with the configured engines | 400 | 500 | Firecrawl returned `SCRAPE_ACTIONS_NOT_SUPPORTED`. RustCrawl returned `SCRAPE_ALL_ENGINES_FAILED`. |
+| Localhost connection-refused fixture | 200 | 400 | Firecrawl included an upstream error in the document. RustCrawl rejected the URL. |
+| `rawBase64` with Markdown | 200 | 400 | Firecrawl returned Markdown. RustCrawl rejects `rawBase64` combined with other formats. |
+| Unresolvable host fixture | 200 | 500 | Firecrawl represented the failure in the document. RustCrawl returned `SCRAPE_SITE_ERROR`. |
+
 ## Live source checks
 
 Both stacks passed **5/5** checks against public sources. The corpus checked JavaScript-rendered quotes, product names and prices, section headings in two long technical documents, and extraction from a 15-page multi-column paper. Both returned the expected markers and reported all 15 pages for the paper. Throughput and latency comparisons use the controlled fixture rather than public network timing. [Quotes to Scrape](https://quotes.toscrape.com/js/) · [Books to Scrape](https://books.toscrape.com/) · [Python PEP 8](https://peps.python.org/pep-0008/) · [PostgreSQL documentation](https://www.postgresql.org/docs/17/transaction-iso.html) · [Research PDF](https://arxiv.org/pdf/1706.03762)
@@ -59,7 +69,11 @@ The default workspace suite passed **715 tests**. External-tool and live integra
 | One worker, configured team limit 5 | Five simultaneous origin requests. |
 | Two workers, configured team limit 5 | Five simultaneous origin requests on the final build, down from ten in the previous run. All 28 expected documents returned in both replica configurations. |
 
-The replica and readiness tests used one Redis instance. Replicated Redis failover, production-length soaks, broad OCR quality and model accuracy require separate validation.
+The checks above used one Redis instance. A separate 19 December test stopped the primary in a two-node Redis deployment monitored by three Sentinels. RustCrawl used a stable HAProxy endpoint that routed to the writable primary. A read-only node still answered `PING`, so the original readiness probe returned HTTP 200. The write probe returned HTTP 503 and liveness stayed HTTP 200.
+
+The initial failover runs could return completed batches with missing documents. RustCrawl now records terminal crawl-member status after BullMQ persists the result, propagates Redis read errors during crawl status assembly, and retries transient crawl-member failures before marking them terminal. Both two-worker retests on `4ad46ca` preserved the eight documents completed before the outage, recovered all sixteen in flight, and completed eight new documents after promotion. No duplicate documents were returned. The origins saw two additional attempts in the first trial and one in the second. Readiness recovered in **6.58 s** and **29.14 s**. [Failover trials, binary hashes, and topology](benchmarks/local-2026-12-19-redis-failover.json)
+
+The tests covered a stable-primary endpoint and synchronized test data. Redis replication is asynchronous by default. Recovery time and how much data a failover can lose depend on the deployment. [Redis replication and failover behavior](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/)
 
 ## Reproduce
 

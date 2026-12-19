@@ -87,6 +87,35 @@ Both deployments fell short of 100,000 measured in flight. The highest measured 
 
 [Per-generator results and stage summaries](benchmarks/cloudflare-2026-12-18-staircase.json) · [Compressed HTTP/2 wire event traces](benchmarks/cloudflare-2026-12-18-staircase-wire.json.gz)
 
+### Paced HTTP/2 arrivals
+
+On 19 December 2026, the ten-replica test repeated two tiers with paced arrivals through the same authenticated ingress and the same pinned releases and fixture mix. Each deployment received 12,500 scheduled arrivals/s at the 40,000 dispatch cap and 20,000 scheduled arrivals/s at the 100,000 cap. Generators recorded requests pending after the HTTP/2 headers were written. The table lists RustCrawl first in each pair. p99 is the range across generators for all attempts, including client queue time and failures.
+
+| Dispatch cap | Offered per stack | Measured peak in flight | Valid responses | Valid responses/s | All-attempt p99 (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 40,000 | 100,000 | 35,999 / 40,000 | 100,000 / 58,542 | 6,106.85 / 1,699.65 | 5.53–9.32 / 17.18–26.81 |
+| 100,000 | 200,000 | 99,036 / 99,688 | 15,680 / 86,255 | 273.22 / 1,871.43 | 13.26–51.82 / 23.55–33.06 |
+
+The 40,000-cap run returned 41,458 container-ingress 502s for Firecrawl and zero failures for RustCrawl. The 100,000-cap run returned 184,036 client transport errors, 142 edge 403s, and 142 container-ingress 502s for RustCrawl. Firecrawl returned 108,170 container-ingress 502s, 4,884 edge 403s, and 691 edge 500s. Every paced-run 403 carried the Cloudflare challenge marker. All ten replicas of both deployments passed readiness afterward. Both fleets fell short of 100,000 measured in flight and lost most attempts at that tier. The largest fully valid RustCrawl peak was **35,999 in flight** under paced fixture traffic.
+
+[Per-generator paced results](benchmarks/cloudflare-2026-12-19-paced.json) · [Compressed HTTP/2 wire event traces](benchmarks/cloudflare-2026-12-19-paced-wire.json.gz)
+
+### 30-minute mixed soak
+
+On 19 December 2026, the same pinned builds ran simultaneously on two four-vCPU Cloudflare API VMs, with one dedicated generator per API. Each generator kept up to 64 clients active for 30 minutes and drained its outstanding requests afterward. The schedule covered 64% ordinary HTML, 7% delayed HTML, 20% tables, 1% large pages, 6% search against a controlled backend, and 2% Chromium-rendered pages. Both generators used zero retries and validated each response against the fixture's expected content.
+
+| Metric | RustCrawl | Pinned Firecrawl |
+| --- | ---: | ---: |
+| Valid responses | 2,145,333/2,145,333 | 440,670/440,670 |
+| Valid responses/s | 1,191.64 | 244.78 |
+| All-attempt p95 | 207 ms | 447 ms |
+| All-attempt p99 | 395 ms | 595 ms |
+| Verified Chromium responses | 42,908 | 8,814 |
+| Verified search responses | 128,724 | 26,442 |
+| Readiness probes during load | 357/357 HTTP 200 | 351/351 HTTP 200 |
+
+RustCrawl sustained **4.87×** the valid throughput in this mixed fixture workload. Both APIs returned HTTP 200 on readiness after draining. The measured capacity applies to the controlled origins and search backend used in this test. [Run settings, counts by workload, and latency](benchmarks/cloudflare-2026-12-19-mixed-soak.json)
+
 ### HTTP/2 failure analysis and retest
 
 The follow-up used the same pinned builds, ten API replicas, ten separate generator VMs, and controlled HTTP fixtures. A diagnostic run with one HTTP/2 client pool per generator returned 581 protocol errors for RustCrawl and 946 for Firecrawl. The drivers recorded `ConnectionTerminated` with error code `0` (`NO_ERROR`) and last stream ID `19999`, the 10,000th client stream. The generator treated these connection shutdowns as failures for requests still in progress. The earlier run stored exception classes only, so a per-error attribution for its original totals is unavailable. [HTTP/2 GOAWAY semantics](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
