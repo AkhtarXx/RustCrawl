@@ -4,6 +4,7 @@
 import argparse
 import base64
 from collections import Counter, defaultdict
+import gzip
 import json
 from pathlib import Path
 import zlib
@@ -53,6 +54,9 @@ def summarize(data, cap):
         if row["valid"] and set(row["http_protocol"]) != {"HTTP/2"}:
             raise ValueError("an unexpected transport protocol was used")
     observed, upper = wire_peak(drivers)
+    outcomes = sum((Counter(row["outcomes"]) for row in drivers), Counter())
+    if data["summary"]["outcomes"] != outcomes or data["summary"]["valid"] != outcomes["valid"]:
+        raise ValueError("stage totals do not match generator outcomes")
     p99_all = [row["latency_all"]["p99_ms"] for row in drivers]
     p99_sent = [row["latency_dispatch_valid"]["p99_ms"] for row in drivers if row["valid"]]
     edge_challenges = sum(
@@ -68,7 +72,7 @@ def summarize(data, cap):
         "measured_sent_pending_peak": observed,
         "sent_pending_peak_upper_bound": upper,
         "sum_of_individual_sent_pending_peaks": sum(row["peak_http2_sent_pending"] for row in drivers),
-        "all_response_p99_range_ms": [min(p99_all), max(p99_all)],
+        "all_attempt_p99_range_ms": [min(p99_all), max(p99_all)],
         "valid_dispatch_p99_range_ms": [min(p99_sent), max(p99_sent)] if p99_sent else [],
         "edge_challenges": edge_challenges,
         "prewarm_statuses": dict(sum((Counter(row["prewarm_statuses"]) for row in drivers), Counter())),
@@ -86,6 +90,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoints", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--wire-traces", type=Path, help="store the wire events in a separate gzip JSON file")
     args = parser.parse_args()
     results = {}
     for cap in TIERS:
@@ -95,6 +100,24 @@ def main():
                 results.setdefault(str(cap * 10), {})[stack] = summarize(
                     json.loads(file.read_text(encoding="utf-8")), cap
                 )
+    if args.wire_traces:
+        if len(results) != len(TIERS) or any(len(stacks) != 2 for stacks in results.values()):
+            raise ValueError("publication requires all paired tiers")
+        traces = {}
+        for cap, stacks in results.items():
+            traces[cap] = {}
+            for stack, stage in stacks.items():
+                traces[cap][stack] = [
+                    {
+                        "replica": row["replica"],
+                        "http2_requests_headers_written": row["http2_requests_headers_written"],
+                        "wire_events_epoch_ms": row.pop("wire_events_epoch_ms"),
+                        "wire_events_zlib_b64": row.pop("wire_events_zlib_b64"),
+                    }
+                    for row in stage["drivers"]
+                ]
+        wire_json = json.dumps(traces, separators=(",", ":")).encode("utf-8")
+        args.wire_traces.write_bytes(gzip.compress(wire_json, mtime=0))
     args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     for cap, stacks in results.items():
         for stack, row in stacks.items():

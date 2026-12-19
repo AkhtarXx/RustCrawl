@@ -51,6 +51,42 @@ The separate paired accuracy run produced 47 of 74 normalized API matches. Both 
 
 [Independent-generator measurements and per-case validation](benchmarks/cloudflare-2026-12-18-independent.json)
 
+### Measuring HTTP/2 requests in flight
+
+The concurrency staircase reused the Rust release at `cf862a7` and the pinned self-hosted Firecrawl image from the [independent-generator run](benchmarks/cloudflare-2026-12-18-independent.json). The stacks took turns on ten four-vCPU API replicas. Ten additional, independently hosted generator VMs each offered 10,000 requests to their assigned replica through authenticated Cloudflare ingress. Stack order alternated. The dispatch cap increased while the offered count stayed at 100,000 per stack at each tier. Generators warmed the HTTP/2 sessions before timing and used zero retries. Validation required the expected content marker and any applicable table and end-of-document markers from the controlled HTTP fixture. Browser and search accuracy were measured in [separate runs](BENCHMARKS.md).
+
+The generators record an open event after the HTTP/2 request headers have been written and a close event after the response body is read or the request fails. The [aggregator](../scripts/audit/summarize_http2_staircase.py) merges the VM timestamps into millisecond buckets. The reported peak is the largest count still pending at the end of a bucket. Same-millisecond start and finish ordering limits the precision, and timestamps across VMs may differ slightly. This client-side count excludes requests that are still waiting for dispatch and includes pending requests that may still be in transit to the API.
+
+The table lists RustCrawl first in each pair. p99 is the range of per-generator measurements across all attempts, including time spent in the generator queue and failed attempts. The measurements also include valid-only p99 and p99 after dispatch. A drop in p99 at a tier where most requests fail quickly describes failure latency as well as scrape latency.
+
+| Dispatch cap | Measured peak in flight | Valid of 100,000 | Valid responses/s | All-attempt p99 (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,560 | 2,560 / 2,560 | 100,000 / 100,000 | 7,575.30 / 2,841.89 | 10.46–12.90 / 29.14–34.88 |
+| 5,120 | 5,117 / 5,120 | 100,000 / 100,000 | 6,956.77 / 2,763.16 | 10.60–13.94 / 31.39–35.97 |
+| 10,000 | 10,000 / 10,000 | 100,000 / 96,434 | 6,385.23 / 2,241.86 | 11.26–15.34 / 28.42–34.36 |
+| 20,000 | 20,000 / 20,000 | 100,000 / 72,496 | 6,075.47 / 1,121.94 | 12.04–15.95 / 27.17–64.13 |
+| 40,000 | 39,653 / 23,199 | 31,426 / 1,566 | 2,865.90 / 192.74 | 7.82–10.21 / 4.74–7.36 |
+| 60,000 | 59,998 / 60,000 | 8,566 / 4,515 | 749.81 / 369.06 | 8.58–10.40 / 7.12–11.00 |
+| 80,000 | 77,028 / 75,681 | 2,921 / 3,951 | 353.00 / 338.13 | 5.75–7.44 / 5.81–10.65 |
+| 100,000 | 38,827 / 83,721 | 7,165 / 23,004 | 701.98 / 1,637.68 | 4.98–9.65 / 8.72–13.29 |
+
+| Dispatch cap | Client transport errors | Container ingress 502s | Edge 403s | Edge 500s | API 408s | Ready immediately after, of 10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,560 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 10 / 10 |
+| 5,120 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 10 / 10 |
+| 10,000 | 0 / 0 | 0 / 3,566 | 0 / 0 | 0 / 0 | 0 / 0 | 10 / 10 |
+| 20,000 | 0 / 0 | 0 / 27,503 | 0 / 0 | 0 / 0 | 0 / 1 | 10 / 10 |
+| 40,000 | 68,506 / 97,851 | 0 / 0 | 26 / 583 | 42 / 0 | 0 / 0 | 10 / 10 |
+| 60,000 | 78,000 / 76,966 | 13,422 / 17,916 | 12 / 603 | 0 / 0 | 0 / 0 | 10 / 10 |
+| 80,000 | 95,779 / 79,592 | 1,093 / 15,741 | 207 / 716 | 0 / 0 | 0 / 0 | 0 / 4 |
+| 100,000 | 83,860 / 21,234 | 8,283 / 55,055 | 665 / 501 | 27 / 206 | 0 / 0 | 7 / 9 |
+
+At 2,560 measured in flight, both stacks validated all 100,000 responses. RustCrawl finished in 13.20 s and Firecrawl finished in 35.19 s, a **2.67×** valid-throughput ratio. RustCrawl's highest fully valid tier was **20,000 measured in flight**. At that tier its valid p99 after dispatch was **3.92–5.20 s**, and Firecrawl's was **15.48–64.31 s** across its 72,496 valid responses. All ten replicas of each stack answered readiness before each tier.
+
+Both deployments fell short of 100,000 measured in flight. The highest measured peaks across the staircase were **77,028** for RustCrawl at the 80,000 cap and **83,721** for Firecrawl at the 100,000 cap. At the final tier, RustCrawl's transport errors included 62,014 write errors and 21,639 connection terminations with HTTP/2 error code `0`. Firecrawl recorded 18,973 such terminations and 55,055 container-ingress 502s. The 403s lacked the challenge marker seen in the earlier diagnostic, and the staircase does not identify their exact edge rule. The experiment covers this ingress topology and fixture mix. Sustained capacity at the high tiers remains unverified.
+
+[Per-generator results and stage summaries](benchmarks/cloudflare-2026-12-18-staircase.json) · [Compressed HTTP/2 wire event traces](benchmarks/cloudflare-2026-12-18-staircase-wire.json.gz)
+
 ### HTTP/2 failure analysis and retest
 
 The follow-up used the same pinned builds, ten API replicas, ten separate generator VMs, and controlled HTTP fixtures. A diagnostic run with one HTTP/2 client pool per generator returned 581 protocol errors for RustCrawl and 946 for Firecrawl. The drivers recorded `ConnectionTerminated` with error code `0` (`NO_ERROR`) and last stream ID `19999`, the 10,000th client stream. The generator treated these connection shutdowns as failures for requests still in progress. The earlier run stored exception classes only, so a per-error attribution for its original totals is unavailable. [HTTP/2 GOAWAY semantics](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
