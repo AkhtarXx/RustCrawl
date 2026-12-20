@@ -9,8 +9,8 @@ From a fresh checkout with Docker Compose v2 and BuildKit, start the stack and c
 ```sh
 cp .env.example .env
 docker compose up -d --build --wait
-curl -fsS http://127.0.0.1:3002/health/readiness
-curl -fsS http://127.0.0.1:3002/v2/scrape \
+curl -fsS http://127.0.0.1:13092/health/readiness
+curl -fsS http://127.0.0.1:13092/v2/scrape \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 docker compose down

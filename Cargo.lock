@@ -1328,6 +1328,7 @@ dependencies = [
  "firecrawl-types",
  "futures",
  "htmd",
+ "kuchikiki",
  "psl",
  "regex",
  "reqwest",
@@ -1344,6 +1345,7 @@ dependencies = [
 name = "firecrawl-search"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "firecrawl-types",
  "kuchikiki",
  "rand 0.9.5",

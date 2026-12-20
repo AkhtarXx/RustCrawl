@@ -80,6 +80,7 @@ jobs:
           PORT: 13092
           IMAGE_OCR_ENABLED: "true"
         run: |
+          docker compose --env-file .env.example config --format json | python -c 'import json,sys; c=json.load(sys.stdin); assert c["name"] == "rustcrawl" and c["services"]["api"]["ports"][0]["published"] == "13092"'
           docker tag firecrawl-rs:ci firecrawl-rs:local
           docker tag firecrawl-rs-browser:ci firecrawl-rs-browser:local
           docker compose -p rustcrawl-ci config --format json | python -c 'import json,sys; ports=json.load(sys.stdin)["services"]["api"]["ports"]; assert ports[0]["host_ip"] == "127.0.0.1"'

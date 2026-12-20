@@ -414,7 +414,10 @@ fn get_unsupported_parse_option_error(options: &ScrapeOptions) -> Option<&'stati
   if options.has_format("screenshot") {
     return Some("Parse uploads do not support screenshot output.");
   }
-  if options.wait_for > 0 {
+  if options.viewport.is_some() || options.color_scheme.is_some() {
+    return Some("Parse uploads do not support viewport or colorScheme.");
+  }
+  if options.wait_for.millis() > 0 || options.wait_for.selector().is_some() {
     return Some("Parse uploads do not support waitFor.");
   }
   if options.location.is_some() {
@@ -1249,7 +1252,7 @@ fn validate_parse_options(options: &ScrapeOptions) -> Result<(), ApiError> {
     return Err(ApiError::BadRequest { message });
   }
   if let Some(timeout) = options.timeout
-    && options.wait_for > timeout / 2
+    && options.wait_for.millis() > timeout / 2
   {
     return Err(ApiError::BadRequest {
       message: "waitFor must not exceed half of timeout".to_string(),
@@ -1348,6 +1351,8 @@ async fn run_parse(
       message: error.to_string(),
     })?;
   validate_parse_options(&request.options)?;
+  firecrawl_scrape::structured::validate(&request.options)
+    .map_err(|message| ApiError::BadRequest { message })?;
 
   if let Some(message) = get_unsupported_parse_option_error(&request.options) {
     return Err(ApiError::Coded {
@@ -1800,6 +1805,7 @@ mod tests {
         full_page: false,
         quality: None,
         viewport: None,
+        capture: Default::default(),
       }],
       ..ScrapeOptions::default()
     };
@@ -1809,7 +1815,7 @@ mod tests {
     );
 
     let wait = ScrapeOptions {
-      wait_for: 100,
+      wait_for: firecrawl_types::options::WaitFor::Milliseconds(100),
       ..ScrapeOptions::default()
     };
     assert_eq!(
@@ -2289,7 +2295,7 @@ mod tests {
     );
 
     let long_wait = ScrapeOptions {
-      wait_for: 6_000,
+      wait_for: firecrawl_types::options::WaitFor::Milliseconds(6_000),
       timeout: Some(10_000),
       ..ScrapeOptions::default()
     };

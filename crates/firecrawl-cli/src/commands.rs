@@ -112,7 +112,9 @@ fn parse_format(name: &str) -> Result<Format, CliError> {
     "html" => Ok(Format::Html),
     "rawHtml" | "raw-html" => Ok(Format::RawHtml),
     "rawBase64" | "raw-base64" => Ok(Format::RawBase64),
-    "links" => Ok(Format::Links),
+    "links" => Ok(Format::Links {
+      include_text: false,
+    }),
     "images" => Ok(Format::Images),
     "summary" => Ok(Format::Summary),
     other => Err(CliError::UnknownFormat(other.to_string())),

@@ -18,7 +18,7 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 
 | Variable | Default | Purpose |
 | -------- | ------- | ------- |
-| `PORT` | `3002` | HTTP listen port (compose publishes it on the host) |
+| `PORT` | `3002` | Direct HTTP listen port. Compose publishes port 13092 on the host by default and uses 3002 internally. Existing .env files override the default. |
 | `HOST` | `localhost` (compose: `0.0.0.0`) | Bind address |
 | `API_PUBLISH_HOST` | `127.0.0.1` | Host interface for the API port published by Compose. Set an explicit address for clients on other machines. |
 | `REDIS_URL` | unset | Redis for BullMQ queues, crawl state |

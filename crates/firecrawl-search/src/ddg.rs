@@ -89,11 +89,37 @@ fn first_page_params(term: &str, options: &DdgOptions) -> Vec<(String, String)> 
     ));
   }
   if let Some(tbs) = options.tbs.as_deref()
-    && is_df_tbs(tbs)
+    && let Some(range) = ddg_date_filter(tbs)
   {
-    params.push(("df".to_string(), tbs.to_string()));
+    params.push(("df".to_string(), range));
   }
   params
+}
+
+fn ddg_date_filter(tbs: &str) -> Option<String> {
+  if is_df_tbs(tbs) {
+    return Some(tbs.to_string());
+  }
+  if !tbs.split(',').any(|s| s == "cdr:1") {
+    return None;
+  }
+  let field = |key: &str| {
+    tbs
+      .split(',')
+      .find_map(|s| s.strip_prefix(key))
+      .filter(|s| !s.is_empty())
+  };
+  let (start, end) = (field("cd_min:"), field("cd_max:"));
+  if start.is_none() && end.is_none() {
+    return None;
+  }
+  let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%m/%d/%Y").ok();
+  let from = date(start.unwrap_or("01/01/1970"))?;
+  let to = match end {
+    Some(v) => date(v)?,
+    None => chrono::Utc::now().date_naive(),
+  };
+  (from <= to).then(|| format!("{from}..{to}"))
 }
 
 /// The original's guard: `["d", "w", "m", "y"].includes(tbs) || tbs.includes("..")`.
@@ -444,6 +470,10 @@ mod tests {
 
   #[test]
   fn only_known_date_filters_become_df() {
+    assert_eq!(
+      ddg_date_filter("cdr:1,cd_min:01/02/2024,cd_max:02/29/2024").as_deref(),
+      Some("2024-01-02..2024-02-29")
+    );
     assert!(is_df_tbs("d"));
     assert!(is_df_tbs("y"));
     assert!(is_df_tbs("w..2026-01-01"));

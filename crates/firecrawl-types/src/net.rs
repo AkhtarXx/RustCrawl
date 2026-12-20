@@ -88,6 +88,7 @@ fn v6_is_private(ip: std::net::Ipv6Addr) -> bool {
     || (a & 0xffc0) == 0xfec0
     // 2001:db8::/32 documentation
     || (a == 0x2001 && b == 0x0db8)
+    || (a == 0x64 && b == 0xff9b && ip.segments().get(2) == Some(&1))
 }
 
 /// Addresses nobody may reach, whatever the policy (guard.rs).
@@ -150,7 +151,10 @@ pub fn check_url_target(url: &Url, allow_local: bool) -> Result<(), String> {
           "'{name}' is a local hostname; private targets are off"
         ));
       }
-      if name.eq_ignore_ascii_case("metadata.google.internal") {
+      if ["metadata.google.internal", "metadata.goog"]
+        .iter()
+        .any(|host| name.trim_end_matches('.').eq_ignore_ascii_case(host))
+      {
         return Err("cloud metadata endpoints are never reachable".to_string());
       }
       Ok(())

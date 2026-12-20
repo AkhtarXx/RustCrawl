@@ -22,7 +22,15 @@ pub enum Format {
   Html,
   RawHtml,
   RawBase64,
-  Links,
+  Links {
+    #[serde(default)]
+    include_text: bool,
+  },
+  Emails,
+  PhoneNumbers,
+  Parse {
+    rules: serde_json::Value,
+  },
   Images,
   Summary,
   /// JSON extraction with an optional JSON schema and prompt.
@@ -43,6 +51,8 @@ pub enum Format {
     quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     viewport: Option<Viewport>,
+    #[serde(flatten)]
+    capture: CaptureOptions,
   },
   Attributes {
     selectors: Vec<AttributeSelector>,
@@ -77,7 +87,10 @@ impl Format {
       Self::Html => "html",
       Self::RawHtml => "rawHtml",
       Self::RawBase64 => "rawBase64",
-      Self::Links => "links",
+      Self::Links { .. } => "links",
+      Self::Emails => "emails",
+      Self::PhoneNumbers => "phoneNumbers",
+      Self::Parse { .. } => "parse",
       Self::Images => "images",
       Self::Summary => "summary",
       Self::Json { .. } => "json",
@@ -101,6 +114,44 @@ pub struct Viewport {
 pub struct AttributeSelector {
   pub selector: String,
   pub attribute: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageEncoding {
+  Png,
+  Jpeg,
+  Webp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+  pub x: f64,
+  pub y: f64,
+  pub width: f64,
+  pub height: f64,
+}
+impl Clip {
+  pub fn valid(&self, webp: bool) -> bool {
+    let limit = if webp { 16383.0 } else { 65000.0 };
+    (0.0..=65000.0).contains(&self.x)
+      && (0.0..=65000.0).contains(&self.y)
+      && (1.0..=limit).contains(&self.width)
+      && (1.0..=limit).contains(&self.height)
+      && self.width * self.height <= 40_000_000.0
+  }
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CaptureOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub selector: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clip: Option<Clip>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub format: Option<ImageEncoding>,
+  pub settle_animations: bool,
 }
 
 /// Browser actions, ported from `actionSchema`.
@@ -290,6 +341,33 @@ pub struct Location {
   pub languages: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WaitFor {
+  Milliseconds(u64),
+  Selector(String),
+}
+impl WaitFor {
+  pub fn millis(&self) -> u64 {
+    match self {
+      Self::Milliseconds(ms) => *ms,
+      Self::Selector(_) => 0,
+    }
+  }
+  pub fn selector(&self) -> Option<&str> {
+    match self {
+      Self::Milliseconds(_) => None,
+      Self::Selector(s) => Some(s.trim()),
+    }
+  }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+  Light,
+  Dark,
+}
+
 /// Scrape options, field-for-field from `scrapeOptionFields`. Deserialization
 /// applies the same defaults as the original zod schema; call
 /// [`ScrapeOptions::validate`] afterwards for the refinement rules.
@@ -313,7 +391,11 @@ pub struct ScrapeOptions {
   pub only_clean_content: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub timeout: Option<u64>,
-  pub wait_for: u64,
+  pub wait_for: WaitFor,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub viewport: Option<Viewport>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub color_scheme: Option<ColorScheme>,
   pub mobile: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub actions: Option<Vec<Action>>,
@@ -339,7 +421,9 @@ impl Default for ScrapeOptions {
       only_main_content: true,
       only_clean_content: false,
       timeout: None,
-      wait_for: 0,
+      wait_for: WaitFor::Milliseconds(0),
+      viewport: None,
+      color_scheme: None,
       mobile: false,
       parsers: None,
       actions: None,
@@ -374,6 +458,8 @@ impl ScrapeOptions {
     "onlyCleanContent",
     "timeout",
     "waitFor",
+    "viewport",
+    "colorScheme",
     "mobile",
     "parsers",
     "actions",
@@ -408,8 +494,7 @@ impl ScrapeOptions {
     }
   }
 
-  /// The zod refinements: one screenshot format at most, `rawBase64` cannot be
-  /// combined, action limits and wait-time bounds. Returns the human-readable
+  /// The zod refinements: one screenshot format at most, action limits and wait-time bounds. Returns the human-readable
   /// failure reason.
   pub fn validate(&self) -> Result<(), String> {
     let screenshots = self
@@ -420,12 +505,40 @@ impl ScrapeOptions {
     if screenshots > 1 {
       return Err("You may only specify one screenshot format".to_string());
     }
-    if self.formats.iter().any(|f| matches!(f, Format::RawBase64)) && self.formats.len() > 1 {
-      return Err("The rawBase64 format cannot be combined with other formats".to_string());
+    if let Some(Format::Screenshot {
+      capture,
+      quality,
+      viewport,
+      full_page,
+    }) = self.format_of_type("screenshot")
+    {
+      if quality.is_some_and(|q| !(1..=100).contains(&q))
+        || viewport
+          .as_ref()
+          .is_some_and(|v| !(1..=7680).contains(&v.width) || !(1..=4320).contains(&v.height))
+      {
+        return Err("Invalid screenshot quality or viewport".into());
+      }
+      if capture
+        .selector
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
+        || capture
+          .clip
+          .as_ref()
+          .is_some_and(|clip| !clip.valid(capture.format == Some(ImageEncoding::Webp)))
+      {
+        return Err("Invalid screenshot selector or clip".into());
+      }
+      if (*full_page && (capture.selector.is_some() || capture.clip.is_some()))
+        || (capture.selector.is_some() && capture.clip.is_some())
+      {
+        return Err("Specify only one of selector, clip and fullPage".into());
+      }
     }
-    if self.check_prompt_injection && self.has_format("rawBase64") {
+    if self.check_prompt_injection && self.only_raw_base64() {
       return Err(
-        "checkPromptInjection scans page markdown and cannot be used with the rawBase64 format."
+        "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format."
           .to_string(),
       );
     }
@@ -434,7 +547,17 @@ impl ScrapeOptions {
     {
       return Err("timeout must be at least 1000 milliseconds".to_string());
     }
-    if self.wait_for > 60_000 {
+    if let Some(v) = &self.viewport
+      && (!(240..=7680).contains(&v.width) || !(240..=4320).contains(&v.height))
+    {
+      return Err("Invalid viewport dimensions".into());
+    }
+    if let Some(sel) = self.wait_for.selector()
+      && (sel.is_empty() || sel.len() > 2048 || sel.starts_with(|c: char| c.is_ascii_digit()))
+    {
+      return Err("waitFor selector must be a valid CSS selector of up to 2048 characters".into());
+    }
+    if self.wait_for.millis() > 60_000 {
       return Err("waitFor cannot exceed 60000 milliseconds".to_string());
     }
     if let Some(actions) = self.actions.as_ref() {
@@ -444,7 +567,13 @@ impl ScrapeOptions {
       if actions.len() > MAX_ACTIONS {
         return Err(format!("Number of actions cannot exceed {MAX_ACTIONS}"));
       }
-      if total_wait_time(actions) > ACTIONS_MAX_WAIT_TIME * 1000 {
+      if total_wait_time(actions).saturating_add(
+        self
+          .wait_for
+          .selector()
+          .map_or(self.wait_for.millis(), |_| 10_000),
+      ) > ACTIONS_MAX_WAIT_TIME * 1000
+      {
         return Err(format!(
           "Total wait time (waitFor + wait actions) cannot exceed {ACTIONS_MAX_WAIT_TIME} seconds"
         ));
@@ -457,6 +586,10 @@ impl ScrapeOptions {
   /// `hasFormatOfType`.
   pub fn has_format(&self, kind: &str) -> bool {
     self.formats.iter().any(|format| format.kind() == kind)
+  }
+
+  pub fn only_raw_base64(&self) -> bool {
+    !self.formats.is_empty() && self.formats.iter().all(|f| matches!(f, Format::RawBase64))
   }
 
   /// The first format matching `kind`, if any.
@@ -537,7 +670,7 @@ fn total_wait_time(actions: &[Action]) -> u64 {
       } => 1000,
       _ => 0,
     })
-    .sum()
+    .fold(0_u64, u64::saturating_add)
 }
 
 /// Accepts both `"markdown"` and `{"type": "markdown"}` entries, mirroring the
@@ -569,7 +702,7 @@ mod tests {
     assert_eq!(options.formats, vec![Format::Markdown]);
     assert!(options.only_main_content);
     assert!(!options.only_clean_content);
-    assert_eq!(options.wait_for, 0);
+    assert_eq!(options.wait_for.millis(), 0);
     assert!(!options.mobile);
     assert!(options.remove_base64_images);
     assert!(!options.fast_mode);
@@ -666,12 +799,58 @@ mod tests {
   }
 
   #[test]
-  fn raw_base64_cannot_combine() {
+  fn rendering_options_are_validated_and_round_trip() -> Result<(), serde_json::Error> {
+    let valid: ScrapeOptions = serde_json::from_str(
+      r##"{"waitFor":"#article","viewport":{"width":640,"height":480},"colorScheme":"dark"}"##,
+    )?;
+    assert!(valid.validate().is_ok());
+    assert_eq!(valid.wait_for.selector(), Some("#article"));
+    assert_eq!(
+      serde_json::from_value::<ScrapeOptions>(serde_json::to_value(&valid)?)?,
+      valid
+    );
+    for input in [
+      r#"{"waitFor":"2000"}"#,
+      r#"{"waitFor":" "}"#,
+      r#"{"viewport":{"width":0,"height":480}}"#,
+    ] {
+      assert!(
+        serde_json::from_str::<ScrapeOptions>(input)?
+          .validate()
+          .is_err()
+      );
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn screenshot_constraints() -> Result<(), serde_json::Error> {
+    for bad in [
+      json_case("selector", "clip"),
+      json_case("selector", "fullPage"),
+      json_case("clip", "fullPage"),
+    ] {
+      let opts: ScrapeOptions = serde_json::from_value(bad)?;
+      assert!(opts.validate().is_err());
+    }
+    fn json_case(a: &str, b: &str) -> serde_json::Value {
+      let mut input = serde_json::json!({"type":"screenshot","selector":"h1","fullPage":true,"clip":{"x":0,"y":0,"width":10,"height":10}});
+      if let Some(fields) = input.as_object_mut() {
+        fields.retain(|k, _| k == "type" || k == a || k == b);
+      }
+      serde_json::json!({"formats":[input]})
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn raw_base64_can_combine() {
     let options = ScrapeOptions {
       formats: vec![Format::RawBase64, Format::Markdown],
       ..ScrapeOptions::default()
     };
-    assert!(options.validate().is_err());
+    assert!(options.validate().is_ok());
+    assert!(!options.only_raw_base64());
   }
 
   #[test]
@@ -682,11 +861,13 @@ mod tests {
           full_page: false,
           quality: None,
           viewport: None,
+          capture: Default::default(),
         },
         Format::Screenshot {
           full_page: true,
           quality: None,
           viewport: None,
+          capture: Default::default(),
         },
       ],
       ..ScrapeOptions::default()

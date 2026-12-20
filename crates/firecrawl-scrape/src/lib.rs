@@ -30,6 +30,7 @@ mod ocr;
 mod pdf;
 mod playwright;
 pub mod robots;
+pub mod structured;
 pub mod transform;
 pub mod transformers;
 mod wikipedia;
@@ -70,6 +71,7 @@ pub struct EngineScrapeResult {
   pub url: String,
   pub html: String,
   pub raw_base64: Option<String>,
+  pub etag: Option<String>,
   pub markdown: Option<String>,
   pub status_code: i32,
   pub error: Option<String>,
@@ -93,6 +95,7 @@ impl Default for EngineScrapeResult {
       url: String::new(),
       html: String::new(),
       raw_base64: None,
+      etag: None,
       markdown: None,
       status_code: 200,
       error: None,
@@ -202,6 +205,7 @@ async fn run_engine(
         .then(|| page.html.clone());
       EngineScrapeResult {
         url: page.url,
+        etag: page.etag,
         html: page.html,
         markdown,
         status_code: page.status_code,
@@ -274,13 +278,37 @@ async fn scrape_url_loop(
   meta: Arc<ScrapeMeta>,
   config: &Config,
 ) -> Result<WaterfallSuccess, ScrapeFailure> {
-  let fallback_list = select_fallback_list(
+  // A raw-only request must capture the fetched bytes before file parsers
+  // or a renderer can substitute a converted document.
+  if meta.options.only_raw_base64() && meta.internal.force_engine.is_empty() {
+    let deadline = meta
+      .options
+      .timeout
+      .map(Duration::from_millis)
+      .unwrap_or(DEFAULT_SCRAPE_TIMEOUT);
+    let result = tokio::time::timeout(deadline, run_engine(meta, config, Engine::Fetch))
+      .await
+      .map_err(|_| ScrapeFailure::Timeout { processing: None })??;
+    return Ok(WaterfallSuccess {
+      unsupported_features: BTreeSet::new(),
+      result,
+    });
+  }
+  let mut fallback_list = select_fallback_list(
     &meta.feature_flags,
     &meta.internal.force_engine,
     &enabled_engines(config, meta.rewritten_url_or_url()),
-    meta.local_browser,
+    meta.local_browser
+      || meta.playwright_url.as_deref() == Some("http://playwright-service:3000/scrape")
+      || std::env::var("RUSTCRAWL_BROWSER_EXTENSIONS").is_ok_and(|v| v == "true"),
   );
 
+  if meta.options.wait_for.selector().is_some()
+    || meta.options.viewport.is_some()
+    || meta.options.color_scheme.is_some()
+  {
+    fallback_list.retain(|entry| entry.engine == Engine::Playwright);
+  }
   tracing::info!(?fallback_list, "Selected engines");
 
   if meta.feature_flags.contains(&FeatureFlag::Actions)
@@ -368,7 +396,7 @@ async fn scrape_url_loop(
                 }
                 if matches!(failure, ScrapeFailure::CapacityExceeded)
                   && engine == Engine::Playwright
-                  && (meta.options.wait_for > 0 || meta.feature_flags.contains(&FeatureFlag::Actions)
+                  && (meta.feature_flags.contains(&FeatureFlag::WaitFor) || meta.feature_flags.contains(&FeatureFlag::Actions)
                     || meta.feature_flags.contains(&FeatureFlag::Screenshot)
                     || meta.feature_flags.contains(&FeatureFlag::ScreenshotFullScreen))
                 {
@@ -433,7 +461,7 @@ fn check_success_factors(
   result: &EngineScrapeResult,
 ) -> Result<(), ScrapeFailure> {
   let needs_markdown = meta.options.needs_markdown() || meta.needs_markdown;
-  let has_raw_base64 = meta.options.has_format("rawBase64");
+  let has_raw_base64 = meta.options.only_raw_base64();
 
   // The markdown the quality check inspects, chosen exactly like the
   // original's cascade: rawBase64 presence, sitemap/robots-txt internals and
@@ -633,6 +661,9 @@ async fn finish_with_winner(
   );
   metadata.content_type = winner.result.content_type.clone();
   metadata.error = winner.result.error.clone();
+  if let Some(etag) = winner.result.etag {
+    metadata.custom.insert("etag".into(), etag.into());
+  }
   if let Some(pdf) = winner.result.pdf_metadata.as_ref() {
     metadata.num_pages = pdf.num_pages.map(|p| p.max(0) as u32);
     metadata.total_pages = pdf.total_pages.map(|p| p.max(0) as u32);

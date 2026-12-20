@@ -1,4 +1,4 @@
-name: firecrawl
+name: rustcrawl
 
 x-common-service: &common-service
   # Built once for both the api and worker services; they share this image.
@@ -38,6 +38,7 @@ x-common-env: &common-env
   BROWSER_QUEUE_TIMEOUT_MS: ${BROWSER_QUEUE_TIMEOUT_MS:-5000}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  JSON_GROUNDING_PROMPT: ${JSON_GROUNDING_PROMPT:-false}
   MODEL_NAME: ${MODEL_NAME:-}
   OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
   BULL_AUTH_KEY: ${BULL_AUTH_KEY:-}
@@ -158,7 +159,7 @@ services:
         condition: service_started
     ports:
       - target: ${INTERNAL_PORT:-3002}
-        published: "${PORT:-3002}"
+        published: "${PORT:-13092}"
         host_ip: ${API_PUBLISH_HOST:-127.0.0.1}
     command: ["/usr/local/bin/firecrawl-api"]
     # Resource limits for Docker Compose (not Swarm)

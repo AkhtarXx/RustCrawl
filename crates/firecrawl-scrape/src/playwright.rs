@@ -56,6 +56,17 @@ struct PlaywrightScrapeRequest<'a> {
   url: &'a str,
   wait_after_load: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
+  screenshot: Option<&'a firecrawl_types::options::Format>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  actions: Option<&'a [Action]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  check_selector: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  viewport: Option<&'a Viewport>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  color_scheme: Option<firecrawl_types::options::ColorScheme>,
+  mobile: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
   timeout: Option<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   headers: Option<&'a BTreeMap<String, String>>,
@@ -66,6 +77,9 @@ struct PlaywrightScrapeRequest<'a> {
 /// is required; the rest are optional (older service builds omit them).
 #[derive(Debug, Deserialize)]
 struct PlaywrightScrapeResponse {
+  screenshot: Option<String>,
+  actions: Option<ActionsResult>,
+  etag: Option<String>,
   content: String,
   #[serde(rename = "pageStatusCode")]
   page_status_code: i32,
@@ -113,7 +127,13 @@ async fn scrape_url_with_microservice(
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let body = PlaywrightScrapeRequest {
     url: meta.rewritten_url_or_url(),
-    wait_after_load: meta.options.wait_for,
+    wait_after_load: meta.options.wait_for.millis(),
+    actions: meta.options.actions.as_deref(),
+    screenshot: meta.options.format_of_type("screenshot"),
+    check_selector: meta.options.wait_for.selector(),
+    viewport: meta.options.viewport.as_ref(),
+    color_scheme: meta.options.color_scheme,
+    mobile: meta.options.mobile,
     timeout: meta.options.timeout,
     headers: meta.options.headers.as_ref(),
     skip_tls_verification: meta.options.skip_tls_verification,
@@ -189,6 +209,9 @@ async fn scrape_url_with_microservice(
     status_code: parsed.page_status_code,
     error: parsed.page_error,
     content_type: parsed.content_type,
+    etag: parsed.etag,
+    screenshot: parsed.screenshot,
+    actions: parsed.actions,
     proxy_used: ProxyUsed::Basic,
     ..EngineScrapeResult::default()
   })
@@ -338,6 +361,7 @@ const NAVIGATION_TIMEOUT_MS: u64 = 15_000;
 
 /// What one built-in page load produced.
 struct BuiltInOutput {
+  etag: Option<String>,
   html: String,
   content_is_raw_markdown: bool,
   status_code: i32,
@@ -370,7 +394,7 @@ async fn scrape_url_with_local_browser(
     meta
       .options
       .timeout
-      .unwrap_or_else(|| timeout_ms.saturating_add(meta.options.wait_for)),
+      .unwrap_or_else(|| timeout_ms.saturating_add(meta.options.wait_for.millis())),
   );
   let target = meta.rewritten_url_or_url().to_string();
   let parsed = Url::parse(&target).map_err(|error| ScrapeFailure::Unknown {
@@ -388,6 +412,8 @@ async fn scrape_url_with_local_browser(
   let rules = ProxyRules::from_config(config, &[]).map_err(failed)?;
   let settings = PageSettings {
     mobile: meta.options.mobile,
+    viewport: meta.options.viewport.clone(),
+    color_scheme: meta.options.color_scheme,
     skip_tls_verification: meta.options.skip_tls_verification,
     blocked_files: vec!["favicon.ico".to_string()],
   };
@@ -466,14 +492,21 @@ async fn drive_page(
   };
   let status_code = document.status;
   let content_type = document.content_type;
+  let etag = document.etag;
 
   // `waitAfterLoad` semantics of the service's `scrapePage`.
-  if meta.options.wait_for > 0 {
-    tokio::time::sleep(Duration::from_millis(meta.options.wait_for)).await;
+  if let Some(selector) = meta.options.wait_for.selector() {
+    wait_for_selector(page, selector, timeout.min(Duration::from_secs(10)))
+      .await
+      .map_err(|_| ScrapeFailure::Timeout { processing: None })?;
+  }
+  if meta.options.wait_for.millis() > 0 {
+    tokio::time::sleep(Duration::from_millis(meta.options.wait_for.millis())).await;
   }
 
-  let actions = execute_actions(page, meta, timeout).await?;
-  let screenshot = capture_format_screenshot(page, meta).await?;
+  let actions = execute_actions(page, meta.options.actions.as_deref(), timeout).await?;
+  let screenshot =
+    capture_format_screenshot(page, meta.options.format_of_type("screenshot")).await?;
 
   // The landed URL, like the service's `page.url()`; apps/local also
   // discards a page that navigated itself somewhere forbidden.
@@ -504,6 +537,7 @@ async fn drive_page(
     content_is_raw_markdown,
     status_code,
     content_type,
+    etag,
     landed_url,
     screenshot,
     actions,
@@ -534,6 +568,7 @@ pub(crate) async fn document_body(
 /// subresource's response.
 #[derive(Debug, Clone)]
 pub(crate) struct DocumentResponse {
+  pub(crate) etag: Option<String>,
   pub(crate) status: i32,
   pub(crate) content_type: Option<String>,
   pub(crate) url: String,
@@ -546,6 +581,7 @@ impl DocumentResponse {
   fn from_response(response: &NetworkResponse) -> Self {
     Self {
       status: response.status as i32,
+      etag: header_value(response.headers.inner(), "etag"),
       url: response.url.clone(),
       content_type: header_value(response.headers.inner(), "content-type")
         .or_else(|| (!response.mime_type.is_empty()).then(|| response.mime_type.clone())),
@@ -669,6 +705,7 @@ fn assemble_built_in_result(
     content_is_raw_markdown,
     status_code,
     content_type,
+    etag,
     landed_url,
     screenshot,
     actions,
@@ -685,6 +722,7 @@ fn assemble_built_in_result(
     markdown,
     status_code,
     error: get_error(status_code),
+    etag,
     content_type,
     screenshot,
     actions,
@@ -896,24 +934,81 @@ async fn capture_screenshot(
 }
 
 /// The `screenshot` format's capture, from the request's format entry.
-async fn capture_format_screenshot(
+pub(crate) async fn capture_format_screenshot(
   page: &chromiumoxide::Page,
-  meta: &ScrapeMeta,
+  screenshot: Option<&firecrawl_types::options::Format>,
 ) -> Result<Option<String>, ScrapeFailure> {
+  use firecrawl_types::options::{Clip, ImageEncoding};
   let Some(firecrawl_types::options::Format::Screenshot {
     full_page,
     quality,
     viewport,
-  }) = meta.options.format_of_type("screenshot")
+    capture,
+  }) = screenshot
   else {
     return Ok(None);
   };
-  let captured = capture_screenshot(page, *full_page, *quality, viewport.as_ref())
+  let failed = |inner: String| ScrapeFailure::Unknown { inner };
+  if capture.settle_animations {
+    page
+      .evaluate_expression("document.getAnimations().forEach(a=>{try{a.finish()}catch{a.pause()}})")
+      .await
+      .map_err(|e| failed(e.to_string()))?;
+  }
+  let clip = if let Some(css) = capture.selector.as_deref() {
+    let element = page
+      .find_element(css.trim())
+      .await
+      .map_err(|e| failed(e.to_string()))?;
+    let bounds = element
+      .bounding_box()
+      .await
+      .map_err(|e| failed(e.to_string()))?;
+    Some(Clip {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+    })
+  } else {
+    capture.clip.clone()
+  };
+  let encoding = capture.format.unwrap_or(if quality.is_some() {
+    ImageEncoding::Jpeg
+  } else {
+    ImageEncoding::Png
+  });
+  let mut params = screenshot_params(*full_page, *quality, viewport.as_ref());
+  let (format, label) = match encoding {
+    ImageEncoding::Jpeg => (CaptureScreenshotFormat::Jpeg, "jpeg"),
+    ImageEncoding::Webp => (CaptureScreenshotFormat::Webp, "webp"),
+    ImageEncoding::Png => (CaptureScreenshotFormat::Png, "png"),
+  };
+  params.cdp_params.format = Some(format);
+  if encoding == ImageEncoding::Png {
+    params.cdp_params.quality = None;
+  }
+  if let Some(c) = clip {
+    if !c.valid(encoding == ImageEncoding::Webp) {
+      return Err(failed("Invalid screenshot bounds".into()));
+    }
+    params.cdp_params.clip = Some(CaptureViewport {
+      x: c.x,
+      y: c.y,
+      width: c.width,
+      height: c.height,
+      scale: 1.0,
+    });
+    params.cdp_params.capture_beyond_viewport = Some(true);
+  }
+  let bytes = page
+    .screenshot(params)
     .await
-    .map_err(|error| ScrapeFailure::Unknown {
-      inner: format!("could not capture the screenshot: {error}"),
-    })?;
-  Ok(Some(captured))
+    .map_err(|e| failed(e.to_string()))?;
+  Ok(Some(format!(
+    "data:image/{label};base64,{}",
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+  )))
 }
 
 // -------------------------------- actions ----------------------------------
@@ -922,12 +1017,12 @@ async fn capture_format_screenshot(
 /// `screenshot`, `write`, `press`, `scroll`, `scrape`, `executeJavascript`
 /// and `pdf` (`Page.printToPDF`). Upstream runs actions in the cloud
 /// fire-engine only; the built-in engine ports the semantics onto CDP.
-async fn execute_actions(
+pub(crate) async fn execute_actions(
   page: &chromiumoxide::Page,
-  meta: &ScrapeMeta,
+  actions: Option<&[Action]>,
   timeout: Duration,
 ) -> Result<Option<ActionsResult>, ScrapeFailure> {
-  let Some(actions) = meta.options.actions.as_ref() else {
+  let Some(actions) = actions else {
     return Ok(None);
   };
   let action_error = |message: String| ScrapeFailure::Unknown {
@@ -1302,6 +1397,12 @@ mod tests {
     let headers = BTreeMap::from([("X-Test".to_string(), "1".to_string())]);
     let body = PlaywrightScrapeRequest {
       url: "https://example.com",
+      viewport: None,
+      color_scheme: None,
+      check_selector: None,
+      actions: None,
+      screenshot: None,
+      mobile: false,
       wait_after_load: 500,
       timeout: Some(15_000),
       headers: Some(&headers),
@@ -1328,6 +1429,12 @@ mod tests {
   fn request_omits_unset_fields_like_json_stringify() {
     let body = PlaywrightScrapeRequest {
       url: "https://example.com",
+      viewport: None,
+      color_scheme: None,
+      check_selector: None,
+      actions: None,
+      screenshot: None,
+      mobile: false,
       wait_after_load: 0,
       timeout: None,
       headers: None,

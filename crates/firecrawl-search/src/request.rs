@@ -8,8 +8,8 @@
 //! optional fields reject explicit nulls; defaults (`limit: 10`, `lang:
 //! "en"`, `origin: "api"`, `timeout: 60000`, `sources: ["web"]`) apply only
 //! when the key is absent; include/exclude domains are trimmed and
-//! lowercased and validated as bare hostnames; both domain filters cannot be
-//! given together; the geo transform fills in country/location from each
+//! lowercased and validated as bare hostnames; domain filters may be combined
+//! when they do not overlap; the geo transform fills in country/location from each
 //! other (Georgia the US state never infers the country GE); string sources
 //! become per-source objects; and string categories become `{type}` objects.
 
@@ -27,6 +27,9 @@ const SEARCH_SCRAPE_FORMATS: &[&str] = &[
   "html",
   "rawHtml",
   "links",
+  "emails",
+  "phoneNumbers",
+  "parse",
   "images",
   "summary",
   "json",
@@ -573,11 +576,48 @@ enum RawCategory {
   Object(PdfCategoryRaw),
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DateRange {
+  #[serde(default)]
+  from: StrictOption<String>,
+  #[serde(default)]
+  to: StrictOption<String>,
+}
+
+impl DateRange {
+  fn tbs(self) -> Result<String, String> {
+    let parse = |iso: String| {
+      chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d")
+        .ok()
+        .filter(|d| iso.len() == 10 && iso.as_str() >= "1000-01-01" && d.to_string() == iso)
+        .ok_or_else(|| "Date must be a valid calendar date in YYYY-MM-DD format".to_string())
+    };
+    let from = optional_field(self.from).map(parse).transpose()?;
+    let to = optional_field(self.to).map(parse).transpose()?;
+    if from.is_none() && to.is_none() {
+      return Err("date must specify at least one of from or to".into());
+    }
+    if from.zip(to).is_some_and(|(start, end)| start > end) {
+      return Err("date.from must be on or before date.to".into());
+    }
+    let mut parts = vec!["cdr:1".to_string()];
+    for (key, date) in [("cd_min", from), ("cd_max", to)] {
+      if let Some(date) = date {
+        parts.push(format!("{key}:{}", date.format("%m/%d/%Y")));
+      }
+    }
+    Ok(parts.join(","))
+  }
+}
+
 /// The raw strict body, `searchRequestSchemaBase`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Raw {
   query: String,
+  #[serde(default)]
+  date: StrictOption<DateRange>,
   #[serde(default)]
   limit: StrictOption<u32>,
   #[serde(default)]
@@ -723,10 +763,10 @@ fn parse_scrape_options(raw: Option<serde_json::Value>) -> Result<Option<ScrapeO
   if screenshots > 1 {
     return Err("You may only specify one screenshot format".to_string());
   }
-  if options.wait_for > 0
+  if options.wait_for.millis() > 0
     && let Some(timeout) = options.timeout
     && timeout > 0
-    && options.wait_for.saturating_mul(2) > timeout
+    && options.wait_for.millis().saturating_mul(2) > timeout
   {
     return Err("waitFor must not exceed half of timeout".to_string());
   }
@@ -860,20 +900,30 @@ fn build_request(raw: Raw) -> Result<SearchRequest, String> {
   };
   let include_domains = normalize_domains(optional_field(raw.include_domains))?;
   let exclude_domains = normalize_domains(optional_field(raw.exclude_domains))?;
-  if include_domains
-    .as_ref()
-    .is_some_and(|list| !list.is_empty())
-    && exclude_domains
-      .as_ref()
-      .is_some_and(|list| !list.is_empty())
+  if let (Some(inc), Some(exc)) = (&include_domains, &exclude_domains)
+    && inc.iter().any(|d| exc.contains(d))
   {
-    return Err("includeDomains and excludeDomains cannot both be specified".to_string());
+    return Err("includeDomains and excludeDomains cannot contain the same domain".into());
   }
   let scrape_options = parse_scrape_options(optional_field(raw.scrape_options))?;
-  let tbs = optional_field(raw.tbs);
+  let mut tbs = optional_field(raw.tbs);
+  let date = optional_field(raw.date);
+  let has_date = date.is_some();
+  if let Some(range) = date {
+    if tbs.is_some()
+      || raw.sources.0.as_ref().is_some_and(|sources| {
+        sources
+          .iter()
+          .any(|s| matches!(s, RawSource::Object(RawSourceObject::Web(w)) if w.tbs.0.is_some()))
+      })
+    {
+      return Err("Cannot specify both date and tbs".into());
+    }
+    tbs = Some(range.tbs()?);
+  }
   let filter = optional_field(raw.filter);
   let (country, location) = resolve_geo(optional_field(raw.country), optional_field(raw.location));
-  let sources = normalize_sources(
+  let mut sources = normalize_sources(
     optional_field(raw.sources),
     tbs.clone(),
     filter.clone(),
@@ -881,6 +931,13 @@ fn build_request(raw: Raw) -> Result<SearchRequest, String> {
     country.clone(),
     location.clone(),
   )?;
+  if has_date {
+    for source in &mut sources {
+      if let SearchSource::Web { tbs: value, .. } | SearchSource::News { tbs: value, .. } = source {
+        value.clone_from(&tbs);
+      }
+    }
+  }
   let categories = normalize_categories(optional_field(raw.categories))?;
   Ok(SearchRequest {
     query: raw.query,
@@ -1046,10 +1103,23 @@ mod tests {
 
   // Ported from __tests__/snips/v2/search.test.ts.
   #[test]
-  fn rejects_include_domains_with_exclude_domains() {
-    assert!(parse(
-      r#"{"query": "firecrawl", "includeDomains": ["firecrawl.dev"], "excludeDomains": ["example.com"]}"#
-    ).is_err());
+  fn domain_filters_and_calendar_dates() -> Result<(), serde_json::Error> {
+    let req = parse(
+      r#"{"query":"x","includeDomains":["firecrawl.dev"],"excludeDomains":["example.com"],"date":{"from":"2024-02-29","to":"2024-03-01"}}"#,
+    )?;
+    assert_eq!(
+      req.tbs.as_deref(),
+      Some("cdr:1,cd_min:02/29/2024,cd_max:03/01/2024")
+    );
+    for bad in [
+      r#"{"query":"x","includeDomains":["A.com"],"excludeDomains":["a.com"]}"#,
+      r#"{"query":"x","date":{"from":"2025-02-29"}}"#,
+      r#"{"query":"x","date":{"from":"2025-02-01","to":"2025-01-01"}}"#,
+      r#"{"query":"x","date":{"to":"2024-02-29"},"sources":[{"type":"web","tbs":"w"}]}"#,
+    ] {
+      assert!(parse(bad).is_err());
+    }
+    Ok(())
   }
 
   #[test]

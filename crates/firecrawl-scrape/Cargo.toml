@@ -18,6 +18,7 @@ chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"
 encoding_rs.workspace = true
 futures.workspace = true
 htmd.workspace = true
+kuchikiki.workspace = true
 psl.workspace = true
 regex.workspace = true
 reqwest.workspace = true

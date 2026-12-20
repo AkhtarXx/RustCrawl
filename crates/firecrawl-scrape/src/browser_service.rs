@@ -45,11 +45,17 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// The `/scrape` request body, `UrlModel` in api.ts.
 #[derive(Debug, Default, Deserialize)]
 pub struct BrowserRequest {
+  pub screenshot: Option<firecrawl_types::options::Format>,
+  pub actions: Option<Vec<firecrawl_types::options::Action>>,
   pub url: Option<String>,
   pub wait_after_load: Option<u64>,
   pub timeout: Option<u64>,
   pub headers: Option<BTreeMap<String, String>>,
   pub check_selector: Option<String>,
+  pub viewport: Option<firecrawl_types::options::Viewport>,
+  pub color_scheme: Option<firecrawl_types::options::ColorScheme>,
+  #[serde(default)]
+  pub mobile: bool,
   pub skip_tls_verification: Option<bool>,
 }
 
@@ -57,6 +63,12 @@ pub struct BrowserRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserPage {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub etag: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub screenshot: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub actions: Option<firecrawl_types::document::ActionsResult>,
   pub content: String,
   pub page_status_code: i32,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,6 +87,9 @@ impl BrowserPage {
     Self {
       content: String::new(),
       page_status_code: 403,
+      etag: None,
+      screenshot: None,
+      actions: None,
       content_type: None,
       content_is_raw_markdown: None,
       url: None,
@@ -159,8 +174,25 @@ impl BrowserService {
           .map(|extension| format!("*.{extension}")),
       );
     }
+    if request
+      .viewport
+      .as_ref()
+      .is_some_and(|v| !(240..=7680).contains(&v.width) || !(240..=4320).contains(&v.height))
+    {
+      return Err(BrowserError::BadRequest("Invalid viewport dimensions"));
+    }
+    let controls = firecrawl_types::ScrapeOptions {
+      actions: request.actions.clone(),
+      formats: request.screenshot.iter().cloned().collect(),
+      ..Default::default()
+    };
+    controls
+      .validate()
+      .map_err(|_| BrowserError::BadRequest("Invalid browser controls"))?;
     let settings = PageSettings {
-      mobile: false,
+      mobile: request.mobile,
+      viewport: request.viewport.clone(),
+      color_scheme: request.color_scheme,
       blocked_files,
       skip_tls_verification: request.skip_tls_verification.unwrap_or(false),
     };
@@ -181,7 +213,7 @@ impl BrowserService {
       })?;
     let page = &opened.page;
     tokio::time::timeout(budget.saturating_sub(started.elapsed()), async {
-      apply_request_headers(page, request.headers.as_ref(), false, &target).await?;
+      apply_request_headers(page, request.headers.as_ref(), request.mobile, &target).await?;
       self.load(page, request, &target).await
     })
     .await
@@ -230,6 +262,13 @@ impl BrowserService {
       wait_for_selector(page, selector, timeout).await?;
     }
 
+    let actions = crate::playwright::execute_actions(page, request.actions.as_deref(), timeout)
+      .await
+      .map_err(|e| BrowserError::Failed(e.to_string()))?;
+    let screenshot =
+      crate::playwright::capture_format_screenshot(page, request.screenshot.as_ref())
+        .await
+        .map_err(|e| BrowserError::Failed(e.to_string()))?;
     // JSON and text come back as the server sent them, not as the document
     // Chrome builds to display them.
     let content_is_raw_markdown =
@@ -248,6 +287,9 @@ impl BrowserService {
     Ok(BrowserPage {
       content,
       page_status_code: document.status,
+      etag: document.etag,
+      actions,
+      screenshot,
       content_type: document.content_type,
       content_is_raw_markdown: content_is_raw_markdown.then_some(true),
       url,

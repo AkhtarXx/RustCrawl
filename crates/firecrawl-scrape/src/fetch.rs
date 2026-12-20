@@ -321,6 +321,7 @@ pub fn decode_html_buffer(buf: &[u8], content_type: Option<&str>) -> DecodedHtml
 /// What a fetch produced, the fetch-engine subset of `EngineScrapeResult`.
 #[derive(Debug, Clone)]
 pub struct FetchedPage {
+  pub etag: Option<String>,
   pub url: String,
   pub html: String,
   pub status_code: i32,
@@ -412,6 +413,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
     };
     let result = result.map_err(|message| ScrapeFailure::Unknown { inner: message })?;
     let page = FetchedPage {
+      etag: None,
       url: result.url.clone().unwrap_or_else(|| url.to_string()),
       html: result.body,
       status_code: result.status as i32,
@@ -441,6 +443,11 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
 
   let status_code = response.status().as_u16() as i32;
   let final_url = response.url().to_string();
+  let etag = response
+    .headers()
+    .get(reqwest::header::ETAG)
+    .and_then(|v| v.to_str().ok())
+    .map(str::to_string);
   let content_type = response
     .headers()
     .get(reqwest::header::CONTENT_TYPE)
@@ -458,10 +465,43 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
       )
     })
     .collect();
-  let buf = response
-    .bytes()
-    .await
-    .map_err(|error| classify_fetch_error(&error, meta))?;
+  let buf = if meta.options.has_format("rawBase64") {
+    let limit = crate::pdf::PDF_DOWNLOAD_MAX_FILE_SIZE;
+    let too_large =
+      || ScrapeFailure::unsupported_file(&crate::download::file_size_limit_reason(limit));
+    if response.content_length().is_some_and(|n| n > limit) {
+      return Err(too_large());
+    }
+    let mut response = response;
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(chunk) = response
+      .chunk()
+      .await
+      .map_err(|e| classify_fetch_error(&e, meta))?
+    {
+      if bytes.len().saturating_add(chunk.len()) as u64 > limit {
+        return Err(too_large());
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    bytes.freeze()
+  } else {
+    response
+      .bytes()
+      .await
+      .map_err(|error| classify_fetch_error(&error, meta))?
+  };
+  if meta.options.only_raw_base64() {
+    return Ok(FetchedPage {
+      etag,
+      url: final_url,
+      html: String::new(),
+      status_code,
+      content_type,
+      charset: None,
+      body: Some(buf),
+    });
+  }
 
   let decoded = decode_html_buffer(&buf, content_type.as_deref());
 
@@ -473,6 +513,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
   specialty_scrape_check_with_image(content_type.as_deref(), meta.image_ocr_for_url)?;
 
   Ok(FetchedPage {
+    etag,
     url: final_url,
     html: decoded.text,
     status_code,

@@ -192,7 +192,7 @@ pub fn parse_sitemap_mode(value: &str) -> Option<SitemapMode> {
 /// `waitFor` must not exceed half of `timeout`.
 fn wait_for_refine(options: &ScrapeOptions) -> Result<(), String> {
   if let Some(timeout) = options.timeout
-    && options.wait_for > timeout / 2
+    && options.wait_for.millis() > timeout / 2
   {
     return Err("waitFor must not exceed half of timeout".to_string());
   }
@@ -274,7 +274,7 @@ fn validate_webhook(webhook: Option<&Value>) -> Result<(), ApiError> {
   };
   let url = webhook.as_str().or_else(|| webhook.get("url")?.as_str());
   if !url.is_some_and(|url| url::Url::parse(url).is_ok()) {
-    return refuse("webhook must be a valid URL or an object with a valid url");
+    return refuse("Bad Request");
   }
   let Some(fields) = webhook.as_object() else {
     return Ok(());
@@ -328,9 +328,68 @@ fn validate_path_filters(include: &[String], exclude: &[String]) -> Result<(), A
   }
 }
 
+/// Validate literal destinations before allocating jobs. DNS and redirects
+/// are independently checked again by the outgoing HTTP client.
+fn admit_url(input: &str, allow_local: bool) -> Result<String, String> {
+  let normalized = firecrawl_types::url::normalize_protocol(input);
+  let target = url::Url::parse(&normalized).map_err(|_| "Bad Request")?;
+  if !matches!(target.scheme(), "http" | "https") {
+    return Err("Bad Request".into());
+  }
+  firecrawl_types::net::check_url_target(&target, allow_local)
+    .map_err(|_| "URL targets a private, loopback, or reserved address")?;
+  validate_request_url(input).map_err(|_| "Bad Request".into())
+}
+
+fn check_model(options: &ScrapeOptions, config: &firecrawl_types::Config) -> Result<(), ApiError> {
+  if [
+    &config.openai_api_key,
+    &config.openai_base_url,
+    &config.ollama_base_url,
+  ]
+  .into_iter()
+  .any(|key| key.as_deref().is_some_and(|value| !value.trim().is_empty()))
+  {
+    return Ok(());
+  }
+  let required = options
+    .formats
+    .iter()
+    .map(|f| f.kind())
+    .find(|kind| matches!(*kind, "json" | "summary" | "question" | "query"))
+    .map(|kind| format!("The \"{kind}\" format"))
+    .or_else(|| {
+      options
+        .check_prompt_injection
+        .then(|| "checkPromptInjection".into())
+    })
+    .or_else(|| {
+      options
+        .only_clean_content
+        .then(|| "onlyCleanContent".into())
+    });
+  if let Some(feature) = required {
+    return Err(ApiError::Coded {
+      status: StatusCode::BAD_REQUEST,
+      code: "LLM_NOT_CONFIGURED",
+      message: format!(
+        "{feature} requires an LLM provider. Set OPENAI_API_KEY, OPENAI_BASE_URL or OLLAMA_BASE_URL on the server."
+      ),
+    });
+  }
+  Ok(())
+}
+
 /// Validates scrape options with the zod refinements, answering 400 with the
 /// refinement message like the original's ZodError handling.
 pub(crate) fn validate_scrape_options(options: &ScrapeOptions) -> Result<(), ApiError> {
+  firecrawl_scrape::structured::validate(options)
+    .map_err(|message| ApiError::BadRequest { message })?;
+  if options.wait_for.millis() > 60_000 || options.timeout.is_some_and(|ms| ms < 1_000) {
+    return Err(ApiError::BadRequest {
+      message: "Bad Request".into(),
+    });
+  }
   if let Err(message) = options.validate() {
     return Err(ApiError::BadRequest { message });
   }
@@ -485,9 +544,11 @@ pub async fn scrape_controller(
       ScrapeOptions::KEYS,
     ],
   )?;
-  let url =
-    validate_request_url(&request.url).map_err(|message| ApiError::BadRequest { message })?;
+  let url = admit_url(&request.url, state.config.allow_local_webhooks)
+    .map_err(|message| ApiError::BadRequest { message })?;
+  request.options.lift_check_prompt_injection();
   validate_scrape_options(&request.options)?;
+  check_model(&request.options, &state.config)?;
   request.options.apply_request_transforms();
 
   let job_id = Uuid::now_v7().to_string();
@@ -691,15 +752,14 @@ pub async fn crawl_controller(
   let pre_normalized_body = raw.clone();
   let mut request: CrawlRequest = parse_strict(raw, &[CRAWL_KEYS])?;
 
-  let url =
-    validate_request_url(&request.url).map_err(|message| ApiError::BadRequest { message })?;
+  let url = admit_url(&request.url, state.config.allow_local_webhooks)
+    .map_err(|message| ApiError::BadRequest { message })?;
   validate_scrape_options(&request.scrape_options)?;
   if let Some(delay) = request.delay
     && (delay <= 0.0 || delay > 60.0)
   {
     return Err(ApiError::BadRequest {
-      message: "The delay parameter is measured in seconds and cannot exceed 60 seconds."
-        .to_string(),
+      message: "Bad Request".to_string(),
     });
   }
   validate_webhook(request.webhook.as_ref())?;
@@ -803,8 +863,7 @@ pub async fn crawl_controller(
       if generated_delay.is_some_and(|delay| delay > 60.0) {
         return Err(ApiError::PlainWithJob {
           status: StatusCode::BAD_REQUEST,
-          message: "The delay parameter is measured in seconds and cannot exceed 60 seconds."
-            .to_string(),
+          message: "Bad Request".to_string(),
           job_id: id,
         });
       }
@@ -1664,15 +1723,15 @@ pub async fn batch_scrape_controller(
   let mut invalid: Vec<String> = Vec::new();
   if request.ignore_invalid_urls {
     for url in &request.urls {
-      match validate_request_url(url) {
+      match admit_url(url, state.config.allow_local_webhooks) {
         Ok(normalized) => urls.push(normalized),
         Err(_) => invalid.push(url.clone()),
       }
     }
   } else {
     for url in &request.urls {
-      let normalized =
-        validate_request_url(url).map_err(|message| ApiError::BadRequest { message })?;
+      let normalized = admit_url(url, state.config.allow_local_webhooks)
+        .map_err(|message| ApiError::BadRequest { message })?;
       urls.push(normalized);
     }
   }
@@ -2076,11 +2135,11 @@ pub async fn map_controller(
   let request: MapRequest = parse_strict(raw.clone(), &[MAP_KEYS])?;
   validate_path_filters(&request.include_paths, &request.exclude_paths)?;
 
-  let mut url =
-    validate_request_url(&request.url).map_err(|message| ApiError::BadRequest { message })?;
+  let mut url = admit_url(&request.url, state.config.allow_local_webhooks)
+    .map_err(|message| ApiError::BadRequest { message })?;
   if request.limit < 1.0 || request.limit > MAX_MAP_LIMIT {
     return Err(ApiError::BadRequest {
-      message: "limit must be between 1 and 100000".to_string(),
+      message: "Bad Request".to_string(),
     });
   }
   if matches!(request.timeout, Some(0)) {
@@ -2763,13 +2822,29 @@ mod tests {
   }
 
   #[test]
+  fn early_destination_check_preserves_test_only_opt_in() {
+    for host in [
+      "127.0.0.1",
+      "10.0.0.1",
+      "localhost",
+      "x.localhost",
+      "metadata.goog",
+    ] {
+      assert!(admit_url(&format!("http://{host}/"), false).is_err());
+    }
+    assert!(admit_url("http://127.0.0.1:8099/a", true).is_ok());
+    assert!(admit_url("https://example.org", false).is_ok());
+    assert!(admit_url("https://metadata.goog/", true).is_err());
+  }
+
+  #[test]
   fn wait_for_refine_bounds_wait_for() {
     let mut options = ScrapeOptions::default();
     assert!(wait_for_refine(&options).is_ok());
     options.timeout = Some(10_000);
-    options.wait_for = 4_000;
+    options.wait_for = firecrawl_types::options::WaitFor::Milliseconds(4_000);
     assert!(wait_for_refine(&options).is_ok());
-    options.wait_for = 6_000;
+    options.wait_for = firecrawl_types::options::WaitFor::Milliseconds(6_000);
     assert!(
       matches!(wait_for_refine(&options), Err(message) if message == "waitFor must not exceed half of timeout")
     );

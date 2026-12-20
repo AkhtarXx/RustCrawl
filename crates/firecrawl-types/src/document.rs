@@ -42,7 +42,7 @@ pub struct DocumentMetadata {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub keywords: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub robots: Option<String>,
+  pub robots: Option<serde_json::Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub og_title: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +255,14 @@ pub struct Document {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub links: Option<Vec<String>>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub links_with_text: Option<Vec<serde_json::Value>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub emails: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub phone_numbers: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub parsed: Option<serde_json::Value>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub images: Option<Vec<String>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub screenshot: Option<String>,
@@ -352,7 +360,7 @@ mod metadata_tests {
       ("statusCode".to_string(), json!("not a number")),
     ]);
     assert_eq!(metadata.title.as_deref(), Some("Page"));
-    assert_eq!(metadata.robots.as_deref(), Some("index, follow"));
+    assert_eq!(metadata.robots, Some(json!(["index", "follow"])));
     assert_eq!(metadata.status_code, 200);
     let value = serde_json::to_value(&metadata).expect("serialize");
     assert_eq!(value.get("viewport"), Some(&json!("width=device-width")));

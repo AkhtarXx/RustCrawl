@@ -252,7 +252,11 @@ pub fn build_feature_flags(
     }
   }
 
-  if options.wait_for != 0 {
+  if options.wait_for.millis() != 0
+    || options.wait_for.selector().is_some()
+    || options.viewport.is_some()
+    || options.color_scheme.is_some()
+  {
     flags.insert(FeatureFlag::WaitFor);
   }
   if internal.atsv {
@@ -859,7 +863,7 @@ mod tests {
   #[test]
   fn feature_flags_built_from_options() {
     let options = ScrapeOptions {
-      wait_for: 5_000,
+      wait_for: firecrawl_types::options::WaitFor::Milliseconds(5_000),
       mobile: true,
       block_ads: false,
       ..ScrapeOptions::default()
@@ -883,7 +887,7 @@ mod tests {
   #[test]
   fn scrape_meta_derives_flags_and_defaults() {
     let options = ScrapeOptions {
-      wait_for: 1_000,
+      wait_for: firecrawl_types::options::WaitFor::Milliseconds(1_000),
       ..ScrapeOptions::default()
     };
     let meta = ScrapeMeta::new(

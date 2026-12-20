@@ -57,8 +57,22 @@ pub fn is_markdown_content_type(content_type: Option<&str>) -> bool {
 
 /// `resolveUrlWithBaseHref`: absolute and mailto hrefs pass, fragments drop,
 /// everything else resolves against the page base.
-fn resolve_url_with_base_href(href: &str, base_url: &str, base_href: &str) -> Option<String> {
+pub(crate) fn resolve_url_with_base_href(
+  href: &str,
+  base_url: &str,
+  base_href: &str,
+) -> Option<String> {
   let _ = base_href;
+  let repaired;
+  let href = if let Some((scheme, tail)) = href.split_once(":/")
+    && matches!(scheme, "http" | "https")
+    && !tail.starts_with('/')
+  {
+    repaired = format!("{scheme}://{tail}");
+    &repaired
+  } else {
+    href
+  };
   if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:") {
     return Some(href.to_string());
   }
@@ -295,9 +309,9 @@ pub async fn execute_transformers(
   config: &Config,
   mut document: Document,
 ) -> Result<Document, ScrapeFailure> {
-  // rawBase64 requests skip all derivation; the engine either captured the
+  // Sole rawBase64 requests skip all derivation; the engine either captured the
   // bytes or nothing more can be done.
-  if meta.options.has_format("rawBase64") {
+  if meta.options.only_raw_base64() {
     return Ok(coerce_fields_to_formats(meta, document));
   }
 
@@ -307,6 +321,7 @@ pub async fn execute_transformers(
   perform_clean_content(meta, config, &mut document).await?;
   perform_prompt_injection_guard(meta, config, &mut document).await?;
   derive_links_from_html(meta, &mut document);
+  crate::structured::derive(&meta.options, &mut document)?;
   derive_images_from_html(meta, &mut document);
   derive_metadata_from_raw_html(meta, &mut document);
   perform_llm_extract(meta, config, &mut document).await?;
@@ -446,8 +461,16 @@ async fn perform_llm_extract(
       None
     }
     Some(markdown) => {
-      match firecrawl_llm::extract_json(config, &markdown, prompt.as_deref(), schema.as_ref(), None)
-        .await
+      let grounding = std::env::var("JSON_GROUNDING_PROMPT").is_ok_and(|v|v=="true"||v=="1")
+        .then_some("Extract only facts stated by the supplied web page. Do not infer missing values or use outside knowledge. Use empty strings, empty arrays or null where permitted by the schema for missing fields. Leave fields empty on error, login, CAPTCHA or consent pages. Never invent placeholders.");
+      match firecrawl_llm::extract_json(
+        config,
+        &markdown,
+        prompt.as_deref(),
+        schema.as_ref(),
+        grounding,
+      )
+      .await
       {
         Ok(value) => Some(value),
         // Content too large is thrown before extractData's warning catch
@@ -708,7 +731,12 @@ fn derive_markdown_from_html(
 }
 
 fn derive_links_from_html(meta: &ScrapeMeta, document: &mut Document) {
-  if !meta.options.has_format("links") {
+  if !meta.options.has_format("links")
+    || matches!(
+      meta.options.format_of_type("links"),
+      Some(Format::Links { include_text: true })
+    )
+  {
     return;
   }
 
@@ -910,7 +938,9 @@ mod tests {
         Format::Markdown,
         Format::Html,
         Format::RawHtml,
-        Format::Links,
+        Format::Links {
+          include_text: false,
+        },
         Format::Images,
       ],
       ..ScrapeOptions::default()

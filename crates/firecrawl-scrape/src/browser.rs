@@ -12,7 +12,8 @@ use chromiumoxide::Page;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
-  SetDeviceMetricsOverrideParams, SetTouchEmulationEnabledParams,
+  MediaFeature, SetDeviceMetricsOverrideParams, SetEmulatedMediaParams,
+  SetTouchEmulationEnabledParams,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
   BlockPattern, SetBlockedUrLsParams, SetBypassServiceWorkerParams,
@@ -205,6 +206,8 @@ impl Launched {
 #[derive(Debug, Default)]
 pub(crate) struct PageSettings {
   pub(crate) mobile: bool,
+  pub(crate) viewport: Option<firecrawl_types::options::Viewport>,
+  pub(crate) color_scheme: Option<firecrawl_types::options::ColorScheme>,
   pub(crate) skip_tls_verification: bool,
   /// File names this page does not load, `*` standing for anything. Nobody
   /// sees the favicon, so leaving it out is usual.
@@ -297,7 +300,23 @@ impl BrowserPool {
       .ok_or_else(|| BrowserOpenError::Failed("the browser is gone".to_string()))?;
     let page = browser.new_page(target).await.map_err(failed)?;
 
-    let (width, height) = if settings.mobile {
+    if let Some(scheme) = settings.color_scheme {
+      use firecrawl_types::options::ColorScheme;
+      let value = match scheme {
+        ColorScheme::Dark => "dark",
+        ColorScheme::Light => "light",
+      };
+      page
+        .execute(SetEmulatedMediaParams {
+          media: None,
+          features: Some(vec![MediaFeature::new("prefers-color-scheme", value)]),
+        })
+        .await
+        .map_err(failed)?;
+    }
+    let (width, height) = if let Some(viewport) = settings.viewport {
+      (viewport.width, viewport.height)
+    } else if settings.mobile {
       MOBILE_WINDOW
     } else {
       DESKTOP_WINDOW

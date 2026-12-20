@@ -537,8 +537,8 @@ pub fn parse_strict<T: serde::de::DeserializeOwned>(
   if let Some(scrape_options) = body.get("scrapeOptions") {
     check_keys(scrape_options, &[firecrawl_types::ScrapeOptions::KEYS])?;
   }
-  serde_json::from_value(body).map_err(|error| ApiError::BadRequest {
-    message: error.to_string(),
+  serde_json::from_value(body).map_err(|_| ApiError::BadRequest {
+    message: "Bad Request".to_string(),
   })
 }
 
@@ -554,10 +554,9 @@ fn check_keys(value: &serde_json::Value, keys: &[&[&str]]) -> Result<(), ApiErro
     return Ok(());
   }
   Err(ApiError::BadRequest {
-    message: format!(
-      "Unrecognized key in body -- please review the v2 API documentation for request body changes: {}",
-      unknown.join(", ")
-    ),
+    message:
+      "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+        .to_string(),
   })
 }
 
@@ -585,7 +584,7 @@ mod tests {
     assert!(parse(serde_json::json!({ "url": "x", "scrapeOptions": { "waitFor": 1 } })).is_ok());
     let refused = parse(serde_json::json!({ "url": "x", "maxDepth": 1 }));
     assert!(
-      matches!(refused, Err(ApiError::BadRequest { message }) if message.ends_with(": maxDepth"))
+      matches!(refused, Err(ApiError::BadRequest { message }) if message.starts_with("Unrecognized key in body"))
     );
     assert!(parse(serde_json::json!({ "url": "x", "scrapeOptions": { "formatz": [] } })).is_err());
   }
