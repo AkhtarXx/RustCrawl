@@ -25,9 +25,9 @@ def workload(index, profile):
     if profile in ("browser", "search"):
         return profile
     slot = index % 100
-    if profile == "mixed" and slot < 2:
+    if profile in ("mixed", "soak") and slot < 2:
         return "browser"
-    if profile == "mixed" and slot < 12:
+    if (profile == "mixed" and slot < 12) or (profile == "soak" and slot < 8):
         return "search"
     if slot < 15:
         return "slow"
@@ -281,7 +281,7 @@ if __name__ == "__main__":
     parser.add_argument("--rust", required=True, type=loopback_url)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--levels", type=int, nargs="+", default=[100, 250, 500, 1000])
-    parser.add_argument("--profile", choices=["http", "mixed", "browser", "search"], default="http")
+    parser.add_argument("--profile", choices=["http", "mixed", "soak", "browser", "search"], default="http")
     parser.add_argument("--only", choices=["original", "rust"], help="run diagnostics for one stack")
     parser.add_argument("--hold", type=int, default=60)
     parser.add_argument("--requests", type=int, default=0, help="run this many total requests per stack at each client level")

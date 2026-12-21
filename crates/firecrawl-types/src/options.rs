@@ -751,6 +751,11 @@ mod tests {
         languages: None,
       }),
       use_mock: Some(String::new()),
+      viewport: Some(Viewport {
+        width: 640,
+        height: 480,
+      }),
+      color_scheme: Some(ColorScheme::Dark),
       ..ScrapeOptions::default()
     };
     let value = serde_json::to_value(full).expect("serialize");

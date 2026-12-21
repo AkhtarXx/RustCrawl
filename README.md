@@ -6,6 +6,8 @@
 
 ## Performance
 
+The numbers below describe previous releases. For the current source coverage and remaining API differences, see the [38-commit review](docs/UPSTREAM-REVIEW.md).
+
 Ten Cloudflare API replicas and ten independent generators ran eight matched HTTP/2 tiers against controlled scrape fixtures. Each tier offered 100,000 requests per stack. p99 is the per-generator range across all attempts, including client queue time.
 
 | Measured in flight | RustCrawl | Pinned Firecrawl |
@@ -54,7 +56,7 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers and BullMQ on Redis |
 
-The audit covers **1,573 tracked upstream entries** at a pinned commit. Of **215 in-scope files under `apps/api/src`**, 94 have a Rust reimplementation, 54 have a replacement, 50 are partial, and 17 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 9d4422d](https://github.com/firecrawl/firecrawl/tree/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0). Of **226 in-scope files under `apps/api/src`**, 87 have a Rust reimplementation, 54 have a replacement, 64 are partial, and 21 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 

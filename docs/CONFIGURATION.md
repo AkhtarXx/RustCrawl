@@ -27,6 +27,8 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | `LOGGING_LEVEL` | unset | `NONE`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE` |
 | `ENV` | unset | Environment tag (compose sets `local`) |
 
+For a custom Rust browser service, set `RUSTCRAWL_BROWSER_EXTENSIONS=true` in the API and worker process environments to forward the extended selector, screenshot and viewport options. The bundled Compose endpoint enables these automatically. A third-party sidecar must support these fields. Set `JSON_GROUNDING_PROMPT=true` to opt into additional grounding instructions for JSON extraction. This applies to the whole process and requires a configured model. It does not guarantee factual output.
+
 ### Concurrency
 
 | Variable | Default | Purpose |

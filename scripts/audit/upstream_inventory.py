@@ -10,7 +10,7 @@ import re
 import subprocess
 
 
-BASELINE = "182a014c39a5d240762404e0072726900a31ba31"
+BASELINE = "9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0"
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = "apps/api/native/crates/firecrawl-core/"
 FIELDS = ("upstream_path", "git_object", "scope", "status", "rust_paths", "evidence")
@@ -115,14 +115,17 @@ def main():
     writer.writerow(FIELDS)
     count = 0
     for path, kind, oid in source_paths(args.upstream):
-        writer.writerow((path, oid, *classify(args.upstream, path, kind, oid, rules)))
+        disposition = classify(args.upstream, path, kind, oid, rules)
+        if disposition[1] == "unverified counterpart":
+            raise SystemExit(f"Review the unmapped runtime path {path}")
+        writer.writerow((path, oid, *disposition))
         count += 1
     data = stream.getvalue()
     if args.check:
         if output.read_text(encoding="utf-8") != data:
             raise SystemExit("Ledger differs from the pinned tree and reviewed mapping.")
     else:
-        output.write_text(data, encoding="utf-8")
+        output.write_text(data, encoding="utf-8", newline="\n")
     print(f"Verified {count} tracked entries at {BASELINE}")
 
 
