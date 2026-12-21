@@ -20,6 +20,8 @@ A replacement can change observable behavior. For example, BullMQ on Redis repla
 
 ## Remaining gaps
 
+[Implementation and verification plan for all 80 open files](REMAINING-GAPS.md)
+
 The latest review revisited the 14 missing and 71 partial files recorded for `0121149`. The new counts reflect the following transitions.
 
 | Earlier status | Current status | Paths | What changed |
