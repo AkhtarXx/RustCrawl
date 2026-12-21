@@ -74,8 +74,13 @@ pub(crate) async fn recognize_image(
       engine: "image".to_string(),
     });
   }
+  use base64::Engine as _;
   Ok(EngineScrapeResult {
     url,
+    raw_base64: meta
+      .options
+      .has_format("rawBase64")
+      .then(|| base64::engine::general_purpose::STANDARD.encode(data)),
     html: md_html::markdown_to_html(&text),
     markdown: Some(text),
     status_code,

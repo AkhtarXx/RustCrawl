@@ -21,7 +21,10 @@ use crate::meta::{FeatureFlag, ScrapeMeta};
 
 /// `scrapeDocument`.
 pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeFailure> {
-  // No size cap, like the original's fetchFileToBuffer call. The response
+  use base64::Engine as _;
+  let capture = meta.options.has_format("rawBase64");
+  let limit = capture.then_some(crate::pdf::PDF_DOWNLOAD_MAX_FILE_SIZE);
+  // Bound combined responses before encoding. The response
   // status is deliberately not checked: a 401/403/429 body comes back as an
   // HTML page and is classified by the content-type check below, exactly
   // like the original.
@@ -30,7 +33,7 @@ pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
     status_code,
     content_type,
     bytes,
-  } = download::fetch_file_to_buffer(meta, None).await?;
+  } = download::fetch_file_to_buffer(meta, limit).await?;
 
   // Validate the content type only on direct downloads (there are no
   // prefetches here). A server-declared non-document type means this engine
@@ -49,6 +52,7 @@ pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
   let extension = document_extension_from_content_type(content_type.as_deref())
     .or_else(|| document_extension_from_url(&url));
 
+  let raw_base64 = capture.then(|| base64::engine::general_purpose::STANDARD.encode(&bytes));
   let hint = extension.map(str::to_string);
   let markdown = match tokio::task::spawn_blocking(move || {
     firecrawl_core::parsers::document::convert_document_bytes_to_markdown(&bytes, hint)
@@ -66,6 +70,7 @@ pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
 
   Ok(EngineScrapeResult {
     url,
+    raw_base64,
     html: crate::md_html::markdown_to_html(&markdown),
     markdown: Some(markdown),
     status_code,

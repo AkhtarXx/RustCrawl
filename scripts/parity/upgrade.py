@@ -25,11 +25,19 @@ HTML = """<!doctype html><html role="main"><head>
 }, 250)</script></body></html>"""
 
 
+FILES = {
+    "/parse-text.pdf": "application/pdf",
+    "/sample.docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
 class Site(BaseHTTPRequestHandler):
     def do_GET(self):
         raw = HTML.encode()
+        if self.path in FILES:
+            raw = (Path(__file__).parent / "fx" / self.path[1:]).read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", FILES.get(self.path, "text/html; charset=utf-8"))
         self.send_header("ETag", '"review-38"')
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -68,13 +76,23 @@ def main():
         check("combined-rawBase64", data.get("rawBase64") == base64.b64encode(HTML.encode()).decode())
         check("contact-email", data.get("emails") == ["team@example.org"])
         check("contact-phone", data.get("phoneNumbers") == ["+14155550199"])
-        check("nested-css", data.get("parsed") == {"items": [{"name": "Red", "href": "/red"}, {"name": "Blue", "href": None}]})
+        # Upstream runs performParse after transformHtml resolves href values.
+        parsed = data.get("parsed")
+        check("nested-css", parsed == {"items": [
+            {"name": "Red", "href": origin + "/red"}, {"name": "Blue", "href": None}]})
         check("links-with-text", data.get("linksWithText") == [{"url": origin + "/red", "text": "Order"}])
         meta = data.get("metadata", {})
         check("etag", meta.get("etag") == '"review-38"')
         check("canonical", meta.get("canonicalUrl") == "https://example.org/notes")
         check("json-ld", meta.get("jsonLd") == [{"@type": "Article", "name": "Technical notes"}])
         check("headings", any(h.get("text") == "Technical notes" for h in meta.get("headings", [])))
+        for path in ("/", *FILES):
+            source = HTML.encode() if path == "/" else (Path(__file__).parent / "fx" / path[1:]).read_bytes()
+            status, combined, _ = scrape(url=origin + path, formats=["rawBase64", "markdown"])
+            suffix = "html" if path == "/" else path.split(".")[-1]
+            check("combined-default-" + suffix,
+                  status == 200 and combined.get("rawBase64") == base64.b64encode(source).decode()
+                  and bool((combined.get("markdown") or "").strip()))
         status, data, _ = scrape(waitFor="#ready", colorScheme="dark", viewport={"width": 640, "height": 480},
                                  formats=["markdown", {"type": "screenshot", "format": "png",
                                           "clip": {"x": 1, "y": 2, "width": 170, "height": 90}}])
@@ -96,7 +114,8 @@ def main():
         check("no-model-preflight", status == 400 and code == "LLM_NOT_CONFIGURED")
         site.shutdown()
         server.join()
-    report = {"passed": sum(results.values()), "total": len(results), "checks": results}
+    report = {"passed": sum(results.values()), "total": len(results), "checks": results,
+              "observed_nested_css": json.loads(json.dumps(parsed).replace(origin, "<fixture>"))}
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if not all(results.values()):
         raise SystemExit(1)

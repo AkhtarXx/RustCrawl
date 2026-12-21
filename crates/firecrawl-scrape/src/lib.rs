@@ -303,6 +303,16 @@ async fn scrape_url_loop(
       || std::env::var("RUSTCRAWL_BROWSER_EXTENSIONS").is_ok_and(|v| v == "true"),
   );
 
+  // A renderer supplies a DOM snapshot, not the original response bytes.
+  // Keep file engines so a combined request can parse the same download.
+  if meta.options.has_format("rawBase64") {
+    fallback_list.retain(|entry| {
+      matches!(
+        entry.engine,
+        Engine::Fetch | Engine::Document | Engine::Pdf | Engine::Image
+      )
+    });
+  }
   if meta.options.wait_for.selector().is_some()
     || meta.options.viewport.is_some()
     || meta.options.color_scheme.is_some()
@@ -461,13 +471,13 @@ fn check_success_factors(
   result: &EngineScrapeResult,
 ) -> Result<(), ScrapeFailure> {
   let needs_markdown = meta.options.needs_markdown() || meta.needs_markdown;
-  let has_raw_base64 = meta.options.only_raw_base64();
+  let raw_only = meta.options.only_raw_base64();
 
   // The markdown the quality check inspects, chosen exactly like the
   // original's cascade: rawBase64 presence, sitemap/robots-txt internals and
   // non-markdown requests check the HTML itself; large HTML skips conversion;
   // an engine-native markdown wins; everything else derives it.
-  let check_markdown = if has_raw_base64 {
+  let check_markdown = if raw_only {
     result
       .raw_base64
       .as_deref()
@@ -535,7 +545,12 @@ fn check_success_factors(
     });
   }
 
-  let has_required_output = is_long_enough || !is_good_status;
+  let has_required_output = if meta.options.has_format("rawBase64") {
+    result.raw_base64.is_some()
+      && (raw_only || is_long_enough || !is_good_status || result.status_code == 204)
+  } else {
+    is_long_enough || !is_good_status
+  };
 
   if has_required_output {
     Ok(())
@@ -1175,6 +1190,28 @@ mod tests {
       ..EngineScrapeResult::default()
     };
     assert!(check_success_factors(&raw_meta, Engine::Fetch, &result).is_ok());
+  }
+
+  #[test]
+  fn combined_raw_requires_original_bytes_and_usable_content() {
+    let request = meta(ScrapeOptions {
+      formats: vec![Format::RawBase64, Format::Markdown],
+      ..ScrapeOptions::default()
+    });
+    let mut page = EngineScrapeResult {
+      markdown: Some("Text".into()),
+      status_code: 200,
+      ..EngineScrapeResult::default()
+    };
+    assert!(check_success_factors(&request, Engine::Playwright, &page).is_err());
+    page.raw_base64 = Some("VGV4dA==".into());
+    assert!(check_success_factors(&request, Engine::Fetch, &page).is_ok());
+    page.markdown = None;
+    assert!(check_success_factors(&request, Engine::Fetch, &page).is_err());
+    page.status_code = 204;
+    assert!(check_success_factors(&request, Engine::Fetch, &page).is_ok());
+    page.raw_base64 = None;
+    assert!(check_success_factors(&request, Engine::Fetch, &page).is_err());
   }
 
   #[test]

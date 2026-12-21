@@ -126,6 +126,10 @@ async fn scrape_pdf_unparsed(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
   let content = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
   Ok(EngineScrapeResult {
     url: file.url,
+    raw_base64: meta
+      .options
+      .has_format("rawBase64")
+      .then(|| content.clone()),
     html: content.clone(),
     markdown: Some(content),
     status_code: file.status_code,
@@ -175,7 +179,18 @@ async fn extract_downloaded_pdf(
   }
 
   let (markdown, pdf_metadata) = extract_pdf_path(meta, &temp.path, max_pages, mode).await?;
+  let raw_base64 = if meta.options.has_format("rawBase64") {
+    let bytes = tokio::fs::read(&temp.path)
+      .await
+      .map_err(|err| ScrapeFailure::Unknown {
+        inner: format!("could not read downloaded PDF: {err}"),
+      })?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+  } else {
+    None
+  };
   Ok(EngineScrapeResult {
+    raw_base64,
     url: temp.url.clone(),
     html: match markdown.as_deref() {
       Some(markdown_text) if meta.options.has_format("html") => {
