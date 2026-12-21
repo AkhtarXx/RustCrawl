@@ -438,7 +438,7 @@ fn render_table(lines: &[&str], start: usize, out: &mut String) -> usize {
     i = i.saturating_add(1);
   }
   if !body.is_empty() {
-    out.push_str("<tbody>\n");
+    out.push_str("<tbody>");
     for row in &body {
       out.push_str("<tr>\n");
       for (cell, align) in row.iter().zip(aligns.iter()) {
@@ -448,7 +448,7 @@ fn render_table(lines: &[&str], start: usize, out: &mut String) -> usize {
       }
       out.push_str("</tr>\n");
     }
-    out.push_str("</tbody>\n");
+    out.push_str("</tbody>");
   }
   out.push_str("</table>\n");
   i
@@ -797,11 +797,11 @@ mod tests {
         "<th align=\"center\">h2</th>\n",
         "<th align=\"right\">h3</th>\n",
         "</tr>\n</thead>\n",
-        "<tbody>\n<tr>\n",
+        "<tbody><tr>\n",
         "<td>a</td>\n",
         "<td align=\"center\">b</td>\n",
         "<td align=\"right\">c</td>\n",
-        "</tr>\n</tbody>\n</table>\n",
+        "</tr>\n</tbody></table>\n",
       )
     );
   }

@@ -84,6 +84,7 @@ pub struct ScrapeJob {
 /// and share the service (it is cheaply cloneable).
 #[derive(Clone)]
 pub struct QueueService {
+  pub registry: Arc<crate::registry::QueueRegistry<Queue>>,
   scrape: Arc<Queue>,
   crawl: Arc<Queue>,
   crawl_status: Arc<Queue>,
@@ -106,7 +107,10 @@ impl fmt::Debug for QueueService {
 /// original's `addScrapeJob(data, jobId, priority = 0)` fallback. Negative
 /// priorities clamp to 0 (BullMQ priorities are unsigned, lower is first).
 fn resolved_priority(explicit: Option<i32>, data: &ScrapeJobData) -> u32 {
-  u32::try_from(explicit.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY)).unwrap_or(0)
+  u32::try_from(crate::priority::resolve_job_priority(
+    explicit.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY),
+  ))
+  .unwrap_or(0)
 }
 
 /// Queue-level defaults ported from the BullMQ-era `queue-service.ts`:
@@ -170,12 +174,22 @@ impl QueueService {
     )
     .await?;
 
-    Ok(Self {
+    let queues = Self {
+      registry: Arc::default(),
       scrape: Arc::new(scrape),
       crawl: Arc::new(crawl),
       crawl_status: Arc::new(crawl_status),
       precrawl: Arc::new(precrawl),
-    })
+    };
+    for queue in [
+      &queues.scrape,
+      &queues.crawl,
+      &queues.crawl_status,
+      &queues.precrawl,
+    ] {
+      queues.registry.register(queue.clone());
+    }
+    Ok(queues)
   }
 
   /// The scrape queue handle, for worker construction and metrics.

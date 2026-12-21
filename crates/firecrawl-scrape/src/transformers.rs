@@ -726,6 +726,9 @@ fn derive_html_from_raw_html(
     .or(document.metadata.source_url.clone())
     .unwrap_or_else(|| meta.rewritten_url_or_url().to_string());
 
+  let raw_html = crate::hooks::get()
+    .and_then(|hooks| crate::hooks::before_clean(hooks, meta, &raw_html))
+    .unwrap_or(raw_html);
   document.html = Some(meta.cleaned_page(|page| {
     page.clean(
       &raw_html,

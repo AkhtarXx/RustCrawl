@@ -8,6 +8,7 @@ repository.workspace = true
 version.workspace = true
 
 [dependencies]
+pdf-inspector.workspace = true
 firecrawl-core.workspace = true
 firecrawl-llm = { path = "../firecrawl-llm" }
 firecrawl-types.workspace = true

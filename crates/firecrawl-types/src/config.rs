@@ -141,6 +141,8 @@ pub struct Config {
   pub express_trust_proxy: usize,
   pub ocr_languages: String,
   pub image_ocr_enabled: bool,
+  /// Use content-stream order for selectable PDF text.
+  pub pdf_source_text: bool,
   pub forced_engine_domains: Option<String>,
   pub wikipedia_enterprise_username: Option<String>,
   pub wikipedia_enterprise_password: Option<String>,
@@ -214,6 +216,7 @@ impl Config {
       geoip_country_db: opt_str("GEOIP_COUNTRY_DB"),
       express_trust_proxy: num_or("EXPRESS_TRUST_PROXY", 0),
       ocr_languages: str_or("OCR_LANGUAGES", "eng"),
+      pdf_source_text: opt_str("RUSTCRAWL_PDF_OUTPUT").as_deref() == Some("source"),
       image_ocr_enabled: opt_bool("IMAGE_OCR_ENABLED").unwrap_or(false),
       forced_engine_domains: opt_str("FORCED_ENGINE_DOMAINS"),
       wikipedia_enterprise_username: opt_str("WIKIPEDIA_ENTERPRISE_USERNAME"),

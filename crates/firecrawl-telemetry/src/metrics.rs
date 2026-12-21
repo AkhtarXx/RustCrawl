@@ -1012,6 +1012,40 @@ static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// serves.
 pub fn render_prometheus() -> String {
   let mut out = String::new();
+  if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    let runtime = handle.metrics();
+    for (name, value) in [
+      ("rust_tokio_workers", runtime.num_workers()),
+      ("rust_tokio_alive_tasks", runtime.num_alive_tasks()),
+      (
+        "rust_tokio_global_queue_depth",
+        runtime.global_queue_depth(),
+      ),
+    ] {
+      out.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
+    }
+  }
+  #[cfg(target_os = "linux")]
+  if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+    for (field, name) in [
+      ("VmRSS:", "process_resident_memory_bytes"),
+      ("Threads:", "process_threads"),
+    ] {
+      let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok());
+      if let Some(n) = value {
+        let value = if field == "VmRSS:" {
+          n.saturating_mul(1024)
+        } else {
+          n
+        };
+        out.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
+      }
+    }
+  }
 
   render_histogram_family(
     &mut out,
@@ -1118,6 +1152,19 @@ mod tests {
   use super::*;
 
   // --- error_metric_code / classify / normalize ---------------------------
+
+  #[test]
+  fn runtime_metrics_follow_the_current_executor() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .build()
+      .expect("runtime");
+    let _guard = rt.enter();
+    let text = render_prometheus();
+    assert!(text.contains("rust_tokio_workers 1\n"));
+    assert!(text.contains("# TYPE rust_tokio_global_queue_depth gauge"));
+    #[cfg(target_os = "linux")]
+    assert!(text.contains("# TYPE process_resident_memory_bytes gauge"));
+  }
 
   #[test]
   fn error_metric_code_bounds_the_code_label() {

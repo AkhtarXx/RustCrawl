@@ -2556,6 +2556,23 @@ pub async fn admin_backfill_controller(
 
 /// JSON queue status for the admin surface (`/admin/ops/queue-status`), the
 /// drop-in replacement for the Bull Board queue page.
+pub async fn admin_queues_controller(
+  State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+  let mut queues = Vec::new();
+  for queue in state.queue.registry.queues() {
+    let counts = queue
+      .get_job_counts()
+      .await
+      .map_err(|error| queue_error(error.into()))?;
+    queues.push(serde_json::json!({
+      "name":queue.name(), "active":counts.active, "waiting":counts.waiting,
+      "completed":counts.completed, "failed":counts.failed, "delayed":counts.delayed,
+    }));
+  }
+  Ok(Json(serde_json::json!({"queues":queues})))
+}
+
 pub async fn admin_queue_status_controller(
   State(state): State<Arc<AppState>>,
 ) -> Result<Json<QueueStatusResponse>, ApiError> {

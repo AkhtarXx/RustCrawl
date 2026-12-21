@@ -229,6 +229,7 @@ fn admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     // metrics; both endpoints answer with the queue metrics.
     .route("/ops/nuq-metrics", get(c::admin_metrics_controller))
     .route("/ops/nuq-fdb-metrics", get(c::admin_metrics_controller))
+    .route("/ops/queues", get(c::admin_queues_controller))
     .route("/ops/queue-status", get(c::admin_queue_status_controller))
     .route_layer(from_fn_with_state(state, admin_auth_mw));
   Router::new().nest("/admin", keyed)

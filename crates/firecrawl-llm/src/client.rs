@@ -479,6 +479,7 @@ pub(crate) mod tests {
       express_trust_proxy: 0,
       ocr_languages: "eng".to_string(),
       image_ocr_enabled: false,
+      pdf_source_text: false,
       forced_engine_domains: None,
       wikipedia_enterprise_username: None,
       wikipedia_enterprise_password: None,

@@ -273,6 +273,7 @@ pub(crate) async fn extract_pdf_path(
   // pool so a large PDF cannot stall the async runtime.
   let mut markdown: Option<String> = None;
   let mut pages_needing_ocr = Vec::new();
+  let source_text = meta.pdf_source_text;
   let process_path = path.to_string();
   let permit = NATIVE_PDF_SLOTS
     .acquire()
@@ -282,7 +283,15 @@ pub(crate) async fn extract_pdf_path(
     })?;
   match tokio::task::spawn_blocking(move || {
     let _permit = permit;
-    firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)
+    let mut result = firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)?;
+    if source_text
+      && result.pdf_type == "TextBased"
+      && result.pages_needing_ocr.is_empty()
+      && let Some(text) = source_order_text(&process_path, max_pages)
+    {
+      result.markdown = Some(text);
+    }
+    Ok::<_, String>(result)
   })
   .await
   {
@@ -362,6 +371,41 @@ pub(crate) async fn extract_pdf_path(
       title,
     },
   ))
+}
+
+/// Match the default upstream pdf-parse text renderer. Emit runs in
+/// content-stream order with line breaks at changes of baseline. No inferred
+/// headings, table delimiters, or spacing between adjacent runs.
+fn source_order_text(path: &str, max_pages: Option<u32>) -> Option<String> {
+  let n = max_pages.filter(|n| *n > 0).unwrap_or(1000).min(1000);
+  let pages = (1..=n).collect();
+  let items = pdf_inspector::extract_text_with_positions_pages(path, Some(&pages)).ok()?;
+  let mut output = String::new();
+  let mut previous = None;
+  for item in items {
+    if item.text.is_empty() {
+      continue;
+    }
+    let position = (item.page, item.y.to_bits());
+    if previous.is_some_and(|last| last != position) {
+      output.push('\n');
+    }
+    previous = Some(position);
+    for ch in item.text.chars() {
+      match ch {
+        '&' => output.push_str("&amp;"),
+        '<' => output.push_str("&lt;"),
+        '>' => output.push_str("&gt;"),
+        '"' => output.push_str("&quot;"),
+        '\'' => output.push_str("&#39;"),
+        _ => output.push(ch),
+      }
+    }
+    if output.len() > 16 * 1024 * 1024 {
+      return None;
+    }
+  }
+  (!output.trim().is_empty()).then_some(output)
 }
 
 fn has_text(markdown: &Option<String>) -> bool {
@@ -555,6 +599,28 @@ mod tests {
   }
 
   // ---- parser option helpers, from controllers/v2/types.ts --------------
+
+  #[test]
+  fn source_text_preserves_page_boundaries_and_avoids_inferred_headings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/parity/fx");
+    let run = |file: &str, cap| {
+      source_order_text(root.join(file).to_str().unwrap_or_default(), cap).unwrap_or_default()
+    };
+    let field = run("parse-text.pdf", None);
+    assert!(
+      field.contains("Quarterly Field Notes")
+        && field.contains("Observations")
+        && !field.contains('#'),
+      "{field}"
+    );
+    let tables = run("parse-tables.pdf", None);
+    assert!(
+      tables.contains("North120135") && tables.contains("Pears17"),
+      "{tables}"
+    );
+    let first = run("parse-multipage.pdf", Some(1));
+    assert!(!first.is_empty() && run("parse-multipage.pdf", Some(2)).len() > first.len());
+  }
 
   #[test]
   fn parser_helpers_follow_the_original() {

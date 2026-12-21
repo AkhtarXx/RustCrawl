@@ -486,6 +486,7 @@ pub struct ScrapeMeta {
   /// `OCR_LANGUAGES`: the Tesseract languages scanned PDFs are read in.
   pub ocr_languages: String,
   pub image_ocr_for_url: bool,
+  pub pdf_source_text: bool,
   /// The shared HTTP client, built once per scrape.
   client: GuardedClient,
   cleaned_page: Arc<Mutex<CleanedPage>>,
@@ -556,6 +557,7 @@ impl ScrapeMeta {
       mock,
       ocr_languages: "eng".to_string(),
       image_ocr_for_url: false,
+      pdf_source_text: config.pdf_source_text,
       client,
       cleaned_page: Arc::default(),
     }
@@ -573,8 +575,11 @@ impl ScrapeMeta {
 
   fn apply_capabilities(mut self, config: &firecrawl_types::Config) -> Self {
     self.playwright_url = config.playwright_microservice_url.clone();
-    self.local_browser = self.playwright_url.is_none() && crate::browser::chrome_discoverable();
+    self.local_browser = self.playwright_url.is_none()
+      && crate::local_browser_enabled()
+      && crate::browser::chrome_discoverable();
     self.ocr_languages = config.ocr_languages.clone();
+    self.pdf_source_text = config.pdf_source_text;
     self.image_ocr_for_url = config.image_ocr_enabled
       && self.options.parsers.as_ref().is_none_or(|parsers| {
         parsers

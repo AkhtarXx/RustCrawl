@@ -33,18 +33,38 @@ pub const LARGE_BATCH_JOB_PRIORITY: i32 = 21;
 /// `priority` argument of `addScrapeJob`/`addScrapeJobs` to `0`.
 pub const DEFAULT_JOB_PRIORITY: i32 = 0;
 
-/// Resolves the scheduling priority for a job. With the self-host
-/// `noLimits` module the resolved value is always the base priority, exactly
-/// like the original's `resolveJobPriority(ctx, base)` — the limits module
-/// hook point is not part of the self-host surface.
+/// Trusted process-local limits extension. Redis priorities are bounded.
+pub type Resolver = fn(i32) -> Option<i32>;
+static RESOLVER: std::sync::OnceLock<Resolver> = std::sync::OnceLock::new();
+
+pub fn install_priority_resolver(resolver: Resolver) -> Result<(), Resolver> {
+  RESOLVER.set(resolver)
+}
+
+fn resolve(base: i32, resolver: Option<&Resolver>) -> i32 {
+  resolver
+    .and_then(|f| std::panic::catch_unwind(|| f(base)).ok().flatten())
+    .filter(|p| (0..=2_097_152).contains(p))
+    .unwrap_or(base)
+}
+
 pub fn resolve_job_priority(base: i32) -> i32 {
-  base
+  resolve(base, RESOLVER.get())
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
+  #[test]
+  fn handles_resolver_failure_and_invalid_overrides() {
+    let priority: Resolver = |_| Some(7);
+    let invalid: Resolver = |_| Some(-1);
+    let missing: Resolver = |_| None;
+    assert_eq!(resolve(20, Some(&priority)), 7);
+    assert_eq!(resolve(20, Some(&invalid)), 20);
+    assert_eq!(resolve(20, Some(&missing)), 20);
+  }
   #[test]
   fn resolves_to_the_base_priority() {
     assert_eq!(resolve_job_priority(SCRAPE_JOB_PRIORITY), 10);

@@ -21,6 +21,7 @@ mod download;
 pub mod fetch;
 pub mod formats;
 mod guard_proxy;
+pub mod hooks;
 mod image;
 mod image_details;
 pub mod internal;
@@ -341,7 +342,11 @@ async fn scrape_url_loop(
         .all(|entry| entry.unsupported_features.contains(&FeatureFlag::Actions)))
   {
     return Err(ScrapeFailure::ActionsNotSupported {
-      message: "Actions are not supported by any available engines. Actions require a browser engine to be enabled.".to_string(),
+      message: if meta.playwright_url.is_some() {
+        "Actions are not supported by any available engines. Actions require Fire Engine (fire-engine) to be enabled."
+      } else {
+        "Actions are not supported by any available engines. Actions require a browser engine to be enabled."
+      }.to_string(),
     });
   }
 
@@ -613,11 +618,12 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
               &failure,
             )?;
             let meta_mut = Arc::make_mut(&mut meta);
-            for flag in feature_flags {
-              if let Some(flag) = parse_feature_flag(flag) {
-                meta_mut.feature_flags.insert(flag);
-              }
-            }
+            apply_handoff_flags(
+              &mut meta_mut.feature_flags,
+              feature_flags
+                .iter()
+                .filter_map(|name| parse_feature_flag(name)),
+            );
             tracing::debug!(?feature_flags, "More feature flags requested by scraper");
             continue;
           }
@@ -732,6 +738,19 @@ async fn finish_with_winner(
   }
 
   transformers::execute_transformers(meta, config, document).await
+}
+
+/// File engine handoffs supersede an extension-derived file type. Keep
+/// unrelated rendering flags even when the origin mislabelled the file.
+fn apply_handoff_flags(
+  current: &mut std::collections::BTreeSet<FeatureFlag>,
+  added: impl Iterator<Item = FeatureFlag>,
+) {
+  let flags: Vec<_> = added.collect();
+  if flags.iter().any(|flag| flag.is_file_flag()) {
+    current.retain(|flag| !flag.is_file_flag());
+  }
+  current.extend(flags);
 }
 
 fn parse_feature_flag(name: &str) -> Option<FeatureFlag> {
@@ -1127,11 +1146,12 @@ pub async fn scrape(
 ) -> Result<Document, ScrapeFailure> {
   let timeout = options.timeout;
   let meta = ScrapeMeta::new_with_config(id, url, options, internal, config);
-  let scraping = Box::pin(scrape_url(Arc::new(meta), config));
+  let meta = Arc::new(meta);
+  let scraping = Box::pin(scrape_url(Arc::clone(&meta), config));
   // The request's timeout covers the whole pipeline, retries and AI steps
   // included. The engines' own deadline fires first when they are to blame,
   // because it can say more about why.
-  match timeout {
+  let result = match timeout {
     Some(timeout) => {
       let limit = Duration::from_millis(timeout).saturating_add(PIPELINE_TIMEOUT_GRACE);
       tokio::time::timeout(limit, scraping)
@@ -1139,7 +1159,11 @@ pub async fn scrape(
         .unwrap_or(Err(ScrapeFailure::Timeout { processing: None }))
     }
     None => scraping.await,
+  };
+  if let Some(hooks) = hooks::get() {
+    hooks::notify(hooks, &meta, &result);
   }
+  result
 }
 
 const PIPELINE_TIMEOUT_GRACE: Duration = Duration::from_millis(250);
@@ -1156,6 +1180,22 @@ mod tests {
       options,
       InternalOptions::default(),
     )
+  }
+
+  #[test]
+  fn file_handoff_replaces_only_conflicting_parser_flags() {
+    use FeatureFlag::*;
+    let mut flags = std::collections::BTreeSet::from([Pdf, WaitFor, Location]);
+    super::apply_handoff_flags(&mut flags, [Document, Mobile].into_iter());
+    assert_eq!(
+      flags,
+      [Document, WaitFor, Location, Mobile].into_iter().collect()
+    );
+    super::apply_handoff_flags(&mut flags, [Screenshot].into_iter());
+    assert!(flags.contains(&Document));
+    super::apply_handoff_flags(&mut flags, [Image, Pdf].into_iter());
+    assert!(!flags.contains(&Document));
+    assert!(flags.contains(&Image) && flags.contains(&Pdf));
   }
 
   #[test]

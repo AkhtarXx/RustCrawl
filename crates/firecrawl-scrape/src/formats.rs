@@ -111,8 +111,8 @@ const IMAGE_EXTENSION_ALIASES: &[(&str, &str)] = &[
 
 /// All image extensions, from `IMAGE_EXTENSIONS`.
 const IMAGE_EXTENSIONS: &[&str] = &[
-  ".png", ".jpg", ".jpeg", ".pjpeg", ".tif", ".tiff", ".gif", ".bmp", ".jp2", ".jpx", ".jpf",
-  ".j2k", ".j2c", ".webp", ".avif",
+  ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".gif", ".bmp", ".jp2", ".jpx", ".jpf", ".j2k", ".j2c",
+  ".webp", ".avif",
 ];
 
 /// `imageExtensionFromContentType`.
@@ -147,6 +147,7 @@ pub fn image_content_type_from_extension(extension: &str) -> Option<&'static str
 /// `imageExtensionFromUrlPath`: end-of-path only; image URLs do not carry the
 /// mid-path `file.xlsx/hash` shape.
 pub fn image_extension_from_url_path(lower_path: &str) -> Option<&'static str> {
+  let lower_path = lower_path.to_ascii_lowercase();
   IMAGE_EXTENSIONS
     .iter()
     .copied()
@@ -189,6 +190,28 @@ mod tests {
 
   #[test]
   fn image_aliases() {
+    for (mime, ext) in IMAGE_CONTENT_TYPE_TO_EXTENSION {
+      assert_eq!(
+        image_extension_from_content_type(Some(&format!(" {} ; quality=1", mime.to_uppercase()))),
+        Some(*ext)
+      );
+      assert_eq!(
+        image_extension_from_url_path(&format!("/File{}", ext.to_uppercase())),
+        Some(*ext)
+      );
+    }
+    for (alias, actual) in IMAGE_EXTENSION_ALIASES {
+      assert_eq!(
+        image_content_type_from_extension(alias),
+        image_content_type_from_extension(actual)
+      );
+      assert_eq!(
+        image_extension_from_url_path(&alias.to_uppercase()),
+        Some(*alias)
+      );
+    }
+    assert_eq!(image_extension_from_url_path("logo.png/path"), None);
+    assert_eq!(image_extension_from_url_path("logo.pjpeg"), None);
     assert_eq!(
       image_extension_from_content_type(Some("image/jpeg")),
       Some(".jpg")

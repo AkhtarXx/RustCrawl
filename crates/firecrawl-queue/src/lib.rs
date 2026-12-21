@@ -23,6 +23,7 @@ pub mod idempotency;
 pub mod job;
 pub mod priority;
 pub mod queue;
+pub mod registry;
 
 pub use crawl_store::{CrawlJobRef, CrawlStore, StoredCrawl, connect_redis};
 pub use error::QueueError;

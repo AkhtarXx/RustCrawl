@@ -5,6 +5,7 @@
 //! `scraper/scrapeURL/error.ts` and `controllers/v2/types.ts`.
 
 pub mod admission;
+pub mod agent_interop;
 pub mod config;
 pub mod document;
 pub mod error;

@@ -17,7 +17,7 @@ pub(crate) fn image_content_type(data: &[u8]) -> Option<&'static str> {
     Some("image/jpeg")
   } else if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
     Some("image/tiff")
-  } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+  } else if data.starts_with(b"GIF8") {
     Some("image/gif")
   } else if data.starts_with(b"BM") {
     Some("image/bmp")

@@ -26,6 +26,7 @@ use firecrawl_types::{Config, ScrapeFailure};
 
 mod ddg;
 pub mod operators;
+pub mod plan;
 pub mod query;
 pub mod request;
 pub mod response;
@@ -55,6 +56,8 @@ pub async fn search(
   config: &Config,
   request: &SearchRequest,
 ) -> Result<SearchResponse, ScrapeFailure> {
+  let planned = plan::current(request);
+  let request = planned.as_ref().unwrap_or(request);
   Ok(
     execute_search(request, |query: SearchQuery| {
       provider_dispatch(config, query, &request.sources)

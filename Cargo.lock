@@ -1357,6 +1357,7 @@ dependencies = [
  "htmd",
  "image",
  "kuchikiki",
+ "pdf-inspector",
  "psl",
  "pulldown-cmark",
  "regex",
