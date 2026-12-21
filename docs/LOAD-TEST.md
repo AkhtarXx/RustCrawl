@@ -1,5 +1,7 @@
 # Capacity and overload testing
 
+The [21 December comparison](RELEASE-2026-12-21.md) reports the latest sustained mixed run. The volume and overload tests below were measured on previous builds. They do not establish a current concurrency limit.
+
 ## Admission controls
 
 RustCrawl build `077eeae` gives `/v2/scrape` and `/v2/search` a shared per-replica admission limit. The TCP backlog, number of active requests, waiting room size, and admission deadline are configurable. Browser processes have a separate cap on open pages and waiting page requests. See [Concurrency configuration](CONFIGURATION.md#concurrency).

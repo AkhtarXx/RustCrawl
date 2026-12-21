@@ -30,6 +30,20 @@ RustXNG does not try to bypass CAPTCHAs or access-denied responses; blocked engi
 
 Provider terms and data licenses vary by engine. The [provider ledger](../vendor/rustxng/docs/PROVIDERS.md) documents conditions for the sources included in each profile.
 
+## Diagnosing intermittent empty results
+
+Compare the same query directly against the RustXNG JSON endpoint and inspect `unresponsive_engines` alongside `results`. A healthy `/readyz` or HTTP 200 can coexist with an empty result set. The standard profile has a shared three-second search deadline. The [21 December live checks](RELEASE-2026-12-21.md#live-search) encountered this condition with image and news providers. The controlled throughput benchmark uses a local search fixture.
+
+For a diagnostic run, mount a TOML override at `/app/settings.toml` in the RustXNG container. This increases the time available to slow providers and can increase latency. The standard defaults remain unchanged.
+
+```toml
+[search]
+timeout_limit = 10.0
+
+[outgoing]
+request_timeout = 8.0
+```
+
 ## Query parameters
 
 RustCrawl keeps the upstream Firecrawl/SearXNG parameter order (`q`, `engines`, `categories`, `pageno`, `format`, `language`, `safesearch`) and adds RustXNG's additive parameters when applicable:

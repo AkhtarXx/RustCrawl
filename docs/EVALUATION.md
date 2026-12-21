@@ -21,6 +21,8 @@ RustCrawl's [paired benchmark](BENCHMARKS.md) measures performance and correctne
 
 ## Held-out WCXB results
 
+See the [21 December replication](RELEASE-2026-12-21.md) and [per-page measurements](benchmarks/cloudflare-2026-12-21-wcxb.json). The following table records the 19 December baseline.
+
 On 19 December 2026, both APIs received the same 511 archived pages from a loopback fixture. The run requested the `html` format in fast mode with `onlyMainContent` enabled. The evaluator projected the returned HTML to plain text with the same parser for both stacks. It scored every page with WCXB's word-overlap metric and counted empty outputs in the denominator. No public websites were scraped in this run. [WCXB paper](https://arxiv.org/abs/2605.21097) · [Pinned dataset and evaluator](https://github.com/Murrough-Foley/web-content-extraction-benchmark/tree/c039d5ee9f5a3a984a0e167e63aacd04e76e78a9)
 
 Both builds returned HTTP 200 on all 511 pages and extracted nonempty text from **506**. Both scored **0.8010 macro precision**, **0.9659 macro recall**, and **0.8533 macro F1**. The three metrics were equal on every page. This run measures text extracted from saved HTML through the `html` response format. Markdown structure, live browsing, and OCR use separate evaluation protocols.

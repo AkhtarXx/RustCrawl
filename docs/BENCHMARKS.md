@@ -1,5 +1,9 @@
 # Performance and correctness
 
+## Current release
+
+See the [21 December comparison](RELEASE-2026-12-21.md) for the release hashes, controlled mixed workload, repeated trials, archived text extraction, and remaining compatibility differences. The figures below describe earlier builds.
+
 ## Admission-control release
 
 RustCrawl `077eeae` was compared with the same pinned self-hosted Firecrawl release. Both stacks returned **28/29** valid responses on the strict scrape corpus and **144/144** in the 48-client complex burst. The burst p95 was **1.76 s** for RustCrawl and **5.57 s** for Firecrawl. Both stacks returned all 32 batch documents, all 48 crawl documents, and all expected sitemap links. Both returned HTTP 500 for the empty-origin fixture.
@@ -104,4 +108,4 @@ python scripts/parity/live_corpus.py \
   --output live-sources.json
 ```
 
-The [18 December recorded results](benchmarks/cloudflare-2026-12-18-final.json) contain the per-case outcomes, release binary hashes, upstream image digests, and failure exercises. The [17 December release run](benchmarks/cloudflare-2026-12-17-final.json) and [initial comparison](benchmarks/cloudflare-2026-12-17.json) provide earlier baselines. Regenerate the README figure with `python scripts/audit/render_benchmark.py` and Matplotlib.
+The [18 December recorded results](benchmarks/cloudflare-2026-12-18-final.json) contain the per-case outcomes, release binary hashes, upstream image digests, and failure exercises. The [17 December release run](benchmarks/cloudflare-2026-12-17-final.json) and [initial comparison](benchmarks/cloudflare-2026-12-17.json) provide earlier baselines. Regenerate the historical capacity figure with `python scripts/audit/render_benchmark.py` and Matplotlib.

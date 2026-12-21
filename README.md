@@ -6,28 +6,26 @@
 
 ## Performance
 
-The numbers below describe previous releases. For the current source coverage and remaining API differences, see the [38-commit review](docs/UPSTREAM-REVIEW.md).
+**[21 December release comparison](docs/RELEASE-2026-12-21.md)** · [Rust runtime `0ff6a89`](https://github.com/AkhtarXx/RustCrawl/commit/0ff6a89b80bb93589c5c73daffe6db088fc16b63) · [Firecrawl image pins and trial results](docs/benchmarks/cloudflare-2026-12-21-release.json)
 
-Ten Cloudflare API replicas and ten independent generators ran eight matched HTTP/2 tiers against controlled scrape fixtures. Each tier offered 100,000 requests per stack. p99 is the per-generator range across all attempts, including client queue time.
+| Controlled workload | RustCrawl | Pinned Firecrawl | RustCrawl result |
+| --- | ---: | ---: | ---: |
+| 48 clients, four alternating trials | 576/576 in 13.99 s | 576/576 in 29.10 s | **2.08×** throughput |
+| 64 clients per stack, 30 minutes | 1,347,528 valid | 414,770 valid | **3.25×** throughput |
+| p99 across all mixed attempts | 403 ms | 624 ms | **35% lower** |
 
-| Measured in flight | RustCrawl | Pinned Firecrawl |
-| ---: | --- | --- |
-| 2,560 | 100,000 valid · 13.20 s · p99 10.46–12.90 s | 100,000 valid · 35.19 s · p99 29.14–34.88 s |
-| 20,000 | 100,000 valid · 16.46 s · p99 12.04–15.95 s | 72,496 valid · 64.62 s · p99 27.17–64.13 s |
+The mixed test ran separate API and load-generator containers for each stack on Cloudflare. It included rendered pages, a controlled search backend, tables, delayed responses and large HTML. Both stacks validated every response in this run. [Workload and limitations](docs/RELEASE-2026-12-21.md#sustained-mixed-traffic)
 
-RustCrawl delivered **2.67×** the valid throughput at 2,560 in flight, where both stacks validated every response. A paced retest raised RustCrawl's fully valid peak to **35,999 measured in flight** with all 100,000 responses valid. With 200,000 offered requests per stack at the 100,000 cap, RustCrawl peaked at **99,036 in flight** with **15,680 valid responses**, and Firecrawl peaked at **99,688 in flight** with **86,255 valid responses**. [Paced retest and failure counts](docs/LOAD-TEST.md#paced-http2-arrivals)
+| Quality measure | RustCrawl | Pinned Firecrawl |
+| --- | ---: | ---: |
+| WCXB macro F1 on 511 archived pages | 0.8533 | 0.8533 |
+| Nonempty text | 506/511 | 506/511 |
+| Strict scrape cases | 28/29 | 28/29 |
+| Browser checks | 24/24 | 24/24 |
 
-In a **30-minute mixed soak** with 64 concurrent clients per stack, RustCrawl validated **2,145,333** responses and pinned Firecrawl validated **440,670**, with zero failures on either stack. RustCrawl sustained **4.87×** the valid throughput, with p99 at **395 ms** compared with **595 ms**. The workload included controlled search and Chromium rendering. [Mixed soak settings and results](docs/LOAD-TEST.md#30-minute-mixed-soak)
+**60/74 normalized API cases matched**, up from 47/74. Eleven gains were validation responses. The other two were metadata and combined raw file output. [All 14 remaining differences](docs/RELEASE-2026-12-21.md#api-compatibility) · [Live search caveats](docs/RELEASE-2026-12-21.md#live-search)
 
-With ten Cloudflare API replicas and ten separate generator VMs, RustCrawl validated **9,999,488 of 10,000,000 HTTP attempts**, and pinned Firecrawl validated **10,000,000 of 10,000,000**. RustCrawl delivered **4.65–5.64×** Firecrawl's valid throughput on three completed, matched one-million-request shards. The Rust volume run used a checkpointed continuation. [Independent-generator results](docs/LOAD-TEST.md#independent-cloudflare-generators)
-
-[![Four-replica capacity test. Both stacks validated 1.02 million HTTP scrapes. RustCrawl delivered 8,813 valid responses per second and pinned Firecrawl delivered 933. Burst results show successful response shares at 50,000 and 100,000 offered clients.](docs/assets/capacity.png)](docs/LOAD-TEST.md)
-
-In the separate four-replica run, both stacks validated every response across **1,020,000 requests** at **1,024 concurrent clients**. RustCrawl finished in **1 min 56 s** and Firecrawl finished in **18 min 13 s**, a **9.44×** valid-throughput ratio for that workload. [Four-replica capacity results](docs/LOAD-TEST.md#four-replica-comparison)
-
-Both stacks passed **144/144** checks at 48 concurrent requests and **28/29** strict scrape cases. The API compatibility replay recorded **47/74** normalized matches. [Accuracy tests and per-case differences](docs/BENCHMARKS.md)
-
-Both stacks scored **0.8533 macro F1** on 511 held-out WCXB pages served from archived HTML. Each extracted nonempty text from **506/511** pages. [Dataset, per-category scores, and evaluator](docs/EVALUATION.md#held-out-wcxb-results)
+Both stacks failed on empty responses. Earlier overload tests had substantial failures near 100,000 simultaneous requests. The release measurements above cover 48 and 64 clients per stack. [Historical volume and overload tests](docs/LOAD-TEST.md#independent-cloudflare-generators)
 
 ## Quickstart
 
