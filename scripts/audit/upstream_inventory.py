@@ -10,7 +10,7 @@ import re
 import subprocess
 
 
-BASELINE = "9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0"
+BASELINE = "2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab"
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = "apps/api/native/crates/firecrawl-core/"
 FIELDS = ("upstream_path", "git_object", "scope", "status", "rust_paths", "evidence")

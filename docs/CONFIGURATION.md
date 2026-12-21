@@ -80,6 +80,7 @@ When the API or browser waiting queue fills or an admission deadline expires, th
 | `RESTRICTED_COUNTRIES` | unset | ISO codes whose callers may not send `headers` or `actions` |
 | `GEOIP_COUNTRY_DB` | unset (set in the image) | Country MMDB file `RESTRICTED_COUNTRIES` needs |
 | `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for the caller's address |
+| `RUSTCRAWL_PDF_OUTPUT` | `markdown` | `source` uses source-order text for eligible text PDFs, up to 1,000 pages or the requested lower limit. Markdown preserves inferred headings and tables. OCR and fallback parsing use their own output. |
 | `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs and raster images, e.g. `eng+urd` |
 | `IMAGE_OCR_ENABLED` | `false` | Enable local OCR for supported raster-image scrape URLs and parse uploads. Requires Tesseract and the requested language packs. |
 | `FORCED_ENGINE_DOMAINS` | unset | JSON map of domains to the engine(s) that must scrape them |

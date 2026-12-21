@@ -21,6 +21,10 @@ pub mod crawl_store;
 pub mod error;
 pub mod idempotency;
 pub mod job;
+#[cfg(feature = "nuq-wire")]
+pub mod nuq_slots;
+#[cfg(feature = "nuq-wire")]
+pub mod nuq_wire;
 pub mod priority;
 pub mod queue;
 pub mod registry;

@@ -1332,6 +1332,7 @@ dependencies = [
  "chrono",
  "firecrawl-telemetry",
  "firecrawl-types",
+ "foundationdb-tuple",
  "redis",
  "serde",
  "serde_json",
@@ -1526,6 +1527,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "foundationdb-tuple"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8913e6f142c7946cddeca7de199ba3bdbec2f44f73db630bfb36b555184974f4"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -4505,6 +4515,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

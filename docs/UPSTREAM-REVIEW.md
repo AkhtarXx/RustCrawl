@@ -2,7 +2,7 @@
 
 [Firecrawl 182a014 through 9d4422d](https://github.com/firecrawl/firecrawl/compare/182a014c39a5d240762404e0072726900a31ba31...9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0) changed 171 tracked paths, including 105 under `apps/api/src`. This review covers that fixed range. The [latest paired checks](VERIFICATION-0121149.md) include the Linux amd64 image tagged for 9d4422d. The separate 30-minute run uses the earlier image.
 
-The [file inventory](PORTING.md) now covers 1,599 entries. Eleven new runtime paths entered the API count. Eight existing paths moved from reimplemented to partial because the newer contracts include behavior that the Rust version lacks. The resulting 141 implementations or replacements among 226 API source paths measure file coverage. A request can exercise several of these paths at once.
+The [file inventory](PORTING.md) now covers 1,599 entries. Eleven new runtime paths entered the API count. Eight existing paths moved from reimplemented to partial because the newer contracts include behavior that the Rust version lacks. That review initially found 141 implementations or replacements among 226 API source paths. The [updated ledger](PORTING.md) records subsequent changes. A request can exercise several of these paths at once.
 
 ## Follow-up for the Rust runtime at 0121149
 

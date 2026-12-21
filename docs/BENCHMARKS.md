@@ -2,6 +2,10 @@
 
 ## Current release
 
+The [1e12d9c comparison](VERIFICATION-1E12D9C.md) reports two 100k bursts with confirmed client overlap per stack, two unheld bursts, a 511-page extraction evaluation and two 74-case replays.
+
+## Earlier comparisons
+
 The [0121149 comparison](VERIFICATION-0121149.md) covers both Firecrawl images, the 511-page evaluation, the 30-minute run and the remaining API differences. The [previous release](RELEASE-2026-12-21.md) and the figures below describe earlier builds.
 
 ## Admission-control release

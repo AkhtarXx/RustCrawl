@@ -6,23 +6,27 @@
 
 ## Performance
 
-**[21 December 2026 measurements](docs/VERIFICATION-0121149.md)** · [Rust runtime `0121149`](https://github.com/AkhtarXx/RustCrawl/commit/01211491340bf895c6159b5f9e2117103f58777a) · [Firecrawl `9d4422d`](https://github.com/firecrawl/firecrawl/commit/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0)
+**[21 December 2026 measurements](docs/VERIFICATION-1E12D9C.md)** · [Rust runtime `1e12d9c`](https://github.com/AkhtarXx/RustCrawl/commit/1e12d9c10980ce5b53d77fd44c9c813b7700b719) · [Firecrawl `9d4422d`](https://github.com/firecrawl/firecrawl/commit/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0)
 
-On four alternating 48-client trials, RustCrawl delivered **2.04× the valid throughput** of the Firecrawl image tagged for the audited source. Both returned all 576 expected responses. The workloads used a controlled origin on one four-vCPU Cloudflare container.
+Across ten private Cloudflare replicas, both stacks returned **400,000/400,000 valid responses each** in four 100k bursts. Two bursts per stack confirmed 100,000 simultaneous pending HTTP requests using a 4.5-second delay on the first wave. The generators shared hosts with the APIs and used loopback connections.
 
-| Measured workload | RustCrawl | Firecrawl 9d4422d |
+| Workload | RustCrawl | Firecrawl | Valid throughput ratio |
+| --- | ---: | ---: | ---: |
+| 100k requests per burst, no added hold | 18,491/s | 2,763/s | **6.69×** |
+| 100k confirmed in flight, initial hold included | 10,322/s | 2,957/s | **3.49×** |
+| Complex pages, 48 clients on one host | 39.36/s | 18.55/s | **2.12×** |
+
+| Quality and latency | RustCrawl | Firecrawl |
 | --- | ---: | ---: |
-| Valid responses per second | **33.54** | 16.45 |
-| Total time for 576 requests | **17.17 s** | 35.01 s |
-| Median trial p95 | **2.02 s** | 5.79 s |
-| WCXB macro F1 on 511 archived pages | 0.8533 | 0.8533 |
-| Nonempty text | 506/511 | 506/511 |
+| p99 without the hold | 4.629 s | 34.040 s |
+| p99 with 100k confirmed in flight | 8.768 s | 31.355 s |
+| WCXB text extraction F1 on 511 archived pages | 0.8533 | 0.8533 |
 | Strict scrape cases | 28/29 | 28/29 |
 | Browser assertions | 24/24 | 24/24 |
 
-**63/74 normalized API cases matched.** Eleven differences remain across error handling, browser behavior, document formatting and a queue timestamp. Both services returned HTTP 500 for an empty page. [Case breakdown](docs/VERIFICATION-0121149.md#compatibility)
+**What 100k means here** is the number of client requests awaiting completion, including queued work. RustCrawl had 2,560 active API slots across the ten replicas. Without the hold, RustCrawl peaked at 97,651 and 96,112 pending requests. The tests used controlled HTML, tables, delayed responses and large documents. Public ingress, browser rendering and search at this concurrency remain unverified. [Trial data and limits](docs/VERIFICATION-1E12D9C.md#100000-requests-per-trial) · [Earlier edge failures](docs/LOAD-TEST.md#independent-cloudflare-generators)
 
-A separate 30-minute run against the [earlier pinned Firecrawl image](docs/VERIFICATION-0121149.md#sustained-traffic) validated **1,285,836 RustCrawl responses** and **388,480 Firecrawl responses** at 64 clients per stack. Each stack had a separate load generator. The test used controlled pages and search results. Earlier [overload tests](docs/LOAD-TEST.md#independent-cloudflare-generators) had substantial failures near 100,000 simultaneous requests. This build has no verified capacity at that concurrency.
+**65/74 normalized API cases matched** using the normal Rust renderer. With source-order PDF output and Firecrawl’s Playwright service, 71/74 matched. The three remaining differences involve a grouped PDF header, local target rejection and queue timestamps. [Case breakdown](docs/VERIFICATION-1E12D9C.md#compatibility)
 
 ## Quickstart
 
@@ -51,7 +55,7 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers and BullMQ on Redis |
 
-The audit covers **1,599 tracked upstream entries** at [Firecrawl 9d4422d](https://github.com/firecrawl/firecrawl/tree/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0). Of **226 in-scope files under `apps/api/src`**, 87 have a Rust reimplementation, 54 have a replacement, 71 are partial, and 14 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 90 have a Rust reimplementation, 56 have a replacement, 73 are partial, and 7 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 

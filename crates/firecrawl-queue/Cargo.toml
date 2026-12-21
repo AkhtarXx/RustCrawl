@@ -11,12 +11,15 @@ version.workspace = true
 # Redis-backed tests. Excluded from normal runs because they require a live
 # Redis at REDIS_URL; run with `cargo test -p firecrawl-queue --features integration`.
 integration = []
+# Offline NuQ keyspace inspection. No FoundationDB client library is linked.
+nuq-wire = ["dep:foundationdb-tuple", "uuid/v5"]
 
 [dependencies]
 firecrawl-telemetry = { path = "../firecrawl-telemetry" }
 firecrawl-types = { path = "../firecrawl-types" }
 
 bullmq.workspace = true
+foundationdb-tuple = {version = "0.12", default-features = false, optional = true}
 chrono.workspace = true
 redis.workspace = true
 serde.workspace = true
