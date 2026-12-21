@@ -29,6 +29,21 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 
 For a custom Rust browser service, set `RUSTCRAWL_BROWSER_EXTENSIONS=true` in the API and worker process environments to forward the extended selector, screenshot and viewport options. The bundled Compose endpoint enables these automatically. A third-party sidecar must support these fields. Set `JSON_GROUNDING_PROMPT=true` to opt into additional grounding instructions for JSON extraction. This applies to the whole process and requires a configured model. It does not guarantee factual output.
 
+### Optional scrape behavior
+
+| Option | Behavior and limits |
+| --- | --- |
+| Markdown format object | Set `includeLinks` or `includeImages` to false to strip markup. `sourcePreference` controls the HTTP Accept header when the caller provides none. Restricting the source to `markdown-direct` when the server returns HTML produces HTTP 422. |
+| Images format object | `detailed` adds `imageDetails`. Enrichment can include dimensions and heuristic classification. Visual deduplication checks shape, difference hash and mean color. The first 50 URLs are eligible for fetching with a shared budget of up to 12 seconds. Decoding is limited to 16,777,216 pixels and 5 MiB per image. Unsupported images can lack dimensions. File hosting returns a warning. |
+| Network format object | Specify 1 to 10 HTTP(S) URL patterns in `urls`. The Rust browser returns at most 32 matching bodies, with 1 MiB per returned body and 4 MiB in aggregate. Oversized and unfinished responses can be omitted. URLs and bodies may contain private data. Restrict the patterns to the endpoints you need. |
+| `includeFrames` | True includes accessible same-origin frame content. False excludes frame elements. Auto uses the default rendering path. |
+| `dismissCookies` and `dismissPopups` | Remove matching modal elements on the transient page. No agreement or subscription is submitted. These heuristics can hide useful content. |
+| `timeoutBehavior` | The default is `fail`. With `return-partial`, a completed requested output can survive timeout of a secondary transformation. Inspect `metadata.partial` and `metadata.timedOutFormats`. A primary timeout can still fail the scrape. |
+
+Set `JSON_OPTIONAL_ABSTENTION_MODE=enforce` on both API and worker to let the model omit optional top-level string, integer and number fields. RustCrawl makes eligible fields nullable in the model request and strips only synthetic nulls from the result. Explicitly nullable fields and required fields remain untouched. The default is `off`. No shadow requests are sent.
+
+The `date` filter for search includes both calendar bounds and excludes hits without a usable publication date. The endpoint may return an empty group when the configured provider supplies no dates. Live search providers can also time out.
+
 ### Concurrency
 
 | Variable | Default | Purpose |

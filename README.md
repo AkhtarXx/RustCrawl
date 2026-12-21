@@ -6,26 +6,23 @@
 
 ## Performance
 
-**[21 December release comparison](docs/RELEASE-2026-12-21.md)** · [Rust runtime `0ff6a89`](https://github.com/AkhtarXx/RustCrawl/commit/0ff6a89b80bb93589c5c73daffe6db088fc16b63) · [Firecrawl image pins and trial results](docs/benchmarks/cloudflare-2026-12-21-release.json)
+**[21 December 2026 measurements](docs/VERIFICATION-0121149.md)** · [Rust runtime `0121149`](https://github.com/AkhtarXx/RustCrawl/commit/01211491340bf895c6159b5f9e2117103f58777a) · [Firecrawl `9d4422d`](https://github.com/firecrawl/firecrawl/commit/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0)
 
-| Controlled workload | RustCrawl | Pinned Firecrawl | RustCrawl result |
-| --- | ---: | ---: | ---: |
-| 48 clients, four alternating trials | 576/576 in 13.99 s | 576/576 in 29.10 s | **2.08×** throughput |
-| 64 clients per stack, 30 minutes | 1,347,528 valid | 414,770 valid | **3.25×** throughput |
-| p99 across all mixed attempts | 403 ms | 624 ms | **35% lower** |
+On four alternating 48-client trials, RustCrawl delivered **2.04× the valid throughput** of the Firecrawl image tagged for the audited source. Both returned all 576 expected responses. The workloads used a controlled origin on one four-vCPU Cloudflare container.
 
-The mixed test ran separate API and load-generator containers for each stack on Cloudflare. It included rendered pages, a controlled search backend, tables, delayed responses and large HTML. Both stacks validated every response in this run. [Workload and limitations](docs/RELEASE-2026-12-21.md#sustained-mixed-traffic)
-
-| Quality measure | RustCrawl | Pinned Firecrawl |
+| Measured workload | RustCrawl | Firecrawl 9d4422d |
 | --- | ---: | ---: |
+| Valid responses per second | **33.54** | 16.45 |
+| Total time for 576 requests | **17.17 s** | 35.01 s |
+| Median trial p95 | **2.02 s** | 5.79 s |
 | WCXB macro F1 on 511 archived pages | 0.8533 | 0.8533 |
 | Nonempty text | 506/511 | 506/511 |
 | Strict scrape cases | 28/29 | 28/29 |
-| Browser checks | 24/24 | 24/24 |
+| Browser assertions | 24/24 | 24/24 |
 
-**60/74 normalized API cases matched**, up from 47/74. Eleven gains were validation responses. The other two were metadata and combined raw file output. [All 14 remaining differences](docs/RELEASE-2026-12-21.md#api-compatibility) · [Live search caveats](docs/RELEASE-2026-12-21.md#live-search)
+**63/74 normalized API cases matched.** Eleven differences remain across error handling, browser behavior, document formatting and a queue timestamp. Both services returned HTTP 500 for an empty page. [Case breakdown](docs/VERIFICATION-0121149.md#compatibility)
 
-Both stacks failed on empty responses. Earlier overload tests had substantial failures near 100,000 simultaneous requests. The release measurements above cover 48 and 64 clients per stack. [Historical volume and overload tests](docs/LOAD-TEST.md#independent-cloudflare-generators)
+A separate 30-minute run against the [earlier pinned Firecrawl image](docs/VERIFICATION-0121149.md#sustained-traffic) validated **1,285,836 RustCrawl responses** and **388,480 Firecrawl responses** at 64 clients per stack. Each stack had a separate load generator. The test used controlled pages and search results. Earlier [overload tests](docs/LOAD-TEST.md#independent-cloudflare-generators) had substantial failures near 100,000 simultaneous requests. This build has no verified capacity at that concurrency.
 
 ## Quickstart
 
@@ -54,7 +51,7 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers and BullMQ on Redis |
 
-The audit covers **1,599 tracked upstream entries** at [Firecrawl 9d4422d](https://github.com/firecrawl/firecrawl/tree/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0). Of **226 in-scope files under `apps/api/src`**, 87 have a Rust reimplementation, 54 have a replacement, 64 are partial, and 21 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 9d4422d](https://github.com/firecrawl/firecrawl/tree/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0). Of **226 in-scope files under `apps/api/src`**, 87 have a Rust reimplementation, 54 have a replacement, 71 are partial, and 14 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 

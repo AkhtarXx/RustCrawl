@@ -1,0 +1,269 @@
+{
+  "rust_commit": "01211491340bf895c6159b5f9e2117103f58777a",
+  "date": "2026-12-21",
+  "platform": "Windows debug, isolated Redis and Chrome",
+  "live_scrapes": [
+    {
+      "task": "rendered-quotes",
+      "url": "https://quotes.toscrape.com/js/",
+      "passed": true,
+      "api_status": 200,
+      "origin_status": 200,
+      "code": null,
+      "milliseconds": 18707.66,
+      "markdown_characters": 1526,
+      "pages": null,
+      "expected_markers": [
+        "Albert Einstein",
+        "Jane Austen",
+        "Marilyn Monroe"
+      ],
+      "missing_markers": []
+    },
+    {
+      "task": "product-catalog",
+      "url": "https://books.toscrape.com/",
+      "passed": true,
+      "api_status": 200,
+      "origin_status": 200,
+      "code": null,
+      "milliseconds": 14635.01,
+      "markdown_characters": 8370,
+      "pages": null,
+      "expected_markers": [
+        "Tipping the Velvet",
+        "£53.74",
+        "Sharp Objects",
+        "£47.82"
+      ],
+      "missing_markers": []
+    },
+    {
+      "task": "long-technical-document",
+      "url": "https://peps.python.org/pep-0008/",
+      "passed": true,
+      "api_status": 200,
+      "origin_status": 200,
+      "code": null,
+      "milliseconds": 4513.37,
+      "markdown_characters": 53363,
+      "pages": null,
+      "expected_markers": [
+        "Maximum Line Length",
+        "Source File Encoding",
+        "Function Annotations",
+        "Variable Annotations"
+      ],
+      "missing_markers": []
+    },
+    {
+      "task": "database-documentation",
+      "url": "https://www.postgresql.org/docs/17/transaction-iso.html",
+      "passed": true,
+      "api_status": 200,
+      "origin_status": 200,
+      "code": null,
+      "milliseconds": 24995.39,
+      "markdown_characters": 29937,
+      "pages": null,
+      "expected_markers": [
+        "Read Committed Isolation Level",
+        "Repeatable Read Isolation Level",
+        "Serializable Isolation Level",
+        "phantom read"
+      ],
+      "missing_markers": []
+    },
+    {
+      "task": "multi-column-research-pdf",
+      "url": "https://arxiv.org/pdf/1706.03762",
+      "passed": false,
+      "api_status": 0,
+      "origin_status": null,
+      "code": null,
+      "milliseconds": 35017.23,
+      "markdown_characters": 0,
+      "pages": null,
+      "expected_markers": [
+        "Attention Is All You Need",
+        "Transformer",
+        "BLEU",
+        "Conclusion"
+      ],
+      "missing_markers": [
+        "Attention Is All You Need",
+        "Transformer",
+        "BLEU",
+        "Conclusion"
+      ]
+    }
+  ],
+  "pdf_retry": {
+    "task": "multi-column-research-pdf",
+    "url": "https://arxiv.org/pdf/1706.03762",
+    "passed": true,
+    "api_status": 200,
+    "origin_status": 200,
+    "code": null,
+    "milliseconds": 11495.01,
+    "markdown_characters": 41552,
+    "pages": 15,
+    "expected_markers": [
+      "Attention Is All You Need",
+      "Transformer",
+      "BLEU",
+      "Conclusion"
+    ],
+    "missing_markers": []
+  },
+  "provider_fixtures": {
+    "checks": {
+      "strict-schema": true,
+      "omit-synthetic-null": true,
+      "single-completion": true,
+      "partial-with-primary": true,
+      "no-empty-partial": true,
+      "fail-by-default": true,
+      "timeout-reached-provider": true,
+      "inclusive-date": true,
+      "no-undated-fallback": true,
+      "end-date": true,
+      "search-reached-provider": true
+    },
+    "passed": 11,
+    "total": 11
+  },
+  "browser_extensions": {
+    "checks": {
+      "negotiation": {
+        "passed": true,
+        "status": 200
+      },
+      "markdown-link-image-code": {
+        "passed": true,
+        "status": 200
+      },
+      "honor-caller-accept": {
+        "passed": true,
+        "status": 422
+      },
+      "image-visual-dedup": {
+        "passed": true,
+        "status": 200
+      },
+      "image-details": {
+        "passed": true,
+        "status": 200
+      },
+      "unconfigured-file-warning": {
+        "passed": true,
+        "status": 200
+      },
+      "pdf-prefix-recovery": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-filter": {
+        "passed": true,
+        "status": 200
+      },
+      "rendered-content": {
+        "passed": true,
+        "status": 200
+      },
+      "same-origin-frame": {
+        "passed": true,
+        "status": 200
+      },
+      "modal-removal": {
+        "passed": true,
+        "status": 200
+      },
+      "frame-exclusion": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-opt-in": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-empty": {
+        "passed": true,
+        "status": 200
+      },
+      "scroll-pixels": {
+        "passed": true,
+        "status": 200
+      },
+      "action-outcomes": {
+        "passed": true,
+        "status": 200
+      },
+      "invalid-network": {
+        "passed": true,
+        "status": 400
+      },
+      "network-raw-conflict": {
+        "passed": true,
+        "status": 400
+      },
+      "duplicate-source": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-images": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-scroll": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-frames": {
+        "passed": true,
+        "status": 400
+      }
+    },
+    "total": 22,
+    "passed": 22
+  },
+  "upgrades": {
+    "passed": 21,
+    "total": 21,
+    "checks": {
+      "main-content-regression": true,
+      "combined-rawBase64": true,
+      "contact-email": true,
+      "contact-phone": true,
+      "nested-css": true,
+      "links-with-text": true,
+      "etag": true,
+      "canonical": true,
+      "json-ld": true,
+      "headings": true,
+      "combined-default-html": true,
+      "combined-default-pdf": true,
+      "combined-default-docx": true,
+      "selector-viewport-dark": true,
+      "png-clip": true,
+      "webp-selector": true,
+      "invalid-viewport": true,
+      "invalid-selector": true,
+      "invalid-css": true,
+      "conflicting-capture": true,
+      "no-model-preflight": true
+    },
+    "observed_nested_css": {
+      "items": [
+        {
+          "name": "Red",
+          "href": "<fixture>/red"
+        },
+        {
+          "name": "Blue",
+          "href": null
+        }
+      ]
+    }
+  }
+}

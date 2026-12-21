@@ -2,7 +2,7 @@
 
 ## Current release
 
-See the [21 December comparison](RELEASE-2026-12-21.md) for the release hashes, controlled mixed workload, repeated trials, archived text extraction, and remaining compatibility differences. The figures below describe earlier builds.
+The [0121149 comparison](VERIFICATION-0121149.md) covers both Firecrawl images, the 511-page evaluation, the 30-minute run and the remaining API differences. The [previous release](RELEASE-2026-12-21.md) and the figures below describe earlier builds.
 
 ## Admission-control release
 

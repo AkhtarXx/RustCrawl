@@ -1,0 +1,127 @@
+{
+  "original_image": "ghcr.io/firecrawl/firecrawl@sha256:dcebec7b3940e428a1223c74302ef3f599120eaa6d29164b341e301451b4e9e7",
+  "original_browser_image": "ghcr.io/firecrawl/playwright-service@sha256:b862474848d057db0c28d049576f0906706d16cac1ae390fa60ce49ee3e69c0e",
+  "rust_toolchain": "1.100.1",
+  "rust_build": "Linux x86_64 release, Cargo.lock",
+  "rust_commit": "01211491340bf895c6159b5f9e2117103f58777a",
+  "run_date_utc": "2026-12-21",
+  "source_archive_sha256": "76c2197bd8c10aee2c85a49261fd346973bb4d99b5765b02b5579a56f397bc17",
+  "rust_binaries_sha256": {
+    "firecrawl-api": "100ab363f23468f94f5776c0f183479acc19a41dff4790301e2b2765db91d9b3",
+    "firecrawl-worker": "8c86ef25fa44c1c52578dcc3e977e7bbb793b175029680a99c6e847af1469922",
+    "firecrawl-browser": "defaad291912982ce10a82884028a90e03ff9d4e83dcd31990dafa89d8fbf423"
+  },
+  "vcpu_per_vm": 4,
+  "admission_seconds": 1800,
+  "retry_count": 0,
+  "independent_generators": 2,
+  "api_replicas": 2,
+  "original": {
+    "started_unix": 1797833339.6008687,
+    "seconds": 1800.217,
+    "total": 388480,
+    "valid": 388480,
+    "complete": true,
+    "configured_clients": 64,
+    "peak_inflight_clients": 64,
+    "outcomes": {
+      "valid": 388480
+    },
+    "layers": {
+      "api": 388480
+    },
+    "http_protocol": {
+      "HttpVersion(major=1, minor=1)": 388480
+    },
+    "error_codes": {},
+    "by_workload": {
+      "html": {
+        "valid": 248620
+      },
+      "slow": {
+        "valid": 27195
+      },
+      "table": {
+        "valid": 77700
+      },
+      "large": {
+        "valid": 3885
+      },
+      "search": {
+        "valid": 23310
+      },
+      "browser": {
+        "valid": 7770
+      }
+    },
+    "latency_all": {
+      "p50_ms": 286,
+      "p95_ms": 488,
+      "p99_ms": 650
+    },
+    "latency_valid": {
+      "p50_ms": 286,
+      "p95_ms": 488,
+      "p99_ms": 650
+    },
+    "readiness_before": 200,
+    "readiness_during": {
+      "200": 354
+    },
+    "readiness_after": 200
+  },
+  "rust": {
+    "started_unix": 1797833339.6007044,
+    "seconds": 1800.38,
+    "total": 1285836,
+    "valid": 1285836,
+    "complete": true,
+    "configured_clients": 64,
+    "peak_inflight_clients": 64,
+    "outcomes": {
+      "valid": 1285836
+    },
+    "layers": {
+      "api": 1285836
+    },
+    "http_protocol": {
+      "HttpVersion(major=1, minor=1)": 1285836
+    },
+    "error_codes": {},
+    "by_workload": {
+      "html": {
+        "valid": 822912
+      },
+      "slow": {
+        "valid": 90013
+      },
+      "table": {
+        "valid": 257180
+      },
+      "large": {
+        "valid": 12859
+      },
+      "search": {
+        "valid": 77154
+      },
+      "browser": {
+        "valid": 25718
+      }
+    },
+    "latency_all": {
+      "p50_ms": 66,
+      "p95_ms": 246,
+      "p99_ms": 413
+    },
+    "latency_valid": {
+      "p50_ms": 66,
+      "p95_ms": 246,
+      "p99_ms": 413
+    },
+    "readiness_before": 200,
+    "readiness_during": {
+      "200": 353
+    },
+    "readiness_after": 200
+  }
+}

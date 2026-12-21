@@ -1,12 +1,12 @@
 patterns	status	targets	evidence
 apps/api/src/lib/privateTarget.ts	reimplemented	api:controllers.rs;types:net.rs	Request admission checks the target before enqueue. Fetch-time checks remain active.
 apps/api/src/lib/validation-error-handler.ts	partial	api:controllers.rs	Malformed inputs receive HTTP 400. Field-level validation details differ.
-apps/api/src/scraper/scrapeURL/lib/enrichImages.ts;apps/api/src/scraper/scrapeURL/lib/imageAnalysis.ts	gap		Basic image URLs only. Classification, dimensions and visual deduplication are missing.
+apps/api/src/scraper/scrapeURL/lib/enrichImages.ts;apps/api/src/scraper/scrapeURL/lib/imageAnalysis.ts	partial	scrape:image_details.rs;scrape:transformers.rs	Bounded dimensions, heuristic classification and visual deduplication. Hosted file output and upstream classifier equivalence are missing.
 apps/api/src/scraper/scrapeURL/lib/extractContacts.ts;apps/api/src/scraper/scrapeURL/transformers/performContacts.ts	partial	scrape:structured.rs	Filtered HTML emails and international phone patterns. Regional normalization and obfuscation handling differ.
-apps/api/src/scraper/scrapeURL/lib/markdownOptions.ts	gap		Missing v2 per-format Markdown options.
+apps/api/src/scraper/scrapeURL/lib/markdownOptions.ts	partial	scrape:markdown_options.rs;scrape:meta.rs;scrape:transformers.rs	Source preference, link and image filtering. Parser and content negotiation behavior may differ.
 apps/api/src/scraper/scrapeURL/lib/parseRules.ts;apps/api/src/scraper/scrapeURL/transformers/performParse.ts	partial	scrape:structured.rs	Bounded selector, attribute, list and nested extraction. The Rust CSS selector dialect differs.
 apps/api/src/scraper/scrapeURL/transformers/jsonGroundingPrompt.ts	partial	scrape:transformers.rs	Global opt-in for JSON grounding. Upstream team flags and canaries are absent.
-apps/api/src/scraper/scrapeURL/transformers/optionalScalarAbstention.ts	gap		No optional scalar abstention pass or shadow evaluation.
+apps/api/src/scraper/scrapeURL/transformers/optionalScalarAbstention.ts	partial	llm:abstention.rs;llm:extract.rs	Opt-in enforce mode for explicit top-level scalars. No shadow evaluation or team rollout.
 apps/api/src/config*.ts	reimplemented	types:config.rs	Runtime configuration reads from the environment.
 apps/api/src/controllers/admin/concurrency-queue-backfill.ts	replaced	api:controllers.rs;queue:concurrency_repair.rs	The admin operation reconciles expired Rust worker leases and reports teams and removed leases; BullMQ owns pending jobs.
 apps/api/src/controllers/admin/metrics.ts;apps/api/src/lib/admin-metrics-registry.ts;apps/api/src/services/queue-metrics.ts	replaced	api:controllers.rs;telemetry:metrics.rs	BullMQ metrics replace the NuQ views.
@@ -24,7 +24,7 @@ apps/api/src/controllers/v2/parse-upload.ts	partial	api:parse.rs	Local upload ha
 apps/api/src/controllers/v2/parse.ts;apps/api/src/lib/parseApi.ts	reimplemented	api:parse.rs;scrape:lib.rs	The request enters Rust document and PDF extraction.
 apps/api/src/controllers/v2/scrape.ts	partial	api:controllers.rs;scrape:lib.rs	Direct LLM preflight and engine waterfall. Partial timeouts and some errors differ.
 apps/api/src/controllers/v2/scrape-status.ts	reimplemented	api:controllers.rs;scrape:lib.rs	Rust accepts scrapes and assembles results from the engine waterfall.
-apps/api/src/controllers/v2/search.ts	partial	api:search.rs	Domain and date filters exist. Papers response and custom date handling vary by provider.
+apps/api/src/controllers/v2/search.ts	partial	api:search.rs	Calendar bounds require dated hits from the configured search provider. No papers provider.
 apps/api/src/search/scrape.ts	partial	api:search.rs	Bounded result scraping is present. Upstream search scrape logging and retention controls differ.
 apps/api/src/controllers/v2/types.ts	partial	types:options.rs;types:document.rs;api:middleware.rs	Serde and explicit validation cover a subset of v2 formats and options.
 apps/api/src/types.ts;apps/api/src/lib/json-types.ts	reimplemented	types:options.rs;types:document.rs;api:middleware.rs	Serde and explicit validation replace Zod.
@@ -65,16 +65,17 @@ apps/api/src/scraper/scrapeURL/engines/fetch/index.ts;apps/api/src/scraper/scrap
 apps/api/src/scraper/scrapeURL/engines/index.ts;apps/api/src/scraper/scrapeURL/engines/metadata.ts;apps/api/src/scraper/scrapeURL/lib/handoffFeatureFlags.ts;apps/api/src/scraper/scrapeURL/metaContext.ts	partial	scrape:meta.rs;scrape:lib.rs	A built-in waterfall exists. Contributed and cache-backed engine contracts differ.
 apps/api/src/scraper/scrapeURL/engines/pdf/index.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pageCount.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pdfUtils.ts;apps/api/src/scraper/scrapeURL/engines/pdf/types.ts	partial	scrape:pdf.rs;core:parsers/pdf.rs;scrape:ocr.rs	Native extraction and OCR exist. The independent PDF.js fallback is absent.
 apps/api/src/scraper/scrapeURL/engines/pdf/pdfParse.ts;apps/api/src/scraper/scrapeURL/engines/pdf/pdfParseIsolated.ts;apps/api/src/scraper/scrapeURL/engines/pdf/semaphore.ts	replaced	scrape:pdf.rs;scrape:ocr.rs	Bounded native extraction and isolated Poppler text fallback with subprocess permits, cancellation and output limits.
-apps/api/src/scraper/scrapeURL/engines/pdf/truncatedHandoff.ts	gap	scrape:pdf.rs	Upstream truncated browser-handoff contract remains absent.
+apps/api/src/scraper/scrapeURL/engines/pdf/truncatedHandoff.ts	partial	scrape:pdf_handoff.rs;scrape:pdf.rs	One retry on incomplete direct PDF downloads checks the entire prefix and final URL. No browser prefetch handoff.
 apps/api/src/scraper/scrapeURL/engines/pdf/markdownToHtml.ts	replaced	scrape:md_html.rs	Rust uses a smaller Markdown-to-HTML renderer.
-apps/api/src/scraper/scrapeURL/engines/playwright/index.ts	partial	scrape:playwright.rs;scrape:browser_service.rs	Chromium rendering, viewport, selector waits and captures exist. Frame controls and network capture are missing.
+apps/api/src/scraper/scrapeURL/engines/playwright/index.ts	partial	scrape:playwright.rs;scrape:browser_service.rs;scrape:browser_outputs.rs	Chromium rendering, modal removal, same-origin frames, successful action outcomes and filtered network bodies. Cross-origin frames and third-party sidecar capabilities differ.
 apps/api/src/scraper/scrapeURL/engines/utils/downloadFile.ts	reimplemented	scrape:download.rs	Rust downloads and prepares temporary files for parsers.
 apps/api/src/scraper/scrapeURL/engines/utils/gunzip.ts;apps/api/src/scraper/scrapeURL/engines/utils/safeFetch.ts;apps/api/src/scraper/scrapeURL/lib/fetch.ts	replaced	scrape:fetch.rs;types:net.rs	Native HTTP client, decompression and guarded destination handling.
 apps/api/src/scraper/scrapeURL/engines/wikipedia/index.ts	reimplemented	scrape:wikipedia.rs	Native Wikimedia engine and configured authentication.
-apps/api/src/scraper/scrapeURL/index.ts	partial	scrape:lib.rs	Engine retries and deadlines exist. Missing upstream partial results on timeout.
+apps/api/src/scraper/scrapeURL/index.ts	partial	scrape:lib.rs	Engine retries and deadlines exist. Partial results are limited to timed-out secondary formats.
 apps/api/src/scraper/scrapeURL/error.ts;apps/api/src/scraper/scrapeURL/lib/abortManager.ts;apps/api/src/scraper/scrapeURL/retryTracker.ts	reimplemented	scrape:lib.rs;types:error.rs	Rust runs bounded engine attempts, failure handling and request deadlines.
-apps/api/src/scraper/scrapeURL/hooks.ts;apps/api/src/scraper/scrapeURL/lib/request-context.ts	gap		Upstream contributed scrape hooks have no matching public extension interface.
-apps/api/src/scraper/scrapeURL/lib/cacheableLookup.ts	gap	types:net.rs	The explicit upstream DNS cache toggle has no corresponding Rust service setting.
+apps/api/src/scraper/scrapeURL/lib/request-context.ts	partial	scrape:lib.rs;scrape:meta.rs;scrape:pdf_handoff.rs	Rendering options constrain engine choice and custom headers restrict PDF retries. No hosted profile or contributed cache eligibility contract.
+apps/api/src/scraper/scrapeURL/hooks.ts	gap		Upstream contributed scrape hooks have no matching public extension interface.
+apps/api/src/scraper/scrapeURL/lib/cacheableLookup.ts	partial	types:net.rs	Guarded clients cache successful addresses for five seconds per client. No authoritative TTL or service-wide cache.
 apps/api/src/scraper/scrapeURL/lib/extractImages.ts	partial	scrape:transformers.rs;core:html.rs	Extracts basic image URLs without the enrichment contract.
 apps/api/src/scraper/scrapeURL/lib/extractAttributes.ts;apps/api/src/scraper/scrapeURL/lib/extractLinks.ts;apps/api/src/scraper/scrapeURL/lib/extractLinksFromMarkdown.ts;apps/api/src/scraper/scrapeURL/lib/extractMetadata.ts;apps/api/src/scraper/scrapeURL/transformers/performAttributes.ts;apps/api/src/scraper/scrapeURL/transformers/removeBase64Images.ts	reimplemented	scrape:transformers.rs;core:html.rs	Native DOM extraction and post-processing.
 apps/api/src/scraper/scrapeURL/lib/jsonExtract.ts;apps/api/src/scraper/scrapeURL/transformers/llmExtract.ts;apps/api/src/scraper/scrapeURL/transformers/query.ts	partial	llm:extract.rs;llm:query.rs;llm:summary.rs	Structured extraction is implemented. Token estimates and client validation differ.
