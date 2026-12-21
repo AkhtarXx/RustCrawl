@@ -75,6 +75,24 @@ jobs:
           test "$status" = 503
           docker exec redis redis-cli -e REPLICAOF NO ONE
           curl --retry 10 --retry-delay 1 --retry-all-errors --max-time 2 -fsS http://127.0.0.1:3002/health/readiness
+      - name: Verify raw documents, structured formats and Chromium captures
+        run: |
+          # Share one loopback-only network namespace for the fixture, API and sidecar.
+          docker run --rm -d --name regression-db --network none redis:alpine
+          shared=(--network container:regression-db -e ALLOW_LOCAL_WEBHOOKS=true -e TEST_SUITE_SELF_HOSTED=true)
+          docker run --rm -d --name regression-browser --init "${shared[@]}" --cap-drop ALL --security-opt no-new-privileges -e PORT=3000 firecrawl-rs-browser:ci
+          for service in api worker; do
+            docker run --rm -d --name "regression-$service" "${shared[@]}" \
+              -e HOST=127.0.0.1 -e PORT=3002 -e WORKER_PORT=3005 \
+              -e REDIS_URL=redis://127.0.0.1:6379 -e REDIS_RATE_LIMIT_URL=redis://127.0.0.1:6379 \
+              -e PLAYWRIGHT_MICROSERVICE_URL=http://127.0.0.1:3000/scrape -e RUSTCRAWL_BROWSER_EXTENSIONS=true \
+              firecrawl-rs:ci "firecrawl-$service"
+          done
+          docker run --rm --network container:regression-db curlimages/curl:8.12.1 \
+            --retry 20 --retry-delay 1 --retry-all-errors --max-time 3 -fsS http://127.0.0.1:3002/health/readiness
+          docker run --rm --network container:regression-db -v "$PWD/scripts/parity:/checks:ro" python:3.12-slim \
+            python /checks/upgrade.py --rust http://127.0.0.1:3002 --output /tmp/upgrade.json
+          docker stop regression-api regression-worker regression-browser regression-db
       - name: Build and start the full Compose stack
         env:
           PORT: 13092
