@@ -104,6 +104,15 @@ async fn provider_dispatch(
       if let Some(response) = searxng_provider(config, &query, SearchKind::Web).await {
         return response.web;
       }
+      // DDG web hits lack a trustworthy publication timestamp. An empty
+      // filtered group must not silently turn into undated fallback hits.
+      if query
+        .tbs
+        .as_deref()
+        .is_some_and(|v| v.starts_with("cdr:1,"))
+      {
+        return Some(Vec::new());
+      }
       let remaining = Duration::from_millis(query.timeout).saturating_sub(started.elapsed());
       if !remaining.is_zero() {
         let mut fallback_query = query.clone();

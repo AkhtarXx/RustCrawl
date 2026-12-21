@@ -800,8 +800,20 @@ pub async fn extract_json(
   // Model selection runs on the raw user schema (performLLMExtract).
   let (selected_model, _reason) = select_model_for_schema(schema);
 
-  // extractData: no schema but a prompt — generate one.
   let mut schema_value: Option<Value> = schema.filter(|value| !value.is_null()).cloned();
+  // Only explicit caller schemas qualify. Shadow sampling would send
+  // content to a model twice and is intentionally unavailable here.
+  let optional = if std::env::var("JSON_OPTIONAL_ABSTENTION_MODE")
+    .is_ok_and(|mode| mode.trim().eq_ignore_ascii_case("enforce"))
+  {
+    schema_value
+      .as_mut()
+      .map(crate::abstention::prepare)
+      .unwrap_or_default()
+  } else {
+    Vec::new()
+  };
+  // extractData: no schema but a prompt — generate one.
   if schema_value.is_none()
     && let Some(prompt) = prompt
   {
@@ -866,7 +878,10 @@ pub async fn extract_json(
   }
 
   match extract {
-    Some(value) => Ok(value),
+    Some(mut value) => {
+      crate::abstention::restore(&mut value, &optional);
+      Ok(value)
+    }
     None => Err(ScrapeFailure::Unknown {
       inner: "JSON extraction did not produce a result.".to_string(),
     }),

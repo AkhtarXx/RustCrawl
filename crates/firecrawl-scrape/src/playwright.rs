@@ -46,6 +46,7 @@ use url::Url;
 
 use crate::EngineScrapeResult;
 use crate::browser::{BrowserPool, PageSettings};
+use crate::browser_outputs::{BrowserExtras, Capture};
 use crate::guard_proxy::ProxyRules;
 use crate::meta::ScrapeMeta;
 
@@ -53,6 +54,8 @@ use crate::meta::ScrapeMeta;
 /// `apps/playwright-service-ts/api.ts`.
 #[derive(Debug, Serialize)]
 struct PlaywrightScrapeRequest<'a> {
+  #[serde(flatten)]
+  extras: BrowserExtras,
   url: &'a str,
   wait_after_load: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,7 @@ struct PlaywrightScrapeRequest<'a> {
 /// is required; the rest are optional (older service builds omit them).
 #[derive(Debug, Deserialize)]
 struct PlaywrightScrapeResponse {
+  network: Option<Vec<firecrawl_types::document::NetworkResponse>>,
   screenshot: Option<String>,
   actions: Option<ActionsResult>,
   etag: Option<String>,
@@ -127,6 +131,7 @@ async fn scrape_url_with_microservice(
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let body = PlaywrightScrapeRequest {
     url: meta.rewritten_url_or_url(),
+    extras: BrowserExtras::from(&meta.options),
     wait_after_load: meta.options.wait_for.millis(),
     actions: meta.options.actions.as_deref(),
     screenshot: meta.options.format_of_type("screenshot"),
@@ -207,6 +212,7 @@ async fn scrape_url_with_microservice(
     html: content,
     markdown,
     status_code: parsed.page_status_code,
+    network: parsed.network,
     error: parsed.page_error,
     content_type: parsed.content_type,
     etag: parsed.etag,
@@ -361,6 +367,7 @@ const NAVIGATION_TIMEOUT_MS: u64 = 15_000;
 
 /// What one built-in page load produced.
 struct BuiltInOutput {
+  network: Option<Vec<firecrawl_types::document::NetworkResponse>>,
   etag: Option<String>,
   html: String,
   content_is_raw_markdown: bool,
@@ -476,6 +483,10 @@ async fn drive_page(
   // the main document's request is seen: the service reads `status()` and
   // the Content-Type header from `page.goto`'s response, which is the
   // navigation's document (never a subresource's).
+  let extras = BrowserExtras::from(&meta.options);
+  let capture = Capture::start(page, &extras, allow_local)
+    .await
+    .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   let watch = DocumentWatch::start(page).await;
   if let Err(error) = page.goto(target.as_str()).await {
     if let Some((url, reason)) = watch.refused_url(allow_local).await {
@@ -504,6 +515,10 @@ async fn drive_page(
     tokio::time::sleep(Duration::from_millis(meta.options.wait_for.millis())).await;
   }
 
+  extras
+    .prepare(page)
+    .await
+    .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   let actions = execute_actions(page, meta.options.actions.as_deref(), timeout).await?;
   let screenshot =
     capture_format_screenshot(page, meta.options.format_of_type("screenshot")).await?;
@@ -528,11 +543,12 @@ async fn drive_page(
   let html = if content_is_raw_markdown {
     document_body(page, request_id).await
   } else {
-    extract_content(page).await
+    extras.content(page).await
   }
   .map_err(|error| ScrapeFailure::Unknown { inner: error })?;
 
   Ok(BuiltInOutput {
+    network: Capture::finish(capture, page).await,
     html,
     content_is_raw_markdown,
     status_code,
@@ -591,7 +607,7 @@ impl DocumentResponse {
 
 /// One header out of a CDP `Headers` JSON value, by case-insensitive name
 /// (Chrome reports lowercased keys).
-fn header_value(headers: &serde_json::Value, name: &str) -> Option<String> {
+pub(crate) fn header_value(headers: &serde_json::Value, name: &str) -> Option<String> {
   headers
     .as_object()?
     .iter()
@@ -701,6 +717,7 @@ fn assemble_built_in_result(
   output: BuiltInOutput,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let BuiltInOutput {
+    network,
     mut html,
     content_is_raw_markdown,
     status_code,
@@ -722,6 +739,7 @@ fn assemble_built_in_result(
     markdown,
     status_code,
     error: get_error(status_code),
+    network,
     etag,
     content_type,
     screenshot,
@@ -846,7 +864,9 @@ async fn seed_cookies(
 const FLATTEN_SHADOW_DOM: &str = r#"(() => {
   let has = false;
   for (const el of document.querySelectorAll('*')) { if (el.shadowRoot) { has = true; break; } }
-  if (!has) return null;
+  const frames = FRAME_MODE;
+  if (!has && frames === null) return null;
+  let frameCount = 0;
   const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','source','track','wbr']);
   const SKIP = new Set(['script','style','noscript','template','svg']);
   const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -856,6 +876,17 @@ const FLATTEN_SHADOW_DOM: &str = r#"(() => {
     if (n.nodeType !== 1) return '';
     const t = n.localName;
     if (SKIP.has(t)) return '';
+    // Serialize frame content without mounting nodes in the live document.
+    // The browser continues to enforce access to each nested document.
+    if (frames !== null && (t === 'iframe' || t === 'frame')) {
+      if (!frames || ++frameCount > 64) return '';
+      try {
+        const body = n.contentDocument?.body;
+        if (body) return '<div data-original-tag="' + t + '">' +
+          Array.from(body.childNodes, ser).join('') + '</div>';
+      } catch {}
+      return '';
+    }
     let a = '';
     for (const at of n.attributes) a += ' ' + at.name + '="' + escA(at.value) + '"';
     if (VOID.has(t)) return '<' + t + a + '>';
@@ -867,13 +898,24 @@ const FLATTEN_SHADOW_DOM: &str = r#"(() => {
   return '<!doctype html>' + ser(document.documentElement);
 })()"#;
 
-pub(crate) async fn extract_content(page: &chromiumoxide::Page) -> Result<String, String> {
+pub(crate) async fn extract_content(
+  page: &chromiumoxide::Page,
+  frames: Option<bool>,
+) -> Result<String, String> {
   // The flattening IIFE must run as an expression. `Page::evaluate` routes
   // function-looking scripts to `Runtime.callFunctionOn`, which rejects an
   // IIFE ("Given expression does not evaluate to a function") on current
   // Chrome — the evaluation would always error and the flattening would
   // silently never happen, leaving shadow-root content unread.
-  let flattened = match page.evaluate_expression(FLATTEN_SHADOW_DOM).await {
+  let script = FLATTEN_SHADOW_DOM.replace(
+    "FRAME_MODE",
+    match frames {
+      Some(true) => "true",
+      Some(false) => "false",
+      None => "null",
+    },
+  );
+  let flattened = match page.evaluate_expression(script).await {
     Ok(value) => value.into_value::<Option<String>>().ok().flatten(),
     Err(_) => None,
   };
@@ -1025,11 +1067,12 @@ pub(crate) async fn execute_actions(
   let Some(actions) = actions else {
     return Ok(None);
   };
-  let action_error = |message: String| ScrapeFailure::Unknown {
-    inner: format!("browser action failed: {message}"),
+  let action_error = |_message: String| ScrapeFailure::Action {
+    error_code: "BROWSER_ACTION_FAILED".into(),
   };
   let mut result = ActionsResult::default();
-  for action in actions {
+  for (index, action) in actions.iter().enumerate() {
+    let started = std::time::Instant::now();
     match action {
       Action::Wait {
         milliseconds,
@@ -1067,10 +1110,18 @@ pub(crate) async fn execute_actions(
       Action::Scroll {
         direction,
         selector,
+        amount,
+        max_scrolls,
       } => {
-        scroll(page, *direction, selector.as_deref())
-          .await
-          .map_err(action_error)?;
+        scroll(
+          page,
+          *direction,
+          selector.as_deref(),
+          *amount,
+          max_scrolls.unwrap_or(1),
+        )
+        .await
+        .map_err(action_error)?;
       }
       Action::Scrape => {
         let url = page.url().await.ok().flatten().unwrap_or_default();
@@ -1132,6 +1183,7 @@ pub(crate) async fn execute_actions(
           .push(base64::engine::general_purpose::STANDARD.encode(bytes));
       }
     }
+    result.outcomes.push(serde_json::json!({"index":index,"type":action.kind(),"status":"applied","durationMs":started.elapsed().as_millis()}));
   }
   Ok(Some(result))
 }
@@ -1244,30 +1296,36 @@ async fn scroll(
   page: &chromiumoxide::Page,
   direction: ScrollDirection,
   selector: Option<&str>,
+  amount: Option<firecrawl_types::options::ScrollAmount>,
+  count: u8,
 ) -> Result<(), String> {
-  let script = match selector {
-    Some(selector) => {
-      let encoded = serde_json::to_string(selector).map_err(|error| error.to_string())?;
-      format!(
-        "(() => {{ const el = document.querySelector({encoded}); if (!el) return false; el.scrollIntoView(); return true; }})()"
-      )
+  let args = serde_json::json!({"direction":direction,"selector":selector,"amount":amount});
+  let script = r#"(() => {
+    const {direction, selector, amount}=ARGS;
+    const el=selector?document.querySelector(selector):document.scrollingElement;
+    if(!el) return false;
+    const x=direction==='left'||direction==='right';
+    const view=x?el.clientWidth:el.clientHeight;
+    const size=x?el.scrollWidth:el.scrollHeight;
+    const step=amount==='max'?size:(typeof amount==='number'?amount:view);
+    const delta=(direction==='up'||direction==='left')?-step:step;
+    el.scrollBy({left:x?delta:0,top:x?0:delta,behavior:'instant'});
+    return true;
+  })()"#
+    .replace("ARGS", &args.to_string());
+  for i in 0..count {
+    if i > 0 {
+      tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    None => format!(
-      "(() => {{ window.scrollBy(0, window.innerHeight * {}); return true; }})()",
-      match direction {
-        ScrollDirection::Down => "1",
-        ScrollDirection::Up => "-1",
-      }
-    ),
-  };
-  let scrolled = page
-    .evaluate_expression(script)
-    .await
-    .ok()
-    .and_then(|value| value.into_value::<bool>().ok())
-    .ok_or("the scroll script failed to run".to_string())?;
-  if !scrolled {
-    return Err("the scroll target was not found".to_string());
+    let ok = page
+      .evaluate_expression(script.clone())
+      .await
+      .map_err(|e| e.to_string())?
+      .into_value::<bool>()
+      .map_err(|e| e.to_string())?;
+    if !ok {
+      return Err("the scroll target was not found".into());
+    }
   }
   Ok(())
 }
@@ -1403,6 +1461,7 @@ mod tests {
       actions: None,
       screenshot: None,
       mobile: false,
+      extras: BrowserExtras::default(),
       wait_after_load: 500,
       timeout: Some(15_000),
       headers: Some(&headers),
@@ -1435,6 +1494,7 @@ mod tests {
       actions: None,
       screenshot: None,
       mobile: false,
+      extras: BrowserExtras::default(),
       wait_after_load: 0,
       timeout: None,
       headers: None,

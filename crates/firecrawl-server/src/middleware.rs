@@ -449,6 +449,7 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
 
   let status: u16 = match failure.code() {
     Some(ErrorCode::ScrapeDnsResolutionError) => 200,
+    Some(ErrorCode::ScrapeMarkdownNotAvailable) => 422,
     Some(ErrorCode::ScrapeActionsNotSupported) => 400,
     Some(ErrorCode::UnsupportedSite) => 403,
     Some(ErrorCode::ScrapePromptInjectionDetected) => 403,

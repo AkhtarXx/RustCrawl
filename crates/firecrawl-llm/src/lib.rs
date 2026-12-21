@@ -32,6 +32,7 @@
 //! original warning text. Callers should merge `inner` into
 //! `document.warning` for those cases instead of propagating the failure.
 
+mod abstention;
 pub mod client;
 pub mod cost;
 pub mod extract;

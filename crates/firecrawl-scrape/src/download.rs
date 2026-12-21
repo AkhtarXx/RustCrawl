@@ -95,14 +95,11 @@ pub async fn download_file_to_temp(
   meta: &ScrapeMeta,
   max_size: Option<u64>,
 ) -> Result<DownloadedTempFile, ScrapeFailure> {
-  let path = temp_file_path(meta)?;
-  let result = write_download_to_temp(meta, &path, max_size).await;
-  if result.is_err()
-    && let Err(cleanup_error) = tokio::fs::remove_file(&path).await
-  {
-    tracing::warn!(%cleanup_error, path = %path, "Failed to clean up temporary file");
-  }
-  result
+  // Keep this guard live across the await so cancellation also unlinks a partial file.
+  let mut guard = crate::pdf::TempPdf(temp_file_path(meta)?);
+  let file = write_download_to_temp(meta, &guard.0, max_size).await?;
+  guard.0.clear();
+  Ok(file)
 }
 
 /// `tempFile-${id}--${uuid()}` under the system temp dir, like the original.

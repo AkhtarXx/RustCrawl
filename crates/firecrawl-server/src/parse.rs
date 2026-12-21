@@ -1248,6 +1248,11 @@ fn default_origin() -> String {
 /// The parse-request refinements: the scrape-option refinements, the
 /// `waitFor` bound, and the parse-only rawBase64 refusal.
 fn validate_parse_options(options: &ScrapeOptions) -> Result<(), ApiError> {
+  if options.has_format("network") {
+    return Err(ApiError::BadRequest {
+      message: "The network format is not supported for parse uploads".into(),
+    });
+  }
   if let Err(message) = options.validate() {
     return Err(ApiError::BadRequest { message });
   }

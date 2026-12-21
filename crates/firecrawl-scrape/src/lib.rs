@@ -14,6 +14,7 @@
 //! network fetch.
 
 mod browser;
+mod browser_outputs;
 pub mod browser_service;
 mod document;
 mod download;
@@ -21,13 +22,16 @@ pub mod fetch;
 pub mod formats;
 mod guard_proxy;
 mod image;
+mod image_details;
 pub mod internal;
 pub mod markdown;
+mod markdown_options;
 mod md_html;
 pub mod meta;
 pub mod mock;
 mod ocr;
 mod pdf;
+mod pdf_handoff;
 mod playwright;
 pub mod robots;
 pub mod structured;
@@ -71,6 +75,7 @@ pub struct EngineScrapeResult {
   pub url: String,
   pub html: String,
   pub raw_base64: Option<String>,
+  pub network: Option<Vec<firecrawl_types::document::NetworkResponse>>,
   pub etag: Option<String>,
   pub markdown: Option<String>,
   pub status_code: i32,
@@ -95,6 +100,7 @@ impl Default for EngineScrapeResult {
       url: String::new(),
       html: String::new(),
       raw_base64: None,
+      network: None,
       etag: None,
       markdown: None,
       status_code: 200,
@@ -313,7 +319,14 @@ async fn scrape_url_loop(
       )
     });
   }
-  if meta.options.wait_for.selector().is_some()
+  if meta.options.has_format("network")
+    || meta.options.dismiss_cookies == Some(true)
+    || meta.options.dismiss_popups == Some(true)
+    || matches!(
+      meta.options.include_frames,
+      Some(firecrawl_types::options::IncludeFrames::Flag(true))
+    )
+    || meta.options.wait_for.selector().is_some()
     || meta.options.viewport.is_some()
     || meta.options.color_scheme.is_some()
   {
@@ -545,7 +558,10 @@ fn check_success_factors(
     });
   }
 
-  let has_required_output = if meta.options.has_format("rawBase64") {
+  let has_required_output = if meta.options.has_format("network") {
+    result.network.is_some()
+      && (meta.options.formats.len() == 1 || is_long_enough || !is_good_status)
+  } else if meta.options.has_format("rawBase64") {
     result.raw_base64.is_some()
       && (raw_only || is_long_enough || !is_good_status || result.status_code == 204)
   } else {
@@ -689,6 +705,7 @@ async fn finish_with_winner(
     markdown: winner.result.markdown.clone(),
     raw_html: Some(winner.result.html.clone()),
     raw_base64: winner.result.raw_base64.clone(),
+    network: winner.result.network,
     screenshot: winner.result.screenshot.clone(),
     actions: winner.result.actions.clone(),
     metadata,
@@ -1195,7 +1212,7 @@ mod tests {
   #[test]
   fn combined_raw_requires_original_bytes_and_usable_content() {
     let request = meta(ScrapeOptions {
-      formats: vec![Format::RawBase64, Format::Markdown],
+      formats: vec![Format::RawBase64, Format::markdown()],
       ..ScrapeOptions::default()
     });
     let mut page = EngineScrapeResult {

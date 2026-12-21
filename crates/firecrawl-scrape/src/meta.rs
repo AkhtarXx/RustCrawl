@@ -454,6 +454,7 @@ pub fn engine_max_reasonable_time(engine: Engine) -> u64 {
 /// original also carries cloud-only browser-handoff prefetch state and hooks.
 #[derive(Debug, Clone)]
 pub struct ScrapeMeta {
+  pub(crate) started: tokio::time::Instant,
   /// Job id, used for logging and temp-file naming.
   pub id: String,
   /// The normalized URL being scraped.
@@ -521,6 +522,18 @@ impl ScrapeMeta {
     internal: InternalOptions,
     config: &firecrawl_types::Config,
   ) -> Self {
+    let mut options = options;
+    if let Some(Format::Markdown(md)) = options.format_of_type("markdown")
+      && let Some(accept) = md.accept()
+    {
+      let headers = options.headers.get_or_insert_with(Default::default);
+      if !headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("accept"))
+      {
+        headers.insert("Accept".into(), accept.into());
+      }
+    }
     let feature_flags = build_feature_flags(&url, &options, &internal, false);
     let rewritten_url = rewrite_url(&url);
     let client = build_http_client(config, options.skip_tls_verification);
@@ -530,6 +543,7 @@ impl ScrapeMeta {
       .and_then(|name| crate::mock::load_mock(name, Path::new(crate::mock::MOCKS_DIR)))
       .map(|state| Arc::new(Mutex::new(state)));
     Self {
+      started: tokio::time::Instant::now(),
       id,
       url,
       rewritten_url,

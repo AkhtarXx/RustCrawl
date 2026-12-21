@@ -174,8 +174,47 @@ pub(crate) fn result_key(value: &str) -> Option<String> {
   Some(url.to_string())
 }
 
+/// For calendar filters require evidence of a publication date. Use the
+/// publisher's date in its stated offset, including both range boundaries.
+fn in_date_range(tbs: &str, published: Option<&str>) -> bool {
+  let Some(bounds) = tbs.strip_prefix("cdr:1,") else {
+    return true;
+  };
+  let Some(raw) = published.map(str::trim) else {
+    return false;
+  };
+  let Ok(day) = chrono::DateTime::parse_from_rfc3339(raw)
+    .map(|v| v.date_naive())
+    .or_else(|_| chrono::DateTime::parse_from_rfc2822(raw).map(|v| v.date_naive()))
+    .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").map(|v| v.date()))
+    .or_else(|_| chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d"))
+  else {
+    return false;
+  };
+  bounds.split(',').all(|part| {
+    let Some((key, value)) = part.split_once(':') else {
+      return false;
+    };
+    let Ok(limit) = chrono::NaiveDate::parse_from_str(value, "%m/%d/%Y") else {
+      return false;
+    };
+    match key {
+      "cd_min" => day >= limit,
+      "cd_max" => day <= limit,
+      _ => false,
+    }
+  })
+}
+
 impl SearxngApiResult {
   fn key(&self, options: &SearxngOptions) -> Option<String> {
+    if options
+      .tbs
+      .as_deref()
+      .is_some_and(|tbs| !in_date_range(tbs, self.published_date.as_deref()))
+    {
+      return None;
+    }
     let url = self.url.as_deref()?;
     result_key(url)?;
     if self.title.as_deref()?.trim().is_empty()
@@ -399,6 +438,30 @@ pub(crate) async fn searxng_search(config: &Config, query: SearxngQuery) -> Sear
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn calendar_range_checks_both_bounds_and_rejects_unknown_publication_dates() {
+    let range = "cdr:1,cd_min:2/29/2024,cd_max:03/01/2024";
+    for raw in [
+      "2024-02-29",
+      "Fri, 01 Mar 2024 00:00:00 +0000",
+      "2024-03-01T23:59:59-08:00",
+      "2024-03-01 12:10:00",
+    ] {
+      assert!(in_date_range(range, Some(raw)));
+    }
+    for raw in [
+      None,
+      Some("2024-02-28"),
+      Some("2024-03-02"),
+      Some("2024-02-31"),
+    ] {
+      assert!(!in_date_range(range, raw));
+    }
+    assert!(in_date_range("qdr:w", None));
+    assert!(in_date_range("cdr:1,cd_min:2/29/2024", Some("2024-04-01")));
+    assert!(in_date_range("cdr:1,cd_max:2/29/2024", Some("2024-02-01")));
+  }
 
   fn config_with(endpoint: Option<&str>) -> Config {
     let mut config = Config::from_env();

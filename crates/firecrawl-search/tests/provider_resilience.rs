@@ -82,6 +82,12 @@ async fn reply(stream: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
       json!({"url":"https://example.com/wrong","title":"Web result","category":"general","publishedDate":"2026-12-16"}),
       json!({"url":"https://example.com/undated","title":"Unclassified result"}),
     ],
+    _ if query == "calendar" => vec![
+      json!({"url":"https://example.com/early","title":"Old","published_date":"2024-02-28"}),
+      json!({"url":"https://example.com/unknown","title":"No date"}),
+      json!({"url":"https://example.com/hit","title":"Leap day","date":"2024-02-29T23:00:00Z"}),
+      json!({"url":"https://example.com/late","title":"Late","publishedDate":"2024-03-01"}),
+    ],
     _ if query == "malformed" => vec![
       json!({}),
       json!({"url":42,"title":"Invalid"}),
@@ -186,5 +192,26 @@ async fn image_and_news_sources_are_dispatched_separately() -> Result<(), Box<dy
     news.first().and_then(|article| article.date.as_deref()),
     Some("2026-12-16")
   );
+  Ok(())
+}
+
+#[tokio::test]
+async fn custom_calendar_filters_local_provider_before_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+  let fixture = Fixture::start().await?;
+  let hits = fixture
+    .search(json!({"query":"calendar","date":{"from":"2024-02-29","to":"2024-02-29"}}))
+    .await?
+    .web
+    .unwrap_or_default();
+  assert_eq!(hits.len(), 1);
+  assert_eq!(
+    hits.first().map(|h| h.url.as_str()),
+    Some("https://example.com/hit")
+  );
+  let absent = fixture
+    .search(json!({"query":"calendar","date":{"from":"2025-01-01"}}))
+    .await?;
+  assert!(absent.web.unwrap_or_default().is_empty());
   Ok(())
 }

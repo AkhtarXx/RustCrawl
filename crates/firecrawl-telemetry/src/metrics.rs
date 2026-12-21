@@ -423,6 +423,7 @@ fn error_code_from_str(code: &str) -> Option<ErrorCode> {
     "SCRAPE_NO_CACHED_DATA" => ScrapeNoCachedData,
     "SCRAPE_LOCKDOWN_CACHE_MISS" => ScrapeLockdownCacheMiss,
     "SCRAPE_SITEMAP_ERROR" => ScrapeSitemapError,
+    "SCRAPE_MARKDOWN_NOT_AVAILABLE" => ScrapeMarkdownNotAvailable,
     "SCRAPE_ACTIONS_NOT_SUPPORTED" => ScrapeActionsNotSupported,
     "AGENT_INDEX_ONLY" => AgentIndexOnly,
     "SCRAPE_PROMPT_INJECTION_DETECTED" => ScrapePromptInjectionDetected,

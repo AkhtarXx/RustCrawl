@@ -46,7 +46,47 @@ pub fn parse_markdown(html: &str) -> String {
 /// The bare conversion, what `apps/go-html-to-md-service` answers with.
 pub fn convert_html(html: &str) -> std::io::Result<String> {
   let markdown = converter().convert(html)?;
-  Ok(widen_table_rules(&unescape_symbols(&markdown)))
+  let mut result = widen_table_rules(&unescape_symbols(&markdown));
+  if result.contains('*') && (html.contains("<em") || html.contains("<i")) {
+    normalize_emphasis(&mut result);
+  }
+  Ok(result)
+}
+
+// Use Turndown's underscore delimiter where CommonMark permits it.
+// Never rewrite code, strong text, intraword markers, or nested runs.
+fn normalize_emphasis(markdown: &mut String) {
+  use pulldown_cmark::{Event, Parser, Tag};
+  let mut positions = Vec::new();
+  for (event, span) in Parser::new(markdown).into_offset_iter() {
+    if !matches!(event, Event::Start(Tag::Emphasis)) {
+      continue;
+    }
+    let Some(text) = markdown.get(span.clone()) else {
+      continue;
+    };
+    let boundary = |ch: char| {
+      ch.is_whitespace() || (ch.is_ascii_punctuation() && !matches!(ch, '_' | '*' | '\\'))
+    };
+    if text.starts_with('*')
+      && text.ends_with('*')
+      && !text.starts_with("**")
+      && !text.ends_with("**")
+      && markdown
+        .get(..span.start)
+        .and_then(|s| s.chars().next_back())
+        .is_none_or(boundary)
+      && markdown
+        .get(span.end..)
+        .and_then(|s| s.chars().next())
+        .is_none_or(boundary)
+    {
+      positions.extend([span.start, span.end.saturating_sub(1)]);
+    }
+  }
+  for i in positions {
+    markdown.replace_range(i..i.saturating_add(1), "_");
+  }
 }
 
 /// Writes table rules as `| --- |`: `htmd` uses a single dash, which some
@@ -136,6 +176,12 @@ fn starts_entity(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn emphasis_preserves_literal_and_intraword_stars() {
+    let mut text = "A *note* a*b*c **strong** \x60*x*\x60".to_string();
+    super::normalize_emphasis(&mut text);
+    assert_eq!(text, "A _note_ a*b*c **strong** \x60*x*\x60");
+  }
   use super::*;
 
   #[test]

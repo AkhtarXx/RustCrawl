@@ -40,6 +40,7 @@ pub enum ErrorCode {
   ScrapeNoCachedData,
   ScrapeLockdownCacheMiss,
   ScrapeSitemapError,
+  ScrapeMarkdownNotAvailable,
   ScrapeActionsNotSupported,
   AgentIndexOnly,
   ScrapePromptInjectionDetected,
@@ -86,6 +87,7 @@ impl ErrorCode {
       Self::ScrapeNoCachedData => "SCRAPE_NO_CACHED_DATA",
       Self::ScrapeLockdownCacheMiss => "SCRAPE_LOCKDOWN_CACHE_MISS",
       Self::ScrapeSitemapError => "SCRAPE_SITEMAP_ERROR",
+      Self::ScrapeMarkdownNotAvailable => "SCRAPE_MARKDOWN_NOT_AVAILABLE",
       Self::ScrapeActionsNotSupported => "SCRAPE_ACTIONS_NOT_SUPPORTED",
       Self::AgentIndexOnly => "AGENT_INDEX_ONLY",
       Self::ScrapePromptInjectionDetected => "SCRAPE_PROMPT_INJECTION_DETECTED",
@@ -140,6 +142,7 @@ impl ErrorCode {
       | ScrapeActionError
       | ScrapeNoCachedData
       | ScrapeLockdownCacheMiss
+      | ScrapeMarkdownNotAvailable
       | ScrapeActionsNotSupported
       | AgentIndexOnly
       | ScrapeJsonContentTooLarge
@@ -291,6 +294,9 @@ pub enum ScrapeFailure {
   /// `UnsupportedSiteError`.
   #[error("{UNSUPPORTED_SITE_MESSAGE}")]
   UnsupportedSite,
+
+  #[error("{message}")]
+  MarkdownNotAvailable { message: String },
 
   /// `ActionsNotSupportedError`.
   #[error("{message}")]
@@ -490,6 +496,7 @@ impl ScrapeFailure {
       Sitemap { .. } => ErrorCode::ScrapeSitemapError,
       CrawlDenial { .. } => ErrorCode::CrawlDenial,
       UnsupportedSite => ErrorCode::UnsupportedSite,
+      MarkdownNotAvailable { .. } => ErrorCode::ScrapeMarkdownNotAvailable,
       ActionsNotSupported { .. } => ErrorCode::ScrapeActionsNotSupported,
       NoEnginesLeft { .. } => ErrorCode::ScrapeAllEnginesFailed,
       Ssl { .. } => ErrorCode::ScrapeSslError,
@@ -535,6 +542,7 @@ impl ScrapeFailure {
     matches!(
       self,
       UnsupportedSite
+        | MarkdownNotAvailable { .. }
         | ActionsNotSupported { .. }
         | NoEnginesLeft { .. }
         | Ssl { .. }

@@ -39,6 +39,9 @@ pub(crate) struct TempPdf(pub String);
 
 impl Drop for TempPdf {
   fn drop(&mut self) {
+    if self.0.is_empty() {
+      return;
+    }
     if let Err(error) = std::fs::remove_file(&self.0) {
       tracing::debug!(%error, "Temporary PDF cleanup");
     }
@@ -162,6 +165,9 @@ async fn scrape_pdf_parsed(
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
   let temp = download::download_file_to_temp(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
   let _cleanup = TempPdf(temp.path.clone());
+  if let Some((restored, _cleanup_restored)) = crate::pdf_handoff::recover(meta, &temp).await {
+    return extract_downloaded_pdf(meta, &restored, max_pages, mode).await;
+  }
   extract_downloaded_pdf(meta, &temp, max_pages, mode).await
 }
 
@@ -419,7 +425,7 @@ async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<Fallbac
 
 /// Reads the first [`PDF_SNIFF_WINDOW`] bytes of the temp file for the magic
 /// check, like the original's `open`+`read` header sniff.
-fn sniff_pdf_header(path: &str) -> Result<Vec<u8>, ScrapeFailure> {
+pub(crate) fn sniff_pdf_header(path: &str) -> Result<Vec<u8>, ScrapeFailure> {
   use std::io::Read;
 
   let file = std::fs::File::open(path).map_err(|error| ScrapeFailure::Unknown {

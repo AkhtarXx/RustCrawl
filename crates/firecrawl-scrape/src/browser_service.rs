@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::browser::{BrowserPool, PageSettings};
+use crate::browser_outputs::{BrowserExtras, Capture};
 use crate::guard_proxy::ProxyRules;
 use crate::playwright::{
-  DocumentWatch, apply_request_headers, document_body, extract_content, get_error,
-  wait_for_selector,
+  DocumentWatch, apply_request_headers, document_body, get_error, wait_for_selector,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -45,6 +45,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// The `/scrape` request body, `UrlModel` in api.ts.
 #[derive(Debug, Default, Deserialize)]
 pub struct BrowserRequest {
+  #[serde(flatten)]
+  pub extras: BrowserExtras,
   pub screenshot: Option<firecrawl_types::options::Format>,
   pub actions: Option<Vec<firecrawl_types::options::Action>>,
   pub url: Option<String>,
@@ -63,6 +65,8 @@ pub struct BrowserRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserPage {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub network: Option<Vec<firecrawl_types::document::NetworkResponse>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub etag: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +91,7 @@ impl BrowserPage {
     Self {
       content: String::new(),
       page_status_code: 403,
+      network: None,
       etag: None,
       screenshot: None,
       actions: None,
@@ -181,6 +186,11 @@ impl BrowserService {
     {
       return Err(BrowserError::BadRequest("Invalid viewport dimensions"));
     }
+    if let Some(network) = &request.extras.network {
+      network
+        .validate()
+        .map_err(|_| BrowserError::BadRequest("Invalid network capture"))?;
+    }
     let controls = firecrawl_types::ScrapeOptions {
       actions: request.actions.clone(),
       formats: request.screenshot.iter().cloned().collect(),
@@ -232,6 +242,7 @@ impl BrowserService {
       0 => Duration::MAX,
       timeout => Duration::from_millis(timeout),
     };
+    let capture = Capture::start(page, &request.extras, self.allow_local).await?;
     let watch = DocumentWatch::start(page).await;
     match tokio::time::timeout(timeout, page.goto(target.as_str())).await {
       Ok(Ok(_)) => {}
@@ -262,6 +273,7 @@ impl BrowserService {
       wait_for_selector(page, selector, timeout).await?;
     }
 
+    request.extras.prepare(page).await?;
     let actions = crate::playwright::execute_actions(page, request.actions.as_deref(), timeout)
       .await
       .map_err(|e| BrowserError::Failed(e.to_string()))?;
@@ -281,10 +293,11 @@ impl BrowserService {
     let (content, url) = if is_raw {
       (document_body(page, request_id).await?, Some(document.url))
     } else {
-      let content = extract_content(page).await?;
+      let content = request.extras.content(page).await?;
       (content, page.url().await.ok().flatten())
     };
     Ok(BrowserPage {
+      network: Capture::finish(capture, page).await,
       content,
       page_status_code: document.status,
       etag: document.etag,

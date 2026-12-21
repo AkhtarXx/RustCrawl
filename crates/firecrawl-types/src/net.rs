@@ -194,17 +194,65 @@ pub async fn resolve_allowed(host: &str, allow_local: bool) -> Result<Vec<Socket
   Ok(addresses)
 }
 
-/// Resolves through the system resolver and refuses private answers.
+/// Keep successful answers scoped to the guarded client. Never share DNS
+/// entries with a client whose local-network policy could be different.
+#[derive(Default, Debug)]
+struct DnsCache {
+  entries: std::collections::HashMap<String, (std::time::Instant, Vec<SocketAddr>)>,
+}
+
+impl DnsCache {
+  fn get(&self, host: &str, now: std::time::Instant) -> Option<Vec<SocketAddr>> {
+    let (saved, addresses) = self.entries.get(host)?;
+    (now.saturating_duration_since(*saved).as_secs() < 5).then(|| addresses.clone())
+  }
+
+  fn remember(&mut self, host: &str, addresses: &[SocketAddr], now: std::time::Instant) {
+    if addresses.is_empty() || addresses.len() > 32 {
+      return;
+    }
+    if self.entries.len() >= 128 {
+      self
+        .entries
+        .retain(|_, (saved, _)| now.saturating_duration_since(*saved).as_secs() < 5);
+    }
+    if self.entries.len() < 128 {
+      self
+        .entries
+        .insert(host.to_string(), (now, addresses.to_vec()));
+    }
+  }
+}
+
 #[derive(Debug)]
 struct GuardedResolver {
   allow_local: bool,
+  cache: std::sync::Arc<std::sync::Mutex<DnsCache>>,
 }
 
 impl Resolve for GuardedResolver {
   fn resolve(&self, name: Name) -> Resolving {
     let allow_local = self.allow_local;
+    let cache = self.cache.clone();
     Box::pin(async move {
-      let addresses = resolve_allowed(name.as_str(), allow_local).await?;
+      let host = name.as_str();
+      let cached = cache
+        .lock()
+        .ok()
+        .and_then(|c| c.get(host, std::time::Instant::now()));
+      let addresses = if let Some(addresses) = cached {
+        for addr in &addresses {
+          check_ip(addr.ip(), allow_local)
+            .map_err(|reason| format!("{INSECURE_CONNECTION} {reason}"))?;
+        }
+        addresses
+      } else {
+        let addresses = resolve_allowed(host, allow_local).await?;
+        if let Ok(mut c) = cache.lock() {
+          c.remember(host, &addresses, std::time::Instant::now());
+        }
+        addresses
+      };
       Ok(Box::new(addresses.into_iter()) as Addrs)
     })
   }
@@ -243,7 +291,10 @@ impl GuardedClient {
       // The proxy resolves the destination, and its own address is commonly
       // private, so the resolver guard would only break it.
       Some(proxy) => builder.proxy(proxy),
-      None => builder.dns_resolver(GuardedResolver { allow_local }),
+      None => builder.dns_resolver(GuardedResolver {
+        allow_local,
+        cache: Default::default(),
+      }),
     };
     let builder = match shared_tls() {
       Some(tls) if !skip_tls_verification => builder.tls_backend_preconfigured(tls),
@@ -364,6 +415,25 @@ pub fn redact_url(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn client_dns_entries_expire_and_remain_bounded() {
+    let mut cache = super::DnsCache::default();
+    let first = std::time::Instant::now();
+    let end = first
+      .checked_add(std::time::Duration::from_secs(5))
+      .expect("test instant");
+    let addresses = [std::net::SocketAddr::from(([1, 1, 1, 1], 0))];
+    cache.remember("empty", &[], first);
+    assert!(cache.get("empty", first).is_none());
+    for i in 0..150 {
+      cache.remember(&i.to_string(), &addresses, first);
+    }
+    assert_eq!(cache.entries.len(), 128);
+    assert_eq!(cache.get("0", first).as_deref(), Some(addresses.as_slice()));
+    assert!(cache.get("0", end).is_none());
+    cache.remember("new", &addresses, end);
+    assert_eq!(cache.entries.len(), 1);
+  }
   use super::*;
 
   fn target(url: &str) -> Url {

@@ -1257,7 +1257,7 @@ mod tests {
       request
         .scrape_options
         .as_ref()
-        .is_some_and(|options| options.formats == vec![Format::Markdown])
+        .is_some_and(|options| options.formats == vec![Format::markdown()])
     );
 
     let request = parse(

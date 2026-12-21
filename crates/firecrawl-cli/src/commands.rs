@@ -108,14 +108,14 @@ fn remove_null_fields(value: &mut Value) {
 /// Parses one `--format` entry into a [`Format`], using the wire names.
 fn parse_format(name: &str) -> Result<Format, CliError> {
   match name.trim() {
-    "markdown" => Ok(Format::Markdown),
+    "markdown" => Ok(Format::markdown()),
     "html" => Ok(Format::Html),
     "rawHtml" | "raw-html" => Ok(Format::RawHtml),
     "rawBase64" | "raw-base64" => Ok(Format::RawBase64),
     "links" => Ok(Format::Links {
       include_text: false,
     }),
-    "images" => Ok(Format::Images),
+    "images" => Ok(Format::images()),
     "summary" => Ok(Format::Summary),
     other => Err(CliError::UnknownFormat(other.to_string())),
   }
@@ -141,7 +141,7 @@ fn scrape_options(args: &ScrapeArgs) -> Result<ScrapeOptions, CliError> {
     options.timeout = Some(timeout);
   }
   if args.markdown && !options.has_format("markdown") {
-    options.formats.push(Format::Markdown);
+    options.formats.push(Format::markdown());
   }
   options.validate().map_err(CliError::InvalidOptions)?;
   Ok(options)
@@ -418,7 +418,7 @@ mod tests {
   fn default_scrape_options_match_the_api_defaults() -> Result<(), CliError> {
     let args = scrape_args(None, false, false, false, None);
     let options = scrape_options(&args)?;
-    assert_eq!(options.formats, vec![Format::Markdown]);
+    assert_eq!(options.formats, vec![Format::markdown()]);
     assert!(options.only_main_content);
     assert_eq!(options.timeout, None);
     Ok(())
@@ -439,7 +439,7 @@ mod tests {
     let options = scrape_options(&args)?;
     assert_eq!(
       options.formats,
-      vec![Format::Markdown, Format::Html, Format::RawHtml]
+      vec![Format::markdown(), Format::Html, Format::RawHtml]
     );
     Ok(())
   }

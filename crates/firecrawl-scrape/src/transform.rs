@@ -57,17 +57,31 @@ fn transform_options(html: String, url: &str, options: &ScrapeOptions) -> Transf
           .collect()
       })
       .unwrap_or_default(),
-    exclude_tags: options
-      .exclude_tags
-      .as_ref()
-      .map(|tags| {
-        tags
-          .iter()
-          .map(|tag| tag.trim().to_string())
-          .filter(|tag| !tag.is_empty())
-          .collect()
-      })
-      .unwrap_or_default(),
+    exclude_tags: {
+      let mut excluded: Vec<String> = options
+        .exclude_tags
+        .as_ref()
+        .map(|tags| {
+          tags
+            .iter()
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect()
+        })
+        .unwrap_or_default();
+      if let Some(firecrawl_types::options::IncludeFrames::Flag(false)) = options.include_frames {
+        excluded.extend(
+          [
+            "iframe",
+            "frame",
+            r#"div[data-original-tag="iframe"]"#,
+            r#"div[data-original-tag="frame"]"#,
+          ]
+          .map(str::to_owned),
+        );
+      }
+      excluded
+    },
     only_main_content: options.only_main_content,
     preserve_section_headers: env_mode_is_enforce("ONLY_MAIN_CONTENT_SECTION_HEADERS_MODE"),
     strip_permalinks_and_boilerplate: env_mode_is_enforce("ONLY_MAIN_CONTENT_BOILERPLATE_MODE"),

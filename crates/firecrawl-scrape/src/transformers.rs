@@ -323,21 +323,99 @@ pub async fn execute_transformers(
   derive_links_from_html(meta, &mut document);
   crate::structured::derive(&meta.options, &mut document)?;
   derive_images_from_html(meta, &mut document);
+  crate::image_details::enrich(meta, config, &mut document).await;
   derive_metadata_from_raw_html(meta, &mut document);
-  perform_llm_extract(meta, config, &mut document).await?;
-  perform_summary(meta, config, &mut document).await?;
-  perform_query(meta, config, &mut document).await?;
-  perform_attributes(meta, &mut document)?;
+  secondary_steps(meta, config, &mut document).await?;
+  if let Some(Format::Markdown(opts)) = meta.options.format_of_type("markdown")
+    && let Some(text) = &mut document.markdown
+  {
+    crate::markdown_options::filter(text, opts);
+  }
   remove_base64_images(meta, &mut document);
 
   Ok(coerce_fields_to_formats(meta, document))
+}
+
+async fn secondary_steps(
+  meta: &ScrapeMeta,
+  config: &Config,
+  document: &mut Document,
+) -> Result<(), ScrapeFailure> {
+  let opts = &meta.options;
+  let deadline = meta.started.checked_add(std::time::Duration::from_millis(
+    opts.timeout.unwrap_or(300_000),
+  ));
+  let mut timed_out = Vec::<&str>::new();
+  for kind in ["json", "summary", "query", "attributes"] {
+    let kind = if kind == "query" && opts.has_format("question") {
+      "question"
+    } else {
+      kind
+    };
+    if !opts.has_format(kind) {
+      continue;
+    }
+    let partial = opts.timeout_behavior
+      == Some(firecrawl_types::options::TimeoutBehavior::ReturnPartial)
+      && ((opts.has_format("markdown") && document.markdown.is_some())
+        || (opts.has_format("html") && document.html.is_some())
+        || (opts.has_format("rawHtml") && document.raw_html.is_some())
+        || (opts.has_format("links") && document.links.is_some())
+        || (opts.has_format("images") && document.images.is_some())
+        || (opts.has_format("screenshot") && document.screenshot.is_some())
+        || document.json.is_some()
+        || document.extract.is_some()
+        || document.summary.is_some()
+        || document.answer.is_some());
+    let step = async {
+      match kind {
+        "json" => perform_llm_extract(meta, config, document).await,
+        "summary" => perform_summary(meta, config, document).await,
+        "attributes" => perform_attributes(meta, document),
+        _ => perform_query(meta, config, document).await,
+      }
+    };
+    let result = if let Some(end) = deadline {
+      if tokio::time::Instant::now() >= end {
+        Err(ScrapeFailure::Timeout { processing: None })
+      } else {
+        tokio::time::timeout_at(end, step)
+          .await
+          .unwrap_or(Err(ScrapeFailure::Timeout { processing: None }))
+      }
+    } else {
+      step.await
+    };
+    match result {
+      Err(ScrapeFailure::Timeout { .. }) if partial => timed_out.push(kind),
+      other => other?,
+    }
+  }
+  if !timed_out.is_empty() {
+    document
+      .metadata
+      .custom
+      .insert("partial".into(), true.into());
+    document
+      .metadata
+      .custom
+      .insert("timedOutFormats".into(), serde_json::json!(timed_out));
+    merge_warning(
+      document,
+      &format!(
+        "Partial result returned: timed out while generating {}.",
+        timed_out.join(", ")
+      ),
+    );
+  }
+  Ok(())
 }
 
 /// The original's warning-merge shape, from every transformer that writes
 /// `document.warning`: the new text goes in front, a single space joining
 /// any pre-existing warning
 /// (`warning + (document.warning ? " " + document.warning : "")`).
-fn merge_warning(document: &mut Document, warning: &str) {
+pub(crate) fn merge_warning(document: &mut Document, warning: &str) {
   document.warning = Some(match document.warning.take() {
     Some(existing) => format!("{warning} {existing}"),
     None => warning.to_string(),
@@ -667,6 +745,42 @@ fn derive_markdown_from_html(
     return Ok(());
   }
 
+  if let Some(Format::Markdown(opts)) = meta.options.format_of_type("markdown") {
+    let direct = document
+      .metadata
+      .content_type
+      .as_deref()
+      .and_then(|s| s.split(';').next())
+      .is_some_and(|s| {
+        matches!(
+          s.trim().to_ascii_lowercase().as_str(),
+          "text/markdown" | "text/x-markdown"
+        )
+      });
+    if direct {
+      document
+        .metadata
+        .custom
+        .insert("markdownSource".into(), "markdown-direct".into());
+      if document.markdown.is_none() {
+        document.markdown.clone_from(&document.raw_html);
+      }
+    } else if opts.source_preference.as_deref()
+      == Some(&[firecrawl_types::options::MarkdownSource::MarkdownDirect])
+    {
+      let received = document
+        .metadata
+        .content_type
+        .as_ref()
+        .map(|v| format!(" (received Content-Type: {v})"))
+        .unwrap_or_default();
+      return Err(ScrapeFailure::MarkdownNotAvailable {
+        message: format!(
+          r#"The site did not publish Markdown directly{received}, and sourcePreference only allows "markdown-direct". Include "html-conversion" in sourcePreference to allow HTML-to-Markdown conversion as a fallback."#
+        ),
+      });
+    }
+  }
   // Skip derivation if the engine or a postprocessor already set markdown.
   if document.markdown.is_some() {
     return Ok(());
@@ -701,6 +815,12 @@ fn derive_markdown_from_html(
   }
 
   let html = document.html.clone().unwrap_or_default();
+  if meta.options.has_format("markdown") {
+    document
+      .metadata
+      .custom
+      .insert("markdownSource".into(), "html-conversion".into());
+  }
   document.markdown = Some(meta.cleaned_page(|page| page.markdown(&html)));
 
   // Main-content extraction came back empty: fall back to full content,
@@ -845,8 +965,12 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
   if !options.has_format("links") {
     document.links = None;
   }
+  if !options.has_format("network") {
+    document.network = None;
+  }
   if !options.has_format("images") {
     document.images = None;
+    document.image_details = None;
   }
 
   // The original's keepJson gate: a json-format request keeps both fields;
@@ -875,7 +999,8 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
   if options.actions.as_ref().is_none_or(Vec::is_empty) {
     document.actions = None;
   } else if let Some(actions) = document.actions.as_ref() {
-    let any = !actions.screenshots.is_empty()
+    let any = !actions.outcomes.is_empty()
+      || !actions.screenshots.is_empty()
       || !actions.scrapes.is_empty()
       || !actions.javascript_returns.is_empty()
       || !actions.pdfs.is_empty();
@@ -915,6 +1040,46 @@ mod tests {
     )
   }
 
+  #[tokio::test]
+  async fn partial_timeout_requires_opt_in_and_a_requested_primary_result() {
+    use firecrawl_types::options::TimeoutBehavior;
+    for (opt_in, request_primary, have_primary) in [
+      (true, true, true),
+      (false, true, true),
+      (true, false, true),
+      (true, true, false),
+    ] {
+      let mut formats = vec![Format::Summary];
+      if request_primary {
+        formats.push(Format::markdown());
+      }
+      let m = meta(ScrapeOptions {
+        formats,
+        timeout: Some(0),
+        timeout_behavior: opt_in.then_some(TimeoutBehavior::ReturnPartial),
+        ..Default::default()
+      });
+      let mut doc = base_document();
+      doc.markdown = have_primary.then(|| "kept".to_string());
+      let result = secondary_steps(&m, &config(), &mut doc).await;
+      if opt_in && request_primary && have_primary {
+        assert!(result.is_ok());
+        assert_eq!(doc.markdown.as_deref(), Some("kept"));
+        assert_eq!(
+          doc.metadata.custom.get("partial"),
+          Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+          doc.metadata.custom.get("timedOutFormats"),
+          Some(&serde_json::json!(["summary"]))
+        );
+      } else {
+        assert!(matches!(result, Err(ScrapeFailure::Timeout { .. })));
+        assert!(!doc.metadata.custom.contains_key("partial"));
+      }
+    }
+  }
+
   fn base_document() -> Document {
     Document {
       raw_html: Some(
@@ -935,13 +1100,13 @@ mod tests {
   async fn full_stack_derives_html_markdown_links_images() {
     let options = ScrapeOptions {
       formats: vec![
-        Format::Markdown,
+        Format::markdown(),
         Format::Html,
         Format::RawHtml,
         Format::Links {
           include_text: false,
         },
-        Format::Images,
+        Format::images(),
       ],
       ..ScrapeOptions::default()
     };
@@ -982,7 +1147,7 @@ mod tests {
     let meta = meta(options);
     let mut document = base_document();
     document.links = Some(vec!["https://example.com".to_string()]);
-    document.images = Some(vec!["https://example.com".to_string()]);
+    document.images = Some(vec!["https://example.com".into()]);
     document.json = Some(serde_json::json!({"a": 1}));
     document.extract = Some(serde_json::json!({"b": 2}));
     document.summary = Some("summary".to_string());
@@ -1306,7 +1471,7 @@ mod tests {
     // A json-format request keeps both fields (the original's keepJson gate)...
     let options = ScrapeOptions {
       formats: vec![
-        Format::Markdown,
+        Format::markdown(),
         Format::Json {
           schema: None,
           prompt: None,

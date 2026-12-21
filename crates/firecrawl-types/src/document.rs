@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug)]
 pub struct True;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkResponse {
+  pub url: String,
+  pub status: i32,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub content_type: Option<String>,
+  pub body: String,
+  pub encoding: String,
+}
+
 impl Serialize for True {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bool(true)
@@ -211,6 +222,8 @@ pub struct ScrapeActionContent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActionsResult {
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub outcomes: Vec<serde_json::Value>,
   pub screenshots: Vec<String>,
   pub scrapes: Vec<ScrapeActionContent>,
   pub javascript_returns: Vec<JavaScriptReturn>,
@@ -264,6 +277,10 @@ pub struct Document {
   pub parsed: Option<serde_json::Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub images: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub image_details: Option<Vec<serde_json::Value>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub network: Option<Vec<NetworkResponse>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub screenshot: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]

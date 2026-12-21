@@ -18,7 +18,8 @@ pub const ACTIONS_MAX_WAIT_TIME: u64 = 60;
   rename_all_fields = "camelCase"
 )]
 pub enum Format {
-  Markdown,
+  Markdown(MarkdownOptions),
+  Network(NetworkOptions),
   Html,
   RawHtml,
   RawBase64,
@@ -31,7 +32,7 @@ pub enum Format {
   Parse {
     rules: serde_json::Value,
   },
-  Images,
+  Images(ImagesOptions),
   Summary,
   /// JSON extraction with an optional JSON schema and prompt.
   Json {
@@ -79,11 +80,120 @@ fn default_query_mode() -> QueryMode {
   QueryMode::Freeform
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MarkdownSource {
+  HtmlConversion,
+  MarkdownDirect,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MarkdownOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub include_links: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub include_images: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_preference: Option<Vec<MarkdownSource>>,
+}
+impl MarkdownOptions {
+  pub fn accept(&self) -> Option<&'static str> {
+    use MarkdownSource::*;
+    match self.source_preference.as_deref()? {
+      [MarkdownDirect] => Some("text/markdown, text/x-markdown;q=0.9"),
+      [MarkdownDirect, HtmlConversion] => {
+        Some("text/markdown, text/x-markdown;q=0.9, text/html;q=0.8, */*;q=0.5")
+      }
+      [HtmlConversion] => Some("text/html, application/xhtml+xml;q=0.9, */*;q=0.8"),
+      [HtmlConversion, MarkdownDirect] => Some(
+        "text/html, application/xhtml+xml;q=0.9, text/markdown;q=0.8, text/x-markdown;q=0.7, */*;q=0.5",
+      ),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enrichment {
+  Dimensions,
+  Classification,
+  File,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dedupe {
+  None,
+  Visual,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagesOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub detailed: Option<bool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub enrich: Vec<Enrichment>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub dedupe: Option<Dedupe>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkOptions {
+  pub urls: Vec<String>,
+}
+
+impl NetworkOptions {
+  pub fn validate(&self) -> Result<(), String> {
+    if !(1..=10).contains(&self.urls.len())
+      || self.urls.iter().any(|url| {
+        url.encode_utf16().count() > 2048
+          || url.chars().any(|c| c.is_whitespace() || c.is_control())
+          || !["https://", "http://", "*://"]
+            .iter()
+            .any(|prefix| url.strip_prefix(prefix).is_some_and(|r| !r.is_empty()))
+      })
+    {
+      return Err(
+        "network requires 1 to 10 full HTTP URL patterns of at most 2048 characters".into(),
+      );
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IncludeFrames {
+  Flag(bool),
+  Auto(AutoFrames),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoFrames {
+  Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeoutBehavior {
+  Fail,
+  ReturnPartial,
+}
+
 impl Format {
+  pub fn markdown() -> Self {
+    Self::Markdown(MarkdownOptions::default())
+  }
+  pub fn images() -> Self {
+    Self::Images(ImagesOptions::default())
+  }
+
   /// The wire name of this format type.
   pub const fn kind(&self) -> &'static str {
     match self {
-      Self::Markdown { .. } => "markdown",
+      Self::Markdown(_) => "markdown",
       Self::Html => "html",
       Self::RawHtml => "rawHtml",
       Self::RawBase64 => "rawBase64",
@@ -91,7 +201,8 @@ impl Format {
       Self::Emails => "emails",
       Self::PhoneNumbers => "phoneNumbers",
       Self::Parse { .. } => "parse",
-      Self::Images => "images",
+      Self::Images(_) => "images",
+      Self::Network(_) => "network",
       Self::Summary => "summary",
       Self::Json { .. } => "json",
       Self::Screenshot { .. } => "screenshot",
@@ -189,6 +300,10 @@ pub enum Action {
     #[serde(default = "default_scroll_direction")]
     direction: ScrollDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    amount: Option<ScrollAmount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_scrolls: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     selector: Option<String>,
   },
   Scrape,
@@ -205,11 +320,48 @@ pub enum Action {
   },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScrollAmount {
+  Pixels(u32),
+  Step(ScrollStep),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollStep {
+  Viewport,
+  Max,
+}
+
 impl Action {
+  pub const fn kind(&self) -> &'static str {
+    match self {
+      Self::Wait { .. } => "wait",
+      Self::Click { .. } => "click",
+      Self::Screenshot { .. } => "screenshot",
+      Self::Write { .. } => "write",
+      Self::Press { .. } => "press",
+      Self::Scroll { .. } => "scroll",
+      Self::Scrape => "scrape",
+      Self::ExecuteJavascript { .. } => "executeJavascript",
+      Self::Pdf { .. } => "pdf",
+    }
+  }
   /// The wait-time refinement of `actionSchema`: a `wait` action needs exactly
   /// one of `milliseconds` or `selector`.
   pub fn validate(&self) -> Result<(), String> {
     match self {
+      Self::Scroll {
+        amount,
+        max_scrolls,
+        ..
+      } if max_scrolls.is_some_and(|n| !(1..=50).contains(&n))
+        || matches!(amount,Some(ScrollAmount::Pixels(n)) if !(1..=100_000).contains(n)) =>
+      {
+        Err(
+          "Scroll amount must be 1 to 100000 pixels, viewport or max, with 1 to 50 scrolls".into(),
+        )
+      }
       Self::Wait {
         milliseconds,
         selector,
@@ -237,6 +389,8 @@ fn default_pdf_format() -> PdfFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScrollDirection {
+  Left,
+  Right,
   Up,
   Down,
 }
@@ -396,6 +550,14 @@ pub struct ScrapeOptions {
   pub viewport: Option<Viewport>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub color_scheme: Option<ColorScheme>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub include_frames: Option<IncludeFrames>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub dismiss_cookies: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub dismiss_popups: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timeout_behavior: Option<TimeoutBehavior>,
   pub mobile: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub actions: Option<Vec<Action>>,
@@ -414,7 +576,7 @@ pub struct ScrapeOptions {
 impl Default for ScrapeOptions {
   fn default() -> Self {
     Self {
-      formats: vec![Format::Markdown],
+      formats: vec![Format::markdown()],
       headers: None,
       include_tags: None,
       exclude_tags: None,
@@ -424,6 +586,10 @@ impl Default for ScrapeOptions {
       wait_for: WaitFor::Milliseconds(0),
       viewport: None,
       color_scheme: None,
+      include_frames: None,
+      dismiss_cookies: None,
+      dismiss_popups: None,
+      timeout_behavior: None,
       mobile: false,
       parsers: None,
       actions: None,
@@ -460,6 +626,10 @@ impl ScrapeOptions {
     "waitFor",
     "viewport",
     "colorScheme",
+    "includeFrames",
+    "dismissCookies",
+    "dismissPopups",
+    "timeoutBehavior",
     "mobile",
     "parsers",
     "actions",
@@ -497,6 +667,28 @@ impl ScrapeOptions {
   /// The zod refinements: one screenshot format at most, action limits and wait-time bounds. Returns the human-readable
   /// failure reason.
   pub fn validate(&self) -> Result<(), String> {
+    for format in &self.formats {
+      match format {
+        Format::Network(opt) => opt.validate()?,
+        Format::Markdown(opt) if opt.source_preference.is_some() && opt.accept().is_none() => {
+          return Err("sourcePreference must contain unique Markdown sources".into());
+        }
+        Format::Images(opt) if opt.detailed == Some(false) && !opt.enrich.is_empty() => {
+          return Err("enrich requires detailed image output".into());
+        }
+        _ => {}
+      }
+    }
+    if self
+      .formats
+      .iter()
+      .filter(|f| f.kind() == "network")
+      .count()
+      > 1
+      || (self.has_format("network") && self.has_format("rawBase64"))
+    {
+      return Err("Specify one network format without rawBase64".into());
+    }
     let screenshots = self
       .formats
       .iter()
@@ -699,7 +891,7 @@ mod tests {
   #[test]
   fn defaults_match_the_original_schema() {
     let options = ScrapeOptions::default();
-    assert_eq!(options.formats, vec![Format::Markdown]);
+    assert_eq!(options.formats, vec![Format::markdown()]);
     assert!(options.only_main_content);
     assert!(!options.only_clean_content);
     assert_eq!(options.wait_for.millis(), 0);
@@ -718,7 +910,7 @@ mod tests {
     }"#;
     let options: ScrapeOptions = serde_json::from_str(json).expect("parse options");
     assert_eq!(options.formats.len(), 2);
-    assert_eq!(options.formats[0], Format::Markdown);
+    assert_eq!(options.formats[0], Format::markdown());
     assert!(matches!(
       options.formats[1],
       Format::Screenshot {
@@ -756,6 +948,10 @@ mod tests {
         height: 480,
       }),
       color_scheme: Some(ColorScheme::Dark),
+      include_frames: Some(IncludeFrames::Flag(false)),
+      dismiss_cookies: Some(true),
+      dismiss_popups: Some(false),
+      timeout_behavior: Some(TimeoutBehavior::ReturnPartial),
       ..ScrapeOptions::default()
     };
     let value = serde_json::to_value(full).expect("serialize");
@@ -851,7 +1047,7 @@ mod tests {
   #[test]
   fn raw_base64_can_combine() {
     let options = ScrapeOptions {
-      formats: vec![Format::RawBase64, Format::Markdown],
+      formats: vec![Format::RawBase64, Format::markdown()],
       ..ScrapeOptions::default()
     };
     assert!(options.validate().is_ok());
