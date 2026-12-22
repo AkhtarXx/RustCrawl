@@ -59,8 +59,8 @@ pub use hooks::{
 };
 pub use http::{
   HttpComponent, HttpHandler, HttpMiddleware, OpenedRequest, build_service_app, finalize_response,
-  install_service_http, open_request, reject_request, resolve_request_context, send_refusal,
-  serve_service, serve_service_on,
+  install_service_http, install_service_http_with_config, open_request, reject_request,
+  resolve_request_context, send_refusal, serve_service, serve_service_on,
 };
 pub use llm_providers::{
   LlmModel, LlmModelOptions, LlmProvider, LlmProviderError, LlmProviderRegistry, LlmProviderSource,

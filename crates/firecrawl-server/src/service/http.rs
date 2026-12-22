@@ -298,6 +298,21 @@ pub fn install_service_http<S>(router: Router<S>, service: Arc<Service>) -> Rout
 where
   S: Clone + Send + Sync + 'static,
 {
+  install_service_http_with_config(router, service, None)
+}
+
+/// Like [`install_service_http`], with the application configuration
+/// available to the request-context middleware so core auth state
+/// (`TEST_API_KEY`), the service name and public/unauthenticated fallbacks
+/// are resolved from the same configuration the core routes use.
+pub fn install_service_http_with_config<S>(
+  router: Router<S>,
+  service: Arc<Service>,
+  config: Option<Config>,
+) -> Router<S>
+where
+  S: Clone + Send + Sync + 'static,
+{
   let mut app = router;
 
   for (_, definitions) in service.routes().by_path() {
@@ -340,37 +355,90 @@ where
   }
 
   let context_service = Arc::clone(&service);
+  let context_config = config;
   app.layer(from_fn(move |mut request: Request, next: Next| {
     let service = Arc::clone(&context_service);
+    let config = context_config.clone();
     async move {
-      let ctx = request_context_for_http(&service, &request);
+      let method = request.method().as_str().to_string();
+      let path = request.uri().path().to_string();
+      let query = request.uri().query().map(str::to_string);
+      let headers = request.headers().clone();
+      let (ctx, caller) = request_context_for_http(
+        &service,
+        config.as_ref(),
+        &method,
+        &path,
+        query.as_deref(),
+        &headers,
+      )
+      .await;
       request.extensions_mut().insert(ctx.clone());
+      if let Some(caller) = caller {
+        request.extensions_mut().insert(caller);
+      }
+      // Let core middleware/controllers see the installed service without
+      // widening `AppState` (which test and embedder code construct).
+      request.extensions_mut().insert(Arc::clone(&service));
       scope(ctx, next.run(request)).await
     }
   }))
 }
 
-fn request_context_for_http(service: &Service, request: &Request) -> RequestContext {
-  let header_trace = request
-    .headers()
-    .get("x-request-id")
-    .and_then(|value| value.to_str().ok())
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
-    .map(|value| value.chars().take(128).collect::<String>());
-  let trace_id = header_trace.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+fn fallback_caller(config: Option<&Config>, headers: &axum::http::HeaderMap) -> Caller {
+  if let Some(config) = config
+    && let Ok(auth) = crate::middleware::resolve_core_auth(config, headers)
+  {
+    return auth.caller;
+  }
+  Caller {
+    team_id: crate::state::TEAM_ID.to_string(),
+  }
+}
+
+async fn request_context_for_http(
+  service: &Service,
+  config: Option<&Config>,
+  method: &str,
+  path: &str,
+  query: Option<&str>,
+  headers: &axum::http::HeaderMap,
+) -> (RequestContext, Option<Caller>) {
+  let trace_id = crate::middleware::request_trace_id(headers);
+  let kind = crate::service::request::request_kind_for_path(path)
+    .map(|kind| kind.as_str().to_string())
+    .unwrap_or_else(|| "http".to_string());
+  let auth_request = AuthRequest::from_headers(kind, method, path, query, headers);
+  // The service auth module identifies the caller first; a custom auth module
+  // can therefore contribute a team/owner to every route, including core
+  // `/v2/*` handlers. Public/unauthenticated requests keep the self-hosted
+  // open-auth identity (the core config decides whether TEST_API_KEY is set).
+  let (caller, contributed) = match service.modules.auth.authenticate(&auth_request).await {
+    AuthResult::Allowed { caller, .. } if !caller.team_id.is_empty() => (caller, true),
+    AuthResult::Allowed { .. } => (fallback_caller(config, headers), false),
+    AuthResult::Denied {
+      team_id: Some(team_id),
+      ..
+    } if !team_id.is_empty() => (Caller { team_id }, false),
+    AuthResult::Denied { .. } => (fallback_caller(config, headers), false),
+  };
   let snapshot = ServiceSnapshot {
-    name: "firecrawl".to_string(),
+    name: config
+      .and_then(|config| config.otel_service_name.clone())
+      .filter(|name| !name.trim().is_empty())
+      .unwrap_or_else(|| "firecrawl".to_string()),
     extensions: service.extension_names(),
     role: crate::service::process_role(),
   };
-  request_context(RequestFacts {
-    team_id: "bypass".to_string(),
+  let ctx = request_context(RequestFacts {
+    team_id: caller.team_id.clone(),
+    owner: Some(caller.team_id.clone()),
     trace_id: Some(trace_id.clone()),
     request_id: Some(trace_id),
     service: Some(snapshot),
     ..RequestFacts::default()
-  })
+  });
+  (ctx, contributed.then_some(caller))
 }
 
 /// Result of [`open_request`]: the admitted request context and data.
@@ -647,7 +715,7 @@ pub fn build_service_app(service: &Service, config: &Config) -> Router {
       }),
     );
   }
-  let app = install_service_http(app, Arc::new(service.clone()));
+  let app = install_service_http_with_config(app, Arc::new(service.clone()), Some(config.clone()));
   app
     .fallback(crate::routes::not_found)
     .layer(from_fn(crate::routes::describe_wrong_method))

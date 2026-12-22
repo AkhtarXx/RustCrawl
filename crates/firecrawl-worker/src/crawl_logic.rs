@@ -148,6 +148,7 @@ async fn run_kickoff(
       origin: input.origin.as_deref(),
       crawler_options: stored.get("crawlerOptions"),
       is_source: true,
+      ctx: stored.get("ctx"),
     },
     KICKOFF_SCRAPE_PRIORITY,
   )
@@ -290,6 +291,7 @@ async fn add_kickoff_sitemap_job(
       origin: input.origin.as_deref(),
       crawler_options: stored.get("crawlerOptions"),
       is_source: false,
+      ctx: stored.get("ctx"),
     },
     SITEMAP_JOB_PRIORITY,
   )
@@ -473,6 +475,7 @@ async fn run_sitemap_job(
         origin: input.origin.as_deref(),
         crawler_options: stored.get("crawlerOptions"),
         is_source: false,
+        ctx: stored.get("ctx"),
       },
       SITEMAP_JOB_PRIORITY,
     )

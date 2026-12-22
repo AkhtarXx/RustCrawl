@@ -40,6 +40,9 @@ use uuid::Uuid;
 
 use crate::country::{ClientIp, check_country};
 use crate::middleware::{ApiError, AppJson, error_contact, parse_strict, valid_job_id};
+use crate::request_context::{
+  RequestContext, crawl_context, current, job_context, scope, stored_zero_data_retention,
+};
 use crate::responses::{
   BatchScrapeResponse, ConcurrencyCheckResponse, CrawlCancelResponse, CrawlErrorEntry,
   CrawlErrorsResponse, CrawlResponse, CrawlStatusFailure, CrawlStatusResponse, MapDocument,
@@ -70,6 +73,25 @@ const BATCH_LARGE_JOB_THRESHOLD: usize = 1000;
 
 fn now_ms() -> i64 {
   Utc::now().timestamp_millis()
+}
+
+/// The request context installed by the HTTP middleware, or the self-hosted
+/// default when a handler is invoked directly (unit tests, embedders).
+fn active_context() -> RequestContext {
+  current().unwrap_or_default()
+}
+
+/// The team id of the active request context, falling back to the
+/// self-hosted open-auth team when no context is in scope.
+fn active_team_id() -> String {
+  current()
+    .map(|ctx| ctx.team_id)
+    .filter(|team| !team.is_empty())
+    .unwrap_or_else(|| TEAM_ID.to_string())
+}
+
+fn context_value(ctx: &RequestContext) -> Value {
+  serde_json::to_value(ctx).unwrap_or(Value::Null)
 }
 
 /// `new Date(ms).toISOString()`: millisecond precision, `Z` suffix.
@@ -570,18 +592,36 @@ pub async fn scrape_controller(
   request.options.apply_request_transforms();
 
   let job_id = Uuid::now_v7().to_string();
+  let mut ctx = active_context();
+  let team_id = if ctx.team_id.is_empty() {
+    TEAM_ID.to_string()
+  } else {
+    ctx.team_id.clone()
+  };
+  ctx.team_id = team_id.clone();
+  ctx.owner = if ctx.owner.is_empty() {
+    team_id.clone()
+  } else {
+    ctx.owner.clone()
+  };
+  ctx.zero_data_retention = request
+    .zero_data_retention
+    .unwrap_or(ctx.zero_data_retention);
   let internal = InternalOptions {
-    team_id: TEAM_ID.to_string(),
+    team_id: team_id.clone(),
     unnormalized_source_url: Some(request.url.clone()),
     ..InternalOptions::default()
   };
 
-  let document = match firecrawl_scrape::scrape(
-    job_id.clone(),
-    url,
-    request.options.clone(),
-    internal,
-    &state.config,
+  let document = match scope(
+    ctx.clone(),
+    firecrawl_scrape::scrape(
+      job_id.clone(),
+      url,
+      request.options.clone(),
+      internal,
+      &state.config,
+    ),
   )
   .await
   {
@@ -602,7 +642,7 @@ pub async fn scrape_controller(
 
   // Self-host never queues a direct scrape behind a concurrency limit.
   document.metadata.concurrency_limited = Some(false);
-  state.store.record_most_recent_success(TEAM_ID).await;
+  state.store.record_most_recent_success(&team_id).await;
 
   // `scrape_id` is only included for website-originated scrapes.
   let scrape_id = request.origin.contains("website").then(|| job_id.clone());
@@ -679,12 +719,43 @@ pub async fn scrape_status_controller(
   Path(raw_id): Path<String>,
 ) -> Result<Json<ScrapeStatusResponse>, ApiError> {
   let job_id = valid_job_id(&raw_id)?.to_string();
+  let ctx = active_context();
+  if ctx.zero_data_retention {
+    return Err(ApiError::Plain {
+      status: StatusCode::BAD_REQUEST,
+      message: "Your team has zero data retention enabled. This is not supported on scrape status. Please contact support@firecrawl.com to unblock this feature.".to_string(),
+    });
+  }
   let Some(job) = job_json(&state, &job_id).await else {
     return Err(ApiError::Plain {
       status: StatusCode::NOT_FOUND,
       message: "Job not found.".to_string(),
     });
   };
+  // The job payload carries its own context (or the legacy fields the
+  // reader falls back to). Enforce the stored owner/ZDR policy here, matching
+  // the job-store owner check of `scrape-status.ts`.
+  let data = job.get("data").cloned().unwrap_or(Value::Null);
+  let stored_ctx = job_context(&data);
+  let stored_zdr = stored_zero_data_retention(&data).unwrap_or(stored_ctx.zero_data_retention)
+    || stored_ctx.zero_data_retention;
+  if stored_zdr {
+    return Err(ApiError::Plain {
+      status: StatusCode::BAD_REQUEST,
+      message: "Your team has zero data retention enabled. This is not supported on scrape status. Please contact support@firecrawl.com to unblock this feature.".to_string(),
+    });
+  }
+  let team_id = if ctx.team_id.is_empty() {
+    active_team_id()
+  } else {
+    ctx.team_id.clone()
+  };
+  if stored_ctx.team_id != team_id {
+    return Err(ApiError::Plain {
+      status: StatusCode::FORBIDDEN,
+      message: "You are not allowed to access this resource.".to_string(),
+    });
+  }
   let document = extract_document(job.get("returnvalue"));
   let Some(document) = document else {
     return Err(ApiError::Plain {
@@ -785,12 +856,31 @@ pub async fn crawl_controller(
   validate_path_filters(&request.include_paths, &request.exclude_paths)?;
   request.scrape_options.apply_request_transforms();
 
+  let mut ctx = active_context();
+  let team_id = if ctx.team_id.is_empty() {
+    TEAM_ID.to_string()
+  } else {
+    ctx.team_id.clone()
+  };
+  ctx.team_id = team_id.clone();
+  ctx.owner = if ctx.owner.is_empty() {
+    team_id.clone()
+  } else {
+    ctx.owner.clone()
+  };
+  ctx.zero_data_retention = request
+    .zero_data_retention
+    .unwrap_or(ctx.zero_data_retention);
+  let zero_data_retention = ctx.zero_data_retention;
+  let ctx_value = context_value(&ctx);
+  let request_id = ctx.request_id.clone();
+
   // Claimed only once the request is known to be valid, so a corrected retry
   // can reuse the key.
   if let Some(key) = headers
     .get("x-idempotency-key")
     .and_then(|value| value.to_str().ok())
-    && !crate::middleware::claim_idempotency(&state.config, key, TEAM_ID).await?
+    && !crate::middleware::claim_idempotency(&state.config, key, &team_id).await?
   {
     return Err(ApiError::Plain {
       status: StatusCode::CONFLICT,
@@ -928,13 +1018,13 @@ pub async fn crawl_controller(
 
   let stored: StoredCrawl = from_wire(
     json!({
-      "team_id": TEAM_ID,
+      "team_id": &team_id,
       "originUrl": &url,
       "robots": robots,
       "crawlerOptions": crawler_options,
       "scrapeOptions": serde_json::to_value(&request.scrape_options).unwrap_or(Value::Null),
       "internalOptions": {
-        "teamId": TEAM_ID,
+        "teamId": &team_id,
         "crawlId": &id,
         "disableSmartWaitCache": true,
       },
@@ -944,7 +1034,9 @@ pub async fn crawl_controller(
       "webhook": &request.webhook,
       "origin": &request.origin,
       "maxConcurrency": request.max_concurrency,
-      "zeroDataRetention": false,
+      "zeroDataRetention": zero_data_retention,
+      "requestId": &request_id,
+      "ctx": &ctx_value,
     }),
     "stored crawl",
   )?;
@@ -961,14 +1053,18 @@ pub async fn crawl_controller(
       "url": &url,
       "scrapeOptions": serde_json::to_value(&request.scrape_options).unwrap_or(Value::Null),
       "internalOptions": {
-        "teamId": TEAM_ID,
+        "teamId": &team_id,
         "crawlId": &id,
         "unnormalizedSourceURL": &request.url,
+        "zeroDataRetention": zero_data_retention,
       },
-      "team_id": TEAM_ID,
+      "team_id": &team_id,
       "crawl_id": &id,
       "origin": &request.origin,
       "priority": 10,
+      "zeroDataRetention": zero_data_retention,
+      "requestId": &request_id,
+      "ctx": &ctx_value,
     }),
     "crawl kickoff job",
   )?;
@@ -1322,12 +1418,23 @@ pub(crate) async fn assemble_crawl_status(
       message: "Job not found".to_string(),
     });
   };
-  if stored.team_id != TEAM_ID {
+  let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
+  let stored_ctx = crawl_context(&stored_value);
+  let team_id = active_team_id();
+  if stored_ctx.team_id != team_id {
     return Err(ApiError::Plain {
       status: StatusCode::NOT_FOUND,
       message: "Job not found".to_string(),
     });
   }
+  let zero_data_retention =
+    stored_zero_data_retention(&stored_value).unwrap_or(stored_ctx.zero_data_retention);
+  tracing::debug!(
+    crawl_id = %id,
+    team_id = %team_id,
+    zero_data_retention,
+    "crawl status"
+  );
 
   let crawl_error: Option<String> = state.store.get_crawl_error(id).await.map_err(queue_error)?;
   // Failed pages leave the qualified set, so `completed` can reach `total`.
@@ -1548,7 +1655,8 @@ pub async fn crawl_cancel_controller(
       message: "Job not found".to_string(),
     });
   };
-  if stored.team_id != TEAM_ID {
+  let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
+  if crawl_context(&stored_value).team_id != active_team_id() {
     return Err(ApiError::Plain {
       status: StatusCode::NOT_FOUND,
       message: "Job not found".to_string(),
@@ -1597,7 +1705,11 @@ pub async fn crawl_errors_controller(
       message: "Job not found".to_string(),
     });
   };
-  if stored.team_id != TEAM_ID {
+  let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
+  let stored_ctx = crawl_context(&stored_value);
+  let zero_data_retention =
+    stored_zero_data_retention(&stored_value).unwrap_or(stored_ctx.zero_data_retention);
+  if stored_ctx.team_id != active_team_id() {
     return Err(ApiError::Plain {
       status: StatusCode::FORBIDDEN,
       message: "Forbidden".to_string(),
@@ -1631,12 +1743,19 @@ pub async fn crawl_errors_controller(
       .get("finishedOn")
       .and_then(Value::as_i64)
       .and_then(iso_ms);
-    let url = job
-      .get("data")
-      .and_then(|data| data.get("url"))
-      .and_then(Value::as_str)
-      .unwrap_or("<redacted due to zero data retention>")
-      .to_string();
+    let data = job.get("data").cloned().unwrap_or(Value::Null);
+    let job_ctx = job_context(&data);
+    let job_zdr = stored_zero_data_retention(&data).unwrap_or(job_ctx.zero_data_retention)
+      || job_ctx.zero_data_retention;
+    let url = if job_zdr || zero_data_retention {
+      "<redacted due to zero data retention>".to_string()
+    } else {
+      data
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("<redacted due to zero data retention>")
+        .to_string()
+    };
     errors.push(CrawlErrorEntry {
       id: job_id,
       timestamp,
@@ -1710,6 +1829,25 @@ pub async fn batch_scrape_controller(
   validate_max_concurrency(request.max_concurrency)?;
   request.options.apply_request_transforms();
 
+  let mut ctx = active_context();
+  let team_id = if ctx.team_id.is_empty() {
+    TEAM_ID.to_string()
+  } else {
+    ctx.team_id.clone()
+  };
+  ctx.team_id = team_id.clone();
+  ctx.owner = if ctx.owner.is_empty() {
+    team_id.clone()
+  } else {
+    ctx.owner.clone()
+  };
+  ctx.zero_data_retention = request
+    .zero_data_retention
+    .unwrap_or(ctx.zero_data_retention);
+  let zero_data_retention = ctx.zero_data_retention;
+  let ctx_value = context_value(&ctx);
+  let request_id = ctx.request_id.clone();
+
   // A batch scrape may append to an existing batch (never to a crawl).
   let mut append_target: Option<StoredCrawl> = None;
   if let Some(append_to_id) = request.append_to_id.as_deref() {
@@ -1729,7 +1867,7 @@ pub async fn batch_scrape_controller(
         .ok()
         .is_some_and(|v| !v.is_null())
     });
-    if has_crawler_options || target.team_id != TEAM_ID {
+    if has_crawler_options || target.team_id != team_id {
       return Err(ApiError::Plain {
         status: StatusCode::NOT_FOUND,
         message: "Job not found".to_string(),
@@ -1779,11 +1917,11 @@ pub async fn batch_scrape_controller(
   let stored_value: Value = match append_target.as_ref() {
     Some(target) => serde_json::to_value(target).unwrap_or(Value::Null),
     None => json!({
-      "team_id": TEAM_ID,
+      "team_id": &team_id,
       "crawlerOptions": Value::Null,
       "scrapeOptions": serde_json::to_value(&request.options).unwrap_or(Value::Null),
       "internalOptions": {
-        "teamId": TEAM_ID,
+        "teamId": &team_id,
         "crawlId": &id,
         "disableSmartWaitCache": true,
       },
@@ -1792,7 +1930,9 @@ pub async fn batch_scrape_controller(
       "webhook": &request.webhook,
       "origin": &request.origin,
       "maxConcurrency": request.max_concurrency,
-      "zeroDataRetention": false,
+      "zeroDataRetention": zero_data_retention,
+      "requestId": &request_id,
+      "ctx": &ctx_value,
     }),
   };
 
@@ -1820,15 +1960,19 @@ pub async fn batch_scrape_controller(
         "url": url,
         "scrapeOptions": serde_json::to_value(&request.options).unwrap_or(Value::Null),
         "internalOptions": {
-          "teamId": TEAM_ID,
+          "teamId": &team_id,
           "crawlId": &id,
           "unnormalizedSourceURL": url,
+          "zeroDataRetention": zero_data_retention,
         },
-        "team_id": TEAM_ID,
+        "team_id": &team_id,
         "crawl_id": &id,
         "origin": &request.origin,
         "webhook": &request.webhook,
         "priority": priority,
+        "zeroDataRetention": zero_data_retention,
+        "requestId": &request_id,
+        "ctx": &ctx_value,
       }),
       "batch scrape job",
     )?;
@@ -1868,7 +2012,7 @@ pub async fn batch_scrape_controller(
     firecrawl_worker::spawn_webhook_event(
       &state.config,
       request.webhook.as_ref(),
-      TEAM_ID,
+      &team_id,
       &id,
       firecrawl_worker::WebhookPayload {
         event: firecrawl_worker::WebhookEvent::BatchScrapeStarted,
@@ -2301,6 +2445,7 @@ pub async fn crawl_ongoing_controller(
   // Ids are time-ordered, so this lists crawls oldest first.
   ids.sort();
 
+  let team_id = active_team_id();
   let mut crawls: Vec<OngoingCrawl> = Vec::new();
   for id in ids {
     let stored = state.store.get_crawl(&id).await.map_err(queue_error)?;
@@ -2309,6 +2454,10 @@ pub async fn crawl_ongoing_controller(
     };
     // Batch scrapes have no crawler options and are not listed.
     if stored.cancelled.unwrap_or(false) || stored.crawler_options.is_none() {
+      continue;
+    }
+    let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
+    if crawl_context(&stored_value).team_id != team_id {
       continue;
     }
     let finished = state
@@ -2354,6 +2503,12 @@ pub async fn crawl_ongoing_controller(
 pub async fn concurrency_check_controller(
   State(state): State<Arc<AppState>>,
 ) -> Result<Json<ConcurrencyCheckResponse>, ApiError> {
+  let ctx = active_context();
+  tracing::debug!(
+    owner = %ctx.owner,
+    trace_id = %ctx.trace_id,
+    "concurrency check"
+  );
   let counts = state
     .queue
     .scrape_queue()
@@ -2375,6 +2530,12 @@ pub async fn concurrency_check_controller(
 pub async fn team_queue_status_controller(
   State(state): State<Arc<AppState>>,
 ) -> Result<Json<QueueStatusResponse>, ApiError> {
+  let ctx = active_context();
+  let team_id = if ctx.team_id.is_empty() {
+    TEAM_ID.to_string()
+  } else {
+    ctx.team_id.clone()
+  };
   let counts = state
     .queue
     .scrape_queue()
@@ -2384,7 +2545,7 @@ pub async fn team_queue_status_controller(
 
   let most_recent_success = state
     .store
-    .most_recent_success(TEAM_ID)
+    .most_recent_success(&team_id)
     .await
     .unwrap_or_else(|error| {
       tracing::warn!(%error, "Failed to read most recent success");

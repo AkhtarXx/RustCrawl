@@ -13,6 +13,7 @@ pub mod error_transport;
 pub mod jsnum;
 pub mod net;
 pub mod options;
+pub mod request_context;
 pub mod url;
 
 pub use config::Config;

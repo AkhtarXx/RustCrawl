@@ -17,6 +17,7 @@ use std::str::FromStr;
 
 use firecrawl_types::ScrapeOptions;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Which stage of the crawl pipeline a job belongs to. The original
 /// discriminates jobs on the `mode` field of `ScrapeJobData`
@@ -187,6 +188,11 @@ pub struct ScrapeJobData {
   /// When the job's request started.
   #[serde(rename = "startTime", default, skip_serializing_if = "Option::is_none")]
   pub start_time: Option<i64>,
+  /// The originating request context (`ctx` on the original's job payload),
+  /// copied whole from the request that accepted the work. Read back with
+  /// `job_context`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ctx: Option<Value>,
 }
 
 fn default_origin() -> String {
@@ -214,6 +220,7 @@ impl Default for ScrapeJobData {
       request_id: None,
       api_key_id: None,
       start_time: None,
+      ctx: None,
     }
   }
 }

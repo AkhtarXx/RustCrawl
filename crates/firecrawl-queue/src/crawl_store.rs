@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use firecrawl_types::{Config, ScrapeOptions};
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::Url;
 
 use crate::error::QueueError;
@@ -108,6 +109,10 @@ pub struct StoredCrawl {
   /// Request origin (dashboard-started jobs get in-app notifications).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub origin: Option<String>,
+  /// The request context the crawl was accepted under, copied whole from the
+  /// originating request. Read back with `crawl_context`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ctx: Option<Value>,
 }
 
 /// Tolerates the explicit `null`s the original's zod schema allows for
