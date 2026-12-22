@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 /// Base priority for a synchronous `/v2/scrape` job
 /// (`controllers/v2/scrape.ts` calls `resolveJobPriority(ctx, 10, ...)`).
@@ -107,10 +108,32 @@ fn valid_priority(priority: i32) -> bool {
   (0..=MAX_JOB_PRIORITY).contains(&priority)
 }
 
+/// Wraps a boxed future so a panic while polling it is caught and turned into
+/// `Err`, mirroring the `try { await ... } catch` around the limits module in
+/// the original. `Pin<Box<dyn Future>>` is `Unpin`, so this wrapper is too and
+/// needs no unsafe projection.
+struct CatchUnwindFuture {
+  future: PriorityFuture,
+}
+
+impl Future for CatchUnwindFuture {
+  type Output = Result<Result<i32, String>, Box<dyn std::any::Any + Send>>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let future = &mut self.future;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+      Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => Poll::Ready(Err(payload)),
+    }
+  }
+}
+
 /// Resolves `base` through `resolver` with `ctx`, falling back to `base` when
-/// the resolver fails, panics before returning its future, or returns an
-/// invalid priority. `on_error` is invoked with a description of the failure;
-/// a panic inside `on_error` is swallowed so the base fallback is preserved.
+/// the resolver fails, panics before returning or while polling its future, or
+/// returns an invalid priority. `on_error` is invoked with a description of
+/// the failure; a panic inside `on_error` is swallowed so the base fallback is
+/// preserved.
 pub async fn resolve_job_priority_with_resolver(
   ctx: &JobPriorityContext,
   base: i32,
@@ -133,16 +156,20 @@ pub async fn resolve_job_priority_with_resolver(
         return base;
       }
     };
-  match future.await {
-    Ok(priority) if valid_priority(priority) => priority,
-    Ok(priority) => {
+  match (CatchUnwindFuture { future }).await {
+    Ok(Ok(priority)) if valid_priority(priority) => priority,
+    Ok(Ok(priority)) => {
       report(&format!(
         "priority resolver returned invalid priority {priority}"
       ));
       base
     }
-    Err(error) => {
+    Ok(Err(error)) => {
       report(&error);
+      base
+    }
+    Err(_) => {
+      report("priority resolver panicked");
       base
     }
   }
@@ -240,6 +267,37 @@ mod tests {
     assert!(reported[1].contains("invalid priority -1"));
     assert!(reported[2].contains("invalid priority"));
     assert!(reported[3].contains("panicked"));
+  }
+
+  #[tokio::test]
+  async fn panic_while_polling_the_resolver_future_falls_back_to_base() {
+    let resolver: AsyncResolver = Arc::new(|_, _| -> PriorityFuture {
+      Box::pin(async {
+        tokio::task::yield_now().await;
+        panic!("resolver future exploded while polling");
+      })
+    });
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let collect = {
+      let errors = Arc::clone(&errors);
+      move |message: &str| {
+        errors
+          .lock()
+          .unwrap_or_else(|poison| poison.into_inner())
+          .push(message.to_string());
+      }
+    };
+    let ctx = JobPriorityContext::new("team");
+    assert_eq!(
+      resolve_job_priority_with_resolver(&ctx, 20, Some(&resolver), Some(&collect)).await,
+      20
+    );
+    let reported = errors
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .clone();
+    assert_eq!(reported.len(), 1);
+    assert!(reported[0].contains("panicked"));
   }
 
   #[tokio::test]

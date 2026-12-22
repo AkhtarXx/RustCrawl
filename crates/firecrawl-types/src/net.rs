@@ -635,13 +635,65 @@ pub fn error_causes(error: &(dyn StdError + 'static)) -> String {
   causes.join(": ")
 }
 
-/// A URL safe to log: credentials are masked, unparseable input is hidden.
+/// Whether a query parameter name is likely to carry a credential or token.
+/// Used by [`redact_url`] so presigned URLs and key-bearing links stay out of
+/// logs and error messages.
+fn is_sensitive_query_key(key: &str) -> bool {
+  let key = key.to_ascii_lowercase();
+  matches!(
+    key.as_str(),
+    "key"
+      | "sig"
+      | "auth"
+      | "authorization"
+      | "code"
+      | "password"
+      | "passwd"
+      | "secret"
+      | "session"
+      | "sessionid"
+      | "session_id"
+  ) || key.contains("token")
+    || key.contains("secret")
+    || key.contains("password")
+    || key.contains("passwd")
+    || key.contains("signature")
+    || key.contains("credential")
+    || key.contains("api_key")
+    || key.contains("apikey")
+    || key.contains("api-key")
+    || key.contains("auth")
+}
+
+/// A URL safe to log: usernames, passwords and sensitive query parameters are
+/// masked, unparseable input is hidden.
 pub fn redact_url(url: &str) -> String {
   let Ok(mut parsed) = Url::parse(url) else {
     return "<invalid url>".to_string();
   };
+  if !parsed.username().is_empty() {
+    let _ = parsed.set_username("***");
+  }
   if parsed.password().is_some() {
     let _ = parsed.set_password(Some("***"));
+  }
+  if parsed.query().is_some() {
+    let pairs: Vec<(String, String)> = parsed
+      .query_pairs()
+      .map(|(key, value)| {
+        let value = if is_sensitive_query_key(&key) {
+          "redacted".to_string()
+        } else {
+          value.into_owned()
+        };
+        (key.into_owned(), value)
+      })
+      .collect();
+    let mut query = parsed.query_pairs_mut();
+    query.clear();
+    for (key, value) in pairs {
+      query.append_pair(&key, &value);
+    }
   }
   parsed.to_string()
 }
@@ -859,6 +911,33 @@ mod tests {
     );
     assert_eq!(redact_url("redis://host:6379"), "redis://host:6379");
     assert_eq!(redact_url("not a url secret"), "<invalid url>");
+  }
+
+  #[test]
+  fn redact_url_masks_usernames_and_sensitive_query_parameters() {
+    assert_eq!(
+      redact_url("redis://user:secret@host:6379/0"),
+      "redis://***:***@host:6379/0"
+    );
+    assert_eq!(
+      redact_url("https://user@example.com/path"),
+      "https://***@example.com/path"
+    );
+    let presigned = redact_url(
+      "https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F2026&X-Amz-Signature=deadbeef&X-Amz-Security-Token=session-token",
+    );
+    assert!(!presigned.contains("deadbeef"));
+    assert!(!presigned.contains("session-token"));
+    assert!(!presigned.contains("AKIA"));
+    assert!(presigned.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+    let api_key =
+      redact_url("https://example.com/scrape?api_key=sk-live-secret&url=https%3A%2F%2Fexample.com");
+    assert!(!api_key.contains("sk-live-secret"));
+    assert!(api_key.contains("url="));
+    assert_eq!(
+      redact_url("https://example.com/search?q=rust&page=2"),
+      "https://example.com/search?q=rust&page=2"
+    );
   }
 
   #[tokio::test]

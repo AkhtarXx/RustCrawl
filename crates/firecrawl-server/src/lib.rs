@@ -40,9 +40,13 @@ pub enum ServerError {
   /// `RESTRICTED_COUNTRIES` is set but cannot be enforced.
   #[error("{0}")]
   CountryDb(String),
-  /// The selected upload driver was not registered before serving.
-  #[error("PARSE_UPLOAD_STORAGE_DRIVER selects an unregistered upload storage driver")]
-  UploadStorage,
+  /// The selected upload driver was not registered or its configuration is
+  /// invalid.
+  #[error("{0}")]
+  UploadStorage(String),
+  /// The service's declared environment failed validation.
+  #[error("environment validation failed: {0}")]
+  Environment(String),
   /// The default service could not be composed.
   #[error("service setup failed: {0}")]
   Service(String),
@@ -63,8 +67,8 @@ pub enum ServerError {
 /// in `CONVENTIONS.md`: `pub async fn serve(config: Config) ->
 /// Result<(), ServerError>`.
 pub async fn serve(config: Config) -> Result<(), ServerError> {
-  if !parse::upload_storage_configured(&config) {
-    return Err(ServerError::UploadStorage);
+  if let Some(error) = parse::upload_storage_error(&config) {
+    return Err(ServerError::UploadStorage(error));
   }
   let queue = connect_queue(&config).await?;
   let store = CrawlStore::connect(&config)
@@ -75,6 +79,9 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
 
   let service =
     service::default_service().map_err(|error| ServerError::Service(error.to_string()))?;
+  // Same contract as `service::run`: extensions/modules that declare env
+  // schemas get validation before the standalone server accepts traffic.
+  validate_service_env()?;
   if service::installed_service().is_none() {
     let _ = service::install_service(Arc::clone(&service));
   }
@@ -109,8 +116,24 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
   let served = axum::serve(listener, app)
     .with_graceful_shutdown(shutdown_signal())
     .await;
-  firecrawl_scrape::shutdown_browser().await;
+  let _ = finish_api_shutdown().await;
   served.map_err(|error| ServerError::Serve(error.to_string()))
+}
+
+/// Runs the service environment registry check used by [`serve`].
+fn validate_service_env() -> Result<(), ServerError> {
+  service::env::assert_env().map_err(|error| ServerError::Environment(error.to_string()))
+}
+
+/// Runs the service's `process.stop` hooks and stops the shared browser after
+/// the HTTP server has drained.
+async fn finish_api_shutdown() -> Result<(), service::HookError> {
+  let stop = service::run_process_stop(Some("api")).await;
+  if let Err(error) = &stop {
+    tracing::error!(%error, "process.stop hook failed during API shutdown");
+  }
+  firecrawl_scrape::shutdown_browser().await;
+  stop
 }
 
 /// Selects the queue backend from `NUQ_BACKEND` / `FDB_CLUSTER_FILE`:
@@ -197,10 +220,56 @@ mod tests {
   async fn server_rejects_unregistered_upload_storage_at_startup() {
     let mut config = firecrawl_types::Config::from_env();
     config.parse_upload_storage_driver = Some("missing-driver".to_owned());
-    assert!(matches!(
-      super::serve(config).await,
-      Err(super::ServerError::UploadStorage)
-    ));
+    match super::serve(config).await {
+      Err(super::ServerError::UploadStorage(message)) => {
+        assert!(message.contains("missing-driver"), "{message}");
+      }
+      other => panic!("expected upload storage error, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn server_validates_declared_service_environment() {
+    assert!(super::validate_service_env().is_ok());
+  }
+
+  #[tokio::test]
+  async fn api_shutdown_runs_process_stop_hooks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stopped);
+    let built = service::create_service(
+      service::ServiceConfig::new().extension(service::Extension::new("security-misc-test").hooks(
+        service::HookHandlers::new().on_await(service::HookPoint::ProcessStop, move |_payload| {
+          let flag = Arc::clone(&flag);
+          async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+          }
+        }),
+      )),
+      service::CoreParts::new(service::Extension::new("core")),
+    );
+    let Ok(built) = built else {
+      panic!("service construction failed");
+    };
+    service::replace_service(Some(Arc::new(built)));
+    let result = super::finish_api_shutdown().await;
+    service::replace_service(None);
+    assert!(result.is_ok(), "stop hooks failed: {result:?}");
+    assert!(
+      stopped.load(Ordering::SeqCst),
+      "process.stop hook did not run"
+    );
+  }
+
+  #[test]
+  fn upload_storage_error_renders_specific_configuration_problem() {
+    let error = ServerError::UploadStorage(
+      "PARSE_UPLOAD_S3_ENDPOINT must use https for non-loopback hosts".to_string(),
+    );
+    assert!(error.to_string().contains("PARSE_UPLOAD_S3_ENDPOINT"));
   }
   use super::*;
 

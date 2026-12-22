@@ -29,7 +29,8 @@ use crate::abstention::{
   prepare_optional_scalar_abstention_schema, strip_synthetic_optional_scalar_nulls,
 };
 use crate::client::{
-  AbortSignal, ChatMessage, GenerateOptions, LlmClient, LlmError, ResponseFormat, truncate_chars,
+  AbortSignal, ChatMessage, GenerateOptions, LlmClient, LlmError, ResponseFormat,
+  sanitize_provider_error, truncate_chars,
 };
 use crate::cost::{CostTracking, MeteringEvent, TokenUsage, max_input_tokens};
 use crate::schema::{
@@ -1057,7 +1058,7 @@ fn extraction_failure(error: LlmError) -> ScrapeFailure {
       inner: "LLM refused to extract the website's content".to_string(),
     };
   }
-  let reason = truncate_chars(&error.message(), 300);
+  let reason = truncate_chars(&sanitize_provider_error(&error.message()), 300);
   ScrapeFailure::Unknown {
     inner: format!("JSON extraction failed: {reason}"),
   }
@@ -1432,7 +1433,7 @@ pub async fn clean_content(
   let output = match generate_completions(config, request).await {
     Ok(output) => output,
     Err(error) => {
-      let reason = truncate_chars(&error.message(), 300);
+      let reason = truncate_chars(&sanitize_provider_error(&error.message()), 300);
       return Err(ScrapeFailure::Unknown {
         inner: format!(
           "Content cleaning failed: {reason}. The original markdown has been preserved."
@@ -2516,5 +2517,21 @@ mod tests {
     assert_eq!(tracking_a.calls[0].tokens, Some(TokenUsage::new(10, 5)));
     assert_eq!(tracking_b.calls.len(), 1);
     assert_eq!(tracking_b.calls[0].tokens, Some(TokenUsage::new(20, 10)));
+  }
+
+  #[test]
+  fn extraction_failure_sanitizes_and_truncates_provider_error_text() {
+    let raw = format!("bad\n\tprovider detail {}", "z".repeat(5_000));
+    let failure = extraction_failure(LlmError::Api {
+      status: 400,
+      message: raw,
+    });
+    let ScrapeFailure::Unknown { inner } = failure else {
+      panic!("expected Unknown failure");
+    };
+    assert!(inner.starts_with("JSON extraction failed: bad provider detail"));
+    assert!(!inner.contains('\n'));
+    assert!(!inner.contains('\t'));
+    assert!(inner.chars().count() <= "JSON extraction failed: ".len() + 300);
   }
 }

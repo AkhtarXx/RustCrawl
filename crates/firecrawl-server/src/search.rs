@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use firecrawl_scrape::internal::InternalOptions;
 use firecrawl_search::{SearchKind, SearchQuery, SearchRequest, SearchResponse};

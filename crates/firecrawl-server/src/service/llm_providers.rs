@@ -31,17 +31,38 @@ pub const DEFAULT_FEATURE: &str = "The model this request needs";
 
 /// A resolved language model descriptor. Callers turn it into an
 /// OpenAI-compatible client pointed at `base_url` with `api_key`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmModel {
   pub provider: String,
   pub model_id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub base_url: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  /// Provider credential. Never serialized; `Debug` prints `<redacted>`.
+  #[serde(skip_serializing)]
   pub api_key: Option<String>,
-  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  /// Provider auth headers. Never serialized; `Debug` prints keys only.
+  #[serde(default, skip_serializing)]
   pub headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for LlmModel {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let header_keys: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+    f.debug_struct("LlmModel")
+      .field("provider", &self.provider)
+      .field("model_id", &self.model_id)
+      .field(
+        "base_url",
+        &self
+          .base_url
+          .as_deref()
+          .map(firecrawl_types::net::redact_url),
+      )
+      .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+      .field("headers", &header_keys)
+      .finish()
+  }
 }
 
 /// Context passed to an LLM provider when resolving a language model.
@@ -1212,5 +1233,36 @@ mod tests {
           .to_string()
       )
     );
+  }
+
+  #[test]
+  fn llm_model_debug_and_serialization_redact_credentials() {
+    let model = LlmModel {
+      provider: "acme".to_string(),
+      model_id: "acme-1".to_string(),
+      base_url: Some("https://user:pass@llm.example/v1?api_key=url-secret".to_string()),
+      api_key: Some("sk-super-secret".to_string()),
+      headers: BTreeMap::from([
+        (
+          "Authorization".to_string(),
+          "Bearer header-secret".to_string(),
+        ),
+        ("X-Api-Key".to_string(), "header-key-secret".to_string()),
+      ]),
+    };
+    let debug = format!("{model:?}");
+    assert!(!debug.contains("sk-super-secret"), "{debug}");
+    assert!(!debug.contains("header-secret"), "{debug}");
+    assert!(!debug.contains("header-key-secret"), "{debug}");
+    assert!(!debug.contains("pass@"), "{debug}");
+    assert!(!debug.contains("url-secret"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(debug.contains("Authorization"), "{debug}");
+
+    let serialized = serde_json::to_value(&model).expect("serialize model");
+    assert!(serialized.get("apiKey").is_none(), "{serialized}");
+    assert!(serialized.get("headers").is_none(), "{serialized}");
+    assert_eq!(serialized["provider"], serde_json::json!("acme"));
+    assert_eq!(serialized["modelId"], serde_json::json!("acme-1"));
   }
 }

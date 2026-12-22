@@ -346,11 +346,70 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// The AI SDK's default of two retries, with its exponential delays.
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
+/// Upper bound on a provider response body. Generous for a large structured
+/// completion, but keeps a hostile or misconfigured `OPENAI_BASE_URL` /
+/// Ollama endpoint from exhausting process memory.
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on provider error text kept in [`LlmError::Api`]. Provider
+/// error bodies can contain request details and secrets, so the stored and
+/// surfaced message is bounded and whitespace-normalized.
+const MAX_PROVIDER_ERROR_CHARS: usize = 512;
+
+/// Normalizes provider error text for error messages and logs: control
+/// characters become spaces, whitespace is collapsed and the result is
+/// truncated to [`MAX_PROVIDER_ERROR_CHARS`] characters.
+pub(crate) fn sanitize_provider_error(text: &str) -> String {
+  let cleaned: String = text
+    .chars()
+    .map(|character| {
+      if character.is_control() {
+        ' '
+      } else {
+        character
+      }
+    })
+    .collect();
+  let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+  truncate_chars(&collapsed, MAX_PROVIDER_ERROR_CHARS)
+}
+
+/// Failure while reading a provider response body.
+enum BodyReadError {
+  Http(reqwest::Error),
+  TooLarge { limit: usize },
+}
+
+impl From<reqwest::Error> for BodyReadError {
+  fn from(error: reqwest::Error) -> Self {
+    Self::Http(error)
+  }
+}
+
+/// Reads a provider response body while enforcing `limit` bytes, so a hostile
+/// or misconfigured endpoint cannot force an unbounded allocation.
+async fn read_response_body(
+  mut response: reqwest::Response,
+  limit: usize,
+) -> Result<String, BodyReadError> {
+  if let Some(length) = response.content_length()
+    && length > limit as u64
+  {
+    return Err(BodyReadError::TooLarge { limit });
+  }
+  let mut buffer: Vec<u8> = Vec::new();
+  while let Some(chunk) = response.chunk().await.map_err(BodyReadError::Http)? {
+    if buffer.len().saturating_add(chunk.len()) > limit {
+      return Err(BodyReadError::TooLarge { limit });
+    }
+    buffer.extend_from_slice(&chunk);
+  }
+  Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
 
 /// The chat-completions client. One instance holds one provider; it is cheap
 /// to construct, so the free functions in this crate build one per call from
 /// the [`Config`] they are handed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmClient {
   http: reqwest::Client,
   base_url: String,
@@ -362,6 +421,24 @@ pub struct LlmClient {
   resolver: Option<ResolverState>,
   request_timeout: Duration,
   retry_delays: Vec<Duration>,
+  max_response_bytes: usize,
+}
+
+impl std::fmt::Debug for LlmClient {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("LlmClient")
+      .field(
+        "base_url",
+        &firecrawl_types::net::redact_url(&self.base_url),
+      )
+      .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+      .field("model_name", &self.model_name)
+      .field("provider", &self.provider)
+      .field("request_timeout", &self.request_timeout)
+      .field("retry_delays", &self.retry_delays)
+      .field("max_response_bytes", &self.max_response_bytes)
+      .finish()
+  }
 }
 
 #[derive(Clone)]
@@ -422,6 +499,7 @@ impl LlmClient {
       resolver: None,
       request_timeout: REQUEST_TIMEOUT,
       retry_delays: RETRY_DELAYS.to_vec(),
+      max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
     })
   }
 
@@ -472,6 +550,7 @@ impl LlmClient {
       }),
       request_timeout: REQUEST_TIMEOUT,
       retry_delays: RETRY_DELAYS.to_vec(),
+      max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
     })
   }
 
@@ -487,7 +566,13 @@ impl LlmClient {
     self
   }
 
-  /// The provider family this client talks to.
+  /// Overrides the provider response body size cap (default 16 MiB).
+  pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+    self.max_response_bytes = max_bytes;
+    self
+  }
+
+  /// The provider this client talks to.
   pub const fn provider(&self) -> LlmProvider {
     self.provider
   }
@@ -627,6 +712,7 @@ impl LlmClient {
         );
       }
 
+      let max_response_bytes = self.max_response_bytes;
       let send_future = async {
         let mut request = self.http.post(&endpoint);
         if let Some(api_key) = &self.api_key {
@@ -637,12 +723,13 @@ impl LlmClient {
         }
         let response = request.json(&payload).send().await?;
         let status = response.status();
-        let text = response.text().await?;
-        Ok::<_, reqwest::Error>((status, text))
+        let text = read_response_body(response, max_response_bytes).await?;
+        Ok::<_, BodyReadError>((status, text))
       };
 
       enum Attempt {
         Response(reqwest::StatusCode, String),
+        ResponseTooLarge(usize),
         RequestError(reqwest::Error),
         TimedOut,
         Cancelled,
@@ -655,14 +742,16 @@ impl LlmClient {
           _ = signal.cancelled() => Attempt::Cancelled,
           result = tokio::time::timeout(timeout, send_future) => match result {
             Ok(Ok((status, text))) => Attempt::Response(status, text),
-            Ok(Err(error)) => Attempt::RequestError(error),
+            Ok(Err(BodyReadError::Http(error))) => Attempt::RequestError(error),
+            Ok(Err(BodyReadError::TooLarge { limit })) => Attempt::ResponseTooLarge(limit),
             Err(_) => Attempt::TimedOut,
           }
         }
       } else {
         match tokio::time::timeout(timeout, send_future).await {
           Ok(Ok((status, text))) => Attempt::Response(status, text),
-          Ok(Err(error)) => Attempt::RequestError(error),
+          Ok(Err(BodyReadError::Http(error))) => Attempt::RequestError(error),
+          Ok(Err(BodyReadError::TooLarge { limit })) => Attempt::ResponseTooLarge(limit),
           Err(_) => Attempt::TimedOut,
         }
       };
@@ -693,6 +782,20 @@ impl LlmClient {
             events,
           );
         }
+        Attempt::ResponseTooLarge(limit) => {
+          events.push(
+            MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+              .with_details("response too large")
+              .with_metadata(metadata.clone()),
+          );
+          tracing::warn!(limit, "LLM provider response exceeded the size limit");
+          return (
+            Err(LlmError::Decode(format!(
+              "LLM provider response exceeded the {limit} byte limit"
+            ))),
+            events,
+          );
+        }
         Attempt::RequestError(error) => {
           if error.is_timeout() {
             events.push(
@@ -701,6 +804,7 @@ impl LlmClient {
                 .with_metadata(metadata.clone()),
             );
             let causes = firecrawl_types::net::error_causes(&error);
+            let error = error.without_url();
             return (Err(LlmError::Timeout(format!("{error}: {causes}"))), events);
           }
           if let Some(delay) = retries.next() {
@@ -732,6 +836,7 @@ impl LlmClient {
               .with_metadata(metadata.clone()),
           );
           let causes = firecrawl_types::net::error_causes(&error);
+          let error = error.without_url();
           return (Err(LlmError::Request(format!("{error}: {causes}"))), events);
         }
         Attempt::Response(status, text) => {
@@ -768,10 +873,15 @@ impl LlmClient {
                 .with_details("api error")
                 .with_metadata(metadata.clone()),
             );
+            tracing::warn!(
+              status = status.as_u16(),
+              body_bytes = text.len(),
+              "LLM provider returned a non-success response"
+            );
             return (
               Err(LlmError::Api {
                 status: status.as_u16(),
-                message: text,
+                message: sanitize_provider_error(&text),
               }),
               events,
             );
@@ -808,7 +918,10 @@ impl LlmClient {
                 .with_details("refusal")
                 .with_metadata(metadata.clone()),
             );
-            return (Err(LlmError::Refusal(refusal.clone())), events);
+            return (
+              Err(LlmError::Refusal(sanitize_provider_error(refusal))),
+              events,
+            );
           }
           let usage = completion.usage.and_then(|usage| {
             if usage.prompt_tokens.is_none() && usage.completion_tokens.is_none() {
@@ -1584,6 +1697,82 @@ pub(crate) mod tests {
       .expect_err("aborted before send");
     assert!(matches!(error, LlmError::Cancelled(_)));
     assert_eq!(server.requests().len(), 0);
+  }
+
+  #[test]
+  fn debug_redacts_api_key_and_redacts_base_url_credentials() {
+    let config = test_config(
+      Some("sk-super-secret-key"),
+      Some("https://user:pass@proxy.example/v1?api_key=secret"),
+      None,
+      None,
+    );
+    let client = LlmClient::new(&config).expect("client construction failed");
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("sk-super-secret-key"), "{debug}");
+    assert!(!debug.contains("pass@"), "{debug}");
+    assert!(!debug.contains("api_key=secret"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+  }
+
+  #[test]
+  fn provider_error_text_is_sanitized_and_bounded() {
+    let raw = format!("bad\n\trequest: {}", "x".repeat(10_000));
+    let sanitized = sanitize_provider_error(&raw);
+    assert_eq!(sanitized.chars().count(), MAX_PROVIDER_ERROR_CHARS);
+    assert!(!sanitized.contains('\n'));
+    assert!(!sanitized.contains('\t'));
+    assert!(sanitized.starts_with("bad request: xxx"));
+    // Short quota phrases survive so retry/fallback classification still works.
+    assert_eq!(
+      sanitize_provider_error("  Quota\nexceeded  "),
+      "Quota exceeded"
+    );
+  }
+
+  #[tokio::test]
+  async fn oversized_provider_response_is_rejected_without_retry() {
+    let server = MockServer::start(vec![MockResponse::json(200, "x".repeat(4096))]).await;
+    let client = client_for(&server, 2).with_max_response_bytes(64);
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect_err("oversized body must fail");
+    assert!(matches!(error, LlmError::Decode(ref message) if message.contains("byte limit")));
+    assert_eq!(server.requests().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn provider_error_body_is_sanitized_for_callers() {
+    let huge = format!(
+      "{{\"error\":\"bad\nrequest {}\"}}",
+      "secret-detail ".repeat(2_000)
+    );
+    let server = MockServer::start(vec![MockResponse::json(400, huge)]).await;
+    let client = client_for(&server, 0);
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect_err("provider error");
+    let LlmError::Api { status, message } = &error else {
+      panic!("expected API error, got {error:?}");
+    };
+    assert_eq!(*status, 400);
+    assert!(message.chars().count() <= MAX_PROVIDER_ERROR_CHARS);
+    assert!(!message.contains('\n'));
+    assert!(message.starts_with("{\"error\":\"bad request"));
+    let failure = llm_error_to_failure(error);
+    let firecrawl_types::ScrapeFailure::Unknown { inner } = failure else {
+      panic!("expected Unknown failure");
+    };
+    assert_eq!(inner.chars().count(), MAX_PROVIDER_ERROR_CHARS);
+    assert!(!inner.contains('\n'));
   }
 
   #[tokio::test]
