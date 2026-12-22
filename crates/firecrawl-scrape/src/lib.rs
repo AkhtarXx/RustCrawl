@@ -1161,7 +1161,7 @@ pub async fn scrape(
     None => scraping.await,
   };
   if let Some(hooks) = hooks::get() {
-    hooks::notify(hooks, &meta, &result);
+    hooks::notify(hooks, &meta, &result).await;
   }
   result
 }

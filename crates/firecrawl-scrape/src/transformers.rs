@@ -315,7 +315,7 @@ pub async fn execute_transformers(
     return Ok(coerce_fields_to_formats(meta, document));
   }
 
-  derive_html_from_raw_html(meta, &mut document)?;
+  derive_html_from_raw_html(meta, &mut document).await?;
   derive_markdown_from_html(meta, &mut document)?;
   strip_nul_characters(&mut document);
   perform_clean_content(meta, config, &mut document).await?;
@@ -712,7 +712,7 @@ fn perform_attributes(meta: &ScrapeMeta, document: &mut Document) -> Result<(), 
   Ok(())
 }
 
-fn derive_html_from_raw_html(
+async fn derive_html_from_raw_html(
   meta: &ScrapeMeta,
   document: &mut Document,
 ) -> Result<(), ScrapeFailure> {
@@ -726,9 +726,11 @@ fn derive_html_from_raw_html(
     .or(document.metadata.source_url.clone())
     .unwrap_or_else(|| meta.rewritten_url_or_url().to_string());
 
-  let raw_html = crate::hooks::get()
-    .and_then(|hooks| crate::hooks::before_clean(hooks, meta, &raw_html))
-    .unwrap_or(raw_html);
+  let transformed = match crate::hooks::get() {
+    Some(hooks) => crate::hooks::before_clean(hooks, meta, &raw_html).await,
+    None => None,
+  };
+  let raw_html = transformed.unwrap_or(raw_html);
   document.html = Some(meta.cleaned_page(|page| {
     page.clean(
       &raw_html,

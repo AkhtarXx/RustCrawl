@@ -1,6 +1,6 @@
 //! Trusted, process-local search planning before operator and domain filtering.
 use crate::{SearchRequest, SearchSource};
-use std::sync::OnceLock;
+use std::{future::Future, pin::Pin, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -47,23 +47,54 @@ pub struct SearchPlan {
 /// Install once during service initialization. The hook cannot change
 /// network policy, domain restrictions, credentials or the timeout.
 pub type Planner = fn(SearchPlan) -> SearchPlan;
-static PLANNER: OnceLock<Planner> = OnceLock::new();
+/// A trusted hook can inspect the validated request while changing only the plan.
+pub type AsyncPlanner = for<'a> fn(
+  SearchPlan,
+  &'a SearchRequest,
+)
+  -> Pin<Box<dyn Future<Output = Option<SearchPlan>> + Send + 'a>>;
+
+enum InstalledPlanner {
+  Sync(Planner),
+  Async(AsyncPlanner),
+}
+
+static PLANNER: OnceLock<InstalledPlanner> = OnceLock::new();
 
 pub fn install(planner: Planner) -> Result<(), Planner> {
-  PLANNER.set(planner)
+  PLANNER
+    .set(InstalledPlanner::Sync(planner))
+    .map_err(|_| planner)
 }
 
-pub(crate) fn current(request: &SearchRequest) -> Option<SearchRequest> {
-  apply(request, *PLANNER.get()?)
+/// Install an asynchronous hook during service startup. Returning None keeps
+/// the original request. Only one planner may be installed in this process.
+pub fn install_async(planner: AsyncPlanner) -> Result<(), AsyncPlanner> {
+  PLANNER
+    .set(InstalledPlanner::Async(planner))
+    .map_err(|_| planner)
 }
 
-fn apply(request: &SearchRequest, planner: Planner) -> Option<SearchRequest> {
-  let initial: Vec<_> = request.sources.iter().map(Source::of).collect();
-  let plan = planner(SearchPlan {
+pub(crate) async fn current(request: &SearchRequest) -> Option<SearchRequest> {
+  let planner = PLANNER.get()?;
+  let initial = initial_plan(request);
+  let plan = match planner {
+    InstalledPlanner::Sync(run) => run(initial),
+    InstalledPlanner::Async(run) => run(initial, request).await?,
+  };
+  apply(request, plan)
+}
+
+fn initial_plan(request: &SearchRequest) -> SearchPlan {
+  SearchPlan {
     query: request.query.clone(),
     limit: request.limit,
-    sources: initial.clone(),
-  });
+    sources: request.sources.iter().map(Source::of).collect(),
+  }
+}
+
+fn apply(request: &SearchRequest, plan: SearchPlan) -> Option<SearchRequest> {
+  let initial: Vec<_> = request.sources.iter().map(Source::of).collect();
   if plan.query.trim().is_empty()
     || !(1..=100).contains(&plan.limit)
     || plan.sources.is_empty()
@@ -95,12 +126,17 @@ fn apply(request: &SearchRequest, planner: Planner) -> Option<SearchRequest> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn apply_hook(request: &SearchRequest, planner: Planner) -> Option<SearchRequest> {
+    apply(request, planner(initial_plan(request)))
+  }
+
   #[test]
   fn preserves_existing_source_options_and_limits() -> Result<(), Box<dyn std::error::Error>> {
     let input: SearchRequest = serde_json::from_str(
       r#"{"query":"old","sources":[{"type":"web","lang":"fr"}],"includeDomains":["example.org"]}"#,
     )?;
-    let next = apply(&input, |mut p| {
+    let next = apply_hook(&input, |mut p| {
       p.query = "updated".into();
       p.limit = 3;
       p.sources.insert(0, Source::News);
@@ -116,13 +152,13 @@ mod tests {
     assert_eq!(next.query, "updated");
     assert_eq!(next.include_domains, input.include_domains);
     assert!(
-      apply(&input, |mut p| {
+      apply_hook(&input, |mut p| {
         p.limit = 101;
         p
       })
       .is_none()
     );
-    assert_eq!(apply(&input, |p| p), Some(input));
+    assert_eq!(apply_hook(&input, |p| p), Some(input));
     Ok(())
   }
 }

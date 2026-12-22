@@ -56,10 +56,26 @@ pub async fn search(
   config: &Config,
   request: &SearchRequest,
 ) -> Result<SearchResponse, ScrapeFailure> {
-  let planned = plan::current(request);
-  let request = planned.as_ref().unwrap_or(request);
+  let started = Instant::now();
+  let budget = Duration::from_millis(request.timeout);
+  let Ok(planned) = tokio::time::timeout(budget, plan::current(request)).await else {
+    return Ok(SearchResponse::default());
+  };
+  let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+  let remaining = request.timeout.saturating_sub(elapsed_ms);
+  if remaining == 0 {
+    return Ok(SearchResponse::default());
+  }
+  let mut planned = planned;
+  let request = if planned.is_some() || elapsed_ms > 0 {
+    let next = planned.get_or_insert_with(|| request.clone());
+    next.timeout = remaining;
+    next
+  } else {
+    request
+  };
   Ok(
-    execute_search(request, |query: SearchQuery| {
+    execute_search(request, |query| {
       provider_dispatch(config, query, &request.sources)
     })
     .await,

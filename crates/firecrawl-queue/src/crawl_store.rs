@@ -965,6 +965,24 @@ impl CrawlStore {
     }
   }
 
+  /// Returns a canonical UTC timestamp, including timestamps from older
+  /// deployments that stored milliseconds since the Unix epoch.
+  pub async fn most_recent_success(&self, team_id: &str) -> Result<Option<String>, QueueError> {
+    let mut cmd = redis::cmd("GET");
+    cmd.arg(format!("most-recent-success:{team_id}"));
+    let raw: Option<String> = self.exec(&mut cmd).await?;
+    Ok(raw.and_then(|value| {
+      let time = if let Ok(ms) = value.parse::<i64>() {
+        chrono::DateTime::from_timestamp_millis(ms)?
+      } else {
+        chrono::DateTime::parse_from_rfc3339(&value)
+          .ok()?
+          .with_timezone(&Utc)
+      };
+      Some(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    }))
+  }
+
   /// Lists the crawl for the worker's completion sweep.
   pub async fn track_active_crawl(&self, id: &str) -> Result<(), QueueError> {
     let mut cmd = redis::cmd("SADD");
@@ -1559,6 +1577,37 @@ mod integration_tests {
 
   fn unique_id() -> String {
     uuid::Uuid::new_v4().to_string()
+  }
+
+  #[tokio::test]
+  async fn integration_last_success_is_per_team_and_canonical() -> Result<(), QueueError> {
+    let store = CrawlStore::connect(&config()).await?;
+    let left = unique_id();
+    let right = unique_id();
+    assert_eq!(store.most_recent_success(&left).await?, None);
+    for (raw, expected) in [
+      ("1735689600000", Some("2025-01-01T00:00:00.000Z")),
+      (
+        "2024-12-31T19:00:00-05:00",
+        Some("2025-01-01T00:00:00.000Z"),
+      ),
+      ("corrupt", None),
+    ] {
+      let mut cmd = redis::cmd("SET");
+      cmd
+        .arg(format!("most-recent-success:{left}"))
+        .arg(raw)
+        .arg("EX")
+        .arg(60);
+      store.exec::<()>(&mut cmd).await?;
+      assert_eq!(store.most_recent_success(&left).await?.as_deref(), expected);
+      assert_eq!(store.most_recent_success(&right).await?, None);
+    }
+    store.record_most_recent_success(&left).await;
+    let value = store.most_recent_success(&left).await?;
+    assert!(value.as_deref().is_some_and(|date| date.ends_with('Z')));
+    assert_eq!(store.most_recent_success(&right).await?, None);
+    Ok(())
   }
 
   #[tokio::test]

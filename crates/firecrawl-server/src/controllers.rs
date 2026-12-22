@@ -2362,24 +2362,14 @@ pub async fn team_queue_status_controller(
     .await
     .map_err(|error| queue_error(error.into()))?;
 
-  // `most-recent-success:<team>` is written by the scrape worker; parse the
-  // timestamp into the original's ISO shape when it is numeric.
-  let most_recent_success = match crate::middleware::main_redis(&state.config).await {
-    Some(manager) => {
-      let mut connection = manager.clone();
-      let raw: Option<String> = redis::cmd("GET")
-        .arg(format!("most-recent-success:{TEAM_ID}"))
-        .query_async(&mut connection)
-        .await
-        .ok()
-        .flatten();
-      match raw.as_deref().and_then(|value| value.parse::<f64>().ok()) {
-        Some(ms) => iso_ms(ms as i64),
-        None => raw,
-      }
-    }
-    None => None,
-  };
+  let most_recent_success = state
+    .store
+    .most_recent_success(TEAM_ID)
+    .await
+    .unwrap_or_else(|error| {
+      tracing::warn!(%error, "Failed to read most recent success");
+      None
+    });
 
   Ok(Json(QueueStatusResponse {
     success: True,
