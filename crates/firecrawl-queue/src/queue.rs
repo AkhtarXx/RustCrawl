@@ -280,6 +280,23 @@ pub trait FdbQueueClient: fmt::Debug + Send + Sync {
   /// Publish one job. Returns `false` when the job id already exists.
   fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool>;
 
+  /// Publish a batch of jobs as one unit. Returns one insertion flag per job;
+  /// `false` means a job id already existed (including duplicates within the
+  /// batch) and nothing in the batch was published. The default keeps simple
+  /// test doubles working by delegating to [`FdbQueueClient::enqueue`]; the
+  /// native adapter and transactional doubles override it with an atomic
+  /// batch.
+  fn enqueue_batch(&self, queue: &str, jobs: Vec<FdbEnqueueJob>) -> FdbFuture<'_, Vec<bool>> {
+    let queue = queue.to_string();
+    Box::pin(async move {
+      let mut inserted = Vec::with_capacity(jobs.len());
+      for job in jobs {
+        inserted.push(self.enqueue(&queue, job).await?);
+      }
+      Ok(inserted)
+    })
+  }
+
   /// Read one job snapshot (and payload/result when the client supports it).
   fn read_job(&self, queue: &str, id: &str) -> FdbFuture<'_, Option<FdbJobSnapshot>>;
 
@@ -845,18 +862,29 @@ impl QueueService {
     Ok(job.id().to_string())
   }
 
-  /// Publishes one job through the FoundationDB backend. Every Firecrawl job
-  /// (scrape, kickoff and sitemap) uses the single `scrape` NuQ queue; the
-  /// payload's `mode` selects the processor, like the upstream FDB worker.
-  async fn enqueue_fdb(
-    &self,
+  /// Ensures a FoundationDB crawl/batch group metadata record exists before
+  /// grouped jobs are published. Existing groups keep their persisted
+  /// configuration; Redis has no group records, so this is a no-op returning
+  /// `Ok(false)` there. Returns `Ok(true)` when the FDB client was called.
+  pub async fn ensure_fdb_group(&self, group_id: &str, owner: &str) -> Result<bool, QueueError> {
+    let Some(fdb) = &self.fdb else {
+      return Ok(false);
+    };
+    fdb
+      .client
+      .create_group(FDB_SCRAPE_QUEUE_NAME, group_id, owner)
+      .await
+      .map_err(QueueError::FoundationDb)?;
+    Ok(true)
+  }
+
+  /// Builds the FDB queue entry for one job plus the crawl/batch group id its
+  /// payload carries (when any).
+  async fn prepare_fdb_job(
     data: &ScrapeJobData,
     job_id: String,
     priority: Option<i32>,
-  ) -> Result<String, QueueError> {
-    let fdb = self.fdb.as_ref().ok_or_else(|| {
-      QueueError::FoundationDb("queue service is not configured for FoundationDB".to_string())
-    })?;
+  ) -> Result<(FdbEnqueueJob, Option<String>), QueueError> {
     let resolved = i64::from(resolved_priority(priority, data).await);
     let mut payload = serde_json::to_value(data)?;
     if data.mode == JobMode::KickoffSitemap
@@ -872,31 +900,125 @@ impl QueueService {
     let zero_data_retention = data.zero_data_retention.unwrap_or(false)
       || data.internal.zero_data_retention.unwrap_or(false);
     let owner = (!data.team_id.trim().is_empty()).then(|| data.team_id.clone());
-    if data.mode == JobMode::Kickoff
-      && let Some(crawl_id) = data.crawl_id.as_deref()
-    {
-      // The upstream crawl/batch controllers register the group before
-      // publishing the kickoff; the FDB queue uses the same record for
-      // remaining-count accounting and the crawl_finished emission.
-      let group_owner = owner.as_deref().unwrap_or(data.team_id.as_str());
+    let group_id = data
+      .crawl_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|id| !id.is_empty())
+      .map(str::to_string);
+    Ok((
+      FdbEnqueueJob {
+        id: job_id,
+        owner,
+        priority: resolved,
+        zero_data_retention,
+        payload,
+      },
+      group_id,
+    ))
+  }
+
+  /// Registers every distinct crawl/batch group referenced by the batch
+  /// before any job is published. The upstream crawl and batch controllers
+  /// create the group before saving the crawl and publishing jobs; doing it
+  /// here as well covers crawl/batch page jobs enqueued outside those
+  /// controllers. `create_group` is idempotent for an existing group.
+  async fn ensure_fdb_groups(
+    fdb: &FdbQueueHandle,
+    jobs: &[(FdbEnqueueJob, Option<String>)],
+  ) -> Result<(), QueueError> {
+    let mut ensured = std::collections::HashSet::new();
+    for (job, group_id) in jobs {
+      let Some(group_id) = group_id.as_deref() else {
+        continue;
+      };
+      if !ensured.insert(group_id) {
+        continue;
+      }
+      let owner = job.owner.as_deref().unwrap_or("");
       fdb
         .client
-        .create_group(FDB_SCRAPE_QUEUE_NAME, crawl_id, group_owner)
+        .create_group(FDB_SCRAPE_QUEUE_NAME, group_id, owner)
         .await
         .map_err(QueueError::FoundationDb)?;
     }
+    Ok(())
+  }
+
+  /// Publishes a batch of jobs through FoundationDB. All jobs for one owner
+  /// are published in one atomic client batch; a duplicate id or failure
+  /// publishes none of that owner's jobs. Mixed-owner batches are grouped per
+  /// owner like upstream `addScrapeJobs` (the FDB core requires one owner per
+  /// transaction). Every Firecrawl job (scrape, kickoff and sitemap) uses the
+  /// single `scrape` NuQ queue; the payload's `mode` selects the processor,
+  /// like the upstream FDB worker.
+  async fn enqueue_fdb_batch(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
+    if jobs.is_empty() {
+      return Ok(Vec::new());
+    }
+    let fdb = self.fdb.as_ref().ok_or_else(|| {
+      QueueError::FoundationDb("queue service is not configured for FoundationDB".to_string())
+    })?;
+    let mut prepared = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+      prepared.push(Self::prepare_fdb_job(&job.data, job.job_id.clone(), job.priority).await?);
+    }
+    Self::ensure_fdb_groups(fdb, &prepared).await?;
+
+    let mut by_owner: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    for (index, (job, _)) in prepared.iter().enumerate() {
+      let owner = job.owner.clone();
+      if let Some((_, indices)) = by_owner.iter_mut().find(|(existing, _)| *existing == owner) {
+        indices.push(index);
+      } else {
+        by_owner.push((owner, vec![index]));
+      }
+    }
+
+    let mut ids: Vec<Option<String>> = vec![None; prepared.len()];
+    for (_, indices) in by_owner {
+      let batch: Vec<FdbEnqueueJob> = indices
+        .iter()
+        .filter_map(|index| prepared.get(*index).map(|(job, _)| job.clone()))
+        .collect();
+      let inserted = fdb
+        .client
+        .enqueue_batch(FDB_SCRAPE_QUEUE_NAME, batch)
+        .await
+        .map_err(QueueError::FoundationDb)?;
+      if inserted.len() != indices.len() || inserted.iter().any(|inserted| !inserted) {
+        return Err(QueueError::FoundationDb(
+          "job id already exists in the FoundationDB queue".to_string(),
+        ));
+      }
+      for index in indices {
+        if let (Some(slot), Some((job, _))) = (ids.get_mut(index), prepared.get(index)) {
+          *slot = Some(job.id.clone());
+        }
+      }
+    }
+    Ok(ids.into_iter().flatten().collect())
+  }
+
+  /// Publishes one job through the FoundationDB backend. Every Firecrawl job
+  /// (scrape, kickoff, sitemap and crawl/batch page jobs) uses the single
+  /// `scrape` NuQ queue; the payload's `mode` selects the processor, like the
+  /// upstream FDB worker.
+  async fn enqueue_fdb(
+    &self,
+    data: &ScrapeJobData,
+    job_id: String,
+    priority: Option<i32>,
+  ) -> Result<String, QueueError> {
+    let fdb = self.fdb.as_ref().ok_or_else(|| {
+      QueueError::FoundationDb("queue service is not configured for FoundationDB".to_string())
+    })?;
+    let prepared = Self::prepare_fdb_job(data, job_id, priority).await?;
+    Self::ensure_fdb_groups(fdb, std::slice::from_ref(&prepared)).await?;
+    let (job, _) = prepared;
     let inserted = fdb
       .client
-      .enqueue(
-        FDB_SCRAPE_QUEUE_NAME,
-        FdbEnqueueJob {
-          id: job_id.clone(),
-          owner,
-          priority: resolved,
-          zero_data_retention,
-          payload,
-        },
-      )
+      .enqueue(FDB_SCRAPE_QUEUE_NAME, job.clone())
       .await
       .map_err(QueueError::FoundationDb)?;
     if !inserted {
@@ -904,7 +1026,7 @@ impl QueueService {
         "job id already exists in the FoundationDB queue".to_string(),
       ));
     }
-    Ok(job_id)
+    Ok(job.id)
   }
 
   /// Adds a single scrape job to the scrape queue, like the original's
@@ -931,14 +1053,7 @@ impl QueueService {
   /// input order.
   pub async fn add_scrape_jobs(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
     if self.fdb.is_some() {
-      let mut ids = Vec::with_capacity(jobs.len());
-      for job in jobs {
-        let id = self
-          .enqueue_fdb(&job.data, job.job_id.clone(), job.priority)
-          .await?;
-        ids.push(id);
-      }
-      return Ok(ids);
+      return self.enqueue_fdb_batch(jobs).await;
     }
     let queue = match &self.scrape.backend {
       ScrapeQueueBackend::Redis(queue) => queue.as_ref(),
@@ -972,14 +1087,7 @@ impl QueueService {
   /// [`QueueService::add_scrape_jobs`].
   pub async fn add_crawl_jobs(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
     if self.fdb.is_some() {
-      let mut ids = Vec::with_capacity(jobs.len());
-      for job in jobs {
-        let id = self
-          .enqueue_fdb(&job.data, job.job_id.clone(), job.priority)
-          .await?;
-        ids.push(id);
-      }
-      return Ok(ids);
+      return self.enqueue_fdb_batch(jobs).await;
     }
     let queue = self
       .crawl
@@ -1018,6 +1126,7 @@ mod tests {
   use crate::priority::LARGE_BATCH_JOB_PRIORITY;
   use std::collections::HashMap;
   use std::sync::Mutex;
+  use std::sync::atomic::{AtomicBool, Ordering};
 
   #[test]
   fn queue_names_are_the_originals() {
@@ -1152,6 +1261,7 @@ mod tests {
   #[derive(Debug, Default)]
   struct FakeFdbState {
     jobs: HashMap<(String, String), FakeJob>,
+    groups: HashMap<(String, String), FakeGroup>,
   }
 
   #[derive(Debug, Clone)]
@@ -1160,14 +1270,36 @@ mod tests {
     payload: Value,
     priority: i64,
     owner: Option<String>,
+    group_id: Option<String>,
     returnvalue: Option<Value>,
     failed_reason: Option<String>,
+  }
+
+  #[derive(Debug, Clone)]
+  struct FakeGroup {
+    owner: String,
+    status: &'static str,
+    remaining: i64,
+    queued: i64,
+    active: i64,
+    completed: i64,
+    failed: i64,
+  }
+
+  fn payload_group_id(payload: &Value) -> Option<String> {
+    ["crawl_id", "crawlId", "group_id", "groupId"]
+      .iter()
+      .find_map(|key| payload.get(*key).and_then(Value::as_str))
+      .filter(|value| !value.is_empty())
+      .map(str::to_string)
   }
 
   #[derive(Debug)]
   struct FakeFdbClient {
     state: Mutex<FakeFdbState>,
-    fail_health: std::sync::atomic::AtomicBool,
+    fail_health: AtomicBool,
+    fail_next_batch: AtomicBool,
+    fail_next_enqueue: AtomicBool,
   }
 
   impl FakeFdbClient {
@@ -1175,8 +1307,11 @@ mod tests {
       Self {
         state: Mutex::new(FakeFdbState {
           jobs: HashMap::new(),
+          groups: HashMap::new(),
         }),
-        fail_health: std::sync::atomic::AtomicBool::new(false),
+        fail_health: AtomicBool::new(false),
+        fail_next_batch: AtomicBool::new(false),
+        fail_next_enqueue: AtomicBool::new(false),
       }
     }
 
@@ -1189,17 +1324,31 @@ mod tests {
           payload,
           priority: 0,
           owner: None,
+          group_id: None,
           returnvalue: Some(value),
           failed_reason: None,
         },
       );
+    }
+
+    fn group(&self, queue: &str, id: &str) -> Option<FakeGroup> {
+      let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state
+        .groups
+        .get(&(queue.to_string(), id.to_string()))
+        .cloned()
+    }
+
+    fn job_count(&self) -> usize {
+      let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state.jobs.len()
     }
   }
 
   impl FdbQueueClient for FakeFdbClient {
     fn health(&self) -> FdbFuture<'_, i64> {
       Box::pin(async move {
-        if self.fail_health.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.fail_health.load(Ordering::SeqCst) {
           Err("unavailable".to_string())
         } else {
           Ok(42)
@@ -1210,11 +1359,15 @@ mod tests {
     fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool> {
       let queue = queue.to_string();
       Box::pin(async move {
+        if self.fail_next_enqueue.swap(false, Ordering::SeqCst) {
+          return Err("simulated FoundationDB enqueue failure".to_string());
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (queue, job.id);
+        let key = (queue.clone(), job.id);
         if state.jobs.contains_key(&key) {
           return Ok(false);
         }
+        let group_id = payload_group_id(&job.payload);
         state.jobs.insert(
           key,
           FakeJob {
@@ -1222,11 +1375,61 @@ mod tests {
             payload: job.payload,
             priority: job.priority,
             owner: job.owner,
+            group_id: group_id.clone(),
             returnvalue: None,
             failed_reason: None,
           },
         );
+        if let Some(gid) = group_id
+          && let Some(group) = state.groups.get_mut(&(queue, gid))
+          && group.status == "active"
+        {
+          group.remaining = group.remaining.saturating_add(1);
+          group.queued = group.queued.saturating_add(1);
+        }
         Ok(true)
+      })
+    }
+
+    fn enqueue_batch(&self, queue: &str, jobs: Vec<FdbEnqueueJob>) -> FdbFuture<'_, Vec<bool>> {
+      let queue = queue.to_string();
+      Box::pin(async move {
+        let count = jobs.len();
+        if self.fail_next_batch.swap(false, Ordering::SeqCst) {
+          return Err("simulated FoundationDB batch failure".to_string());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        let duplicate = jobs.iter().any(|job| {
+          !seen.insert(job.id.as_str()) || state.jobs.contains_key(&(queue.clone(), job.id.clone()))
+        });
+        if duplicate {
+          return Ok(vec![false; count]);
+        }
+        for job in jobs {
+          let key = (queue.clone(), job.id);
+          let group_id = payload_group_id(&job.payload);
+          state.jobs.insert(
+            key,
+            FakeJob {
+              status: FdbJobStatus::Queued,
+              payload: job.payload,
+              priority: job.priority,
+              owner: job.owner,
+              group_id: group_id.clone(),
+              returnvalue: None,
+              failed_reason: None,
+            },
+          );
+          if let Some(gid) = group_id
+            && let Some(group) = state.groups.get_mut(&(queue.clone(), gid))
+            && group.status == "active"
+          {
+            group.remaining = group.remaining.saturating_add(1);
+            group.queued = group.queued.saturating_add(1);
+          }
+        }
+        Ok(vec![true; count])
       })
     }
 
@@ -1267,13 +1470,22 @@ mod tests {
         let Some(key) = candidate else {
           return Ok(None);
         };
-        let job = state.jobs.get_mut(&key).ok_or("job vanished")?;
-        job.status = FdbJobStatus::Active;
+        let (id, payload, group_id) = {
+          let job = state.jobs.get_mut(&key).ok_or("job vanished")?;
+          job.status = FdbJobStatus::Active;
+          (key.1.clone(), job.payload.clone(), job.group_id.clone())
+        };
+        if let Some(gid) = group_id.as_deref()
+          && let Some(group) = state.groups.get_mut(&(queue, gid.to_string()))
+        {
+          group.queued = group.queued.saturating_sub(1);
+          group.active = group.active.saturating_add(1);
+        }
         Ok(Some(FdbClaimedJob {
-          id: key.1.clone(),
+          id,
           lease_expires_at_ms: 0,
-          payload: job.payload.clone(),
-          group_id: None,
+          payload,
+          group_id,
         }))
       })
     }
@@ -1288,8 +1500,26 @@ mod tests {
       Box::pin(async { Ok(None) })
     }
 
-    fn create_group(&self, _queue: &str, _id: &str, _owner: &str) -> FdbFuture<'_, bool> {
-      Box::pin(async { Ok(true) })
+    fn create_group(&self, queue: &str, id: &str, owner: &str) -> FdbFuture<'_, bool> {
+      let queue = queue.to_string();
+      let id = id.to_string();
+      let owner = owner.to_string();
+      Box::pin(async move {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+          .groups
+          .entry((queue, id))
+          .or_insert_with(|| FakeGroup {
+            owner,
+            status: "active",
+            remaining: 0,
+            queued: 0,
+            active: 0,
+            completed: 0,
+            failed: 0,
+          });
+        Ok(true)
+      })
     }
 
     fn renew(&self, _queue: &str, _id: &str, _token: &str, _ttl: Duration) -> FdbFuture<'_, bool> {
@@ -1298,12 +1528,57 @@ mod tests {
 
     fn finish(
       &self,
-      _queue: &str,
-      _id: &str,
+      queue: &str,
+      id: &str,
       _token: &str,
-      _outcome: FdbJobOutcome,
+      outcome: FdbJobOutcome,
     ) -> FdbFuture<'_, bool> {
-      Box::pin(async { Ok(false) })
+      let queue = queue.to_string();
+      let id = id.to_string();
+      Box::pin(async move {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (queue.clone(), id);
+        let Some(job) = state.jobs.get_mut(&key) else {
+          return Ok(false);
+        };
+        if job.status != FdbJobStatus::Active {
+          return Ok(false);
+        }
+        let group_id = job.group_id.clone();
+        let target = match outcome {
+          FdbJobOutcome::Completed(value) => {
+            job.status = FdbJobStatus::Completed;
+            job.returnvalue = value;
+            job.failed_reason = None;
+            FdbJobStatus::Completed
+          }
+          FdbJobOutcome::Failed(reason) => {
+            job.status = FdbJobStatus::Failed;
+            job.returnvalue = None;
+            job.failed_reason = Some(reason);
+            FdbJobStatus::Failed
+          }
+        };
+        if let Some(gid) = group_id
+          && let Some(group) = state.groups.get_mut(&(queue, gid))
+        {
+          group.active = group.active.saturating_sub(1);
+          match target {
+            FdbJobStatus::Completed => {
+              group.completed = group.completed.saturating_add(1);
+            }
+            FdbJobStatus::Failed => {
+              group.failed = group.failed.saturating_add(1);
+            }
+            _ => {}
+          }
+          group.remaining = group.remaining.saturating_sub(1);
+          if group.remaining == 0 && group.status == "active" {
+            group.status = "completed";
+          }
+        }
+        Ok(true)
+      })
     }
 
     fn requeue_expired(&self, _queue: &str, _id: &str, _expiry_ms: i64) -> FdbFuture<'_, bool> {
@@ -1447,6 +1722,415 @@ mod tests {
     assert_eq!(
       job.payload.get("sitemapUrl"),
       Some(&Value::String("https://example.com/sitemap.xml".into()))
+    );
+  }
+
+  fn batch_job(id: &str, url: &str, team: &str, crawl_id: Option<&str>) -> ScrapeJob {
+    ScrapeJob {
+      job_id: id.to_string(),
+      data: ScrapeJobData {
+        mode: JobMode::SingleUrls,
+        url: url.to_string(),
+        team_id: team.to_string(),
+        crawl_id: crawl_id.map(str::to_string),
+        priority: Some(20),
+        ..ScrapeJobData::default()
+      },
+      priority: Some(20),
+    }
+  }
+
+  #[tokio::test]
+  async fn fdb_batch_scrape_group_records_track_counters_and_completion() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    assert!(
+      queue
+        .ensure_fdb_group("batch-1", "team-fdb")
+        .await
+        .expect("ensure group")
+    );
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-1")
+      .expect("group record");
+    assert_eq!(group.owner, "team-fdb");
+    assert_eq!(group.status, "active");
+    assert_eq!(group.remaining, 0);
+
+    let ids = queue
+      .add_scrape_jobs(vec![
+        batch_job(
+          "batch-job-1",
+          "https://example.com/1",
+          "team-fdb",
+          Some("batch-1"),
+        ),
+        batch_job(
+          "batch-job-2",
+          "https://example.com/2",
+          "team-fdb",
+          Some("batch-1"),
+        ),
+      ])
+      .await
+      .expect("enqueue batch jobs");
+    assert_eq!(
+      ids,
+      vec!["batch-job-1".to_string(), "batch-job-2".to_string()]
+    );
+
+    // Re-ensuring keeps the persisted group and its counters.
+    assert!(
+      queue
+        .ensure_fdb_group("batch-1", "team-fdb")
+        .await
+        .expect("ensure again")
+    );
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-1")
+      .expect("group record");
+    assert_eq!((group.remaining, group.queued, group.active), (2, 2, 0));
+
+    let first = client
+      .claim_any(FDB_SCRAPE_QUEUE_NAME, "worker-1", Duration::from_secs(90))
+      .await
+      .expect("claim")
+      .expect("first batch job");
+    assert_eq!(first.group_id.as_deref(), Some("batch-1"));
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-1")
+      .expect("group record");
+    assert_eq!((group.queued, group.active, group.remaining), (1, 1, 2));
+    assert!(
+      client
+        .finish(
+          FDB_SCRAPE_QUEUE_NAME,
+          &first.id,
+          "worker-1",
+          FdbJobOutcome::Completed(Some(serde_json::json!({"ok": 1}))),
+        )
+        .await
+        .expect("finish first")
+    );
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-1")
+      .expect("group record");
+    assert_eq!(
+      (
+        group.queued,
+        group.active,
+        group.completed,
+        group.remaining,
+        group.status
+      ),
+      (1, 0, 1, 1, "active")
+    );
+
+    let second = client
+      .claim_any(FDB_SCRAPE_QUEUE_NAME, "worker-2", Duration::from_secs(90))
+      .await
+      .expect("claim")
+      .expect("second batch job");
+    assert!(
+      client
+        .finish(
+          FDB_SCRAPE_QUEUE_NAME,
+          &second.id,
+          "worker-2",
+          FdbJobOutcome::Completed(None),
+        )
+        .await
+        .expect("finish second")
+    );
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-1")
+      .expect("group record");
+    assert_eq!(
+      (
+        group.queued,
+        group.active,
+        group.completed,
+        group.failed,
+        group.remaining,
+        group.status
+      ),
+      (0, 0, 2, 0, 0, "completed")
+    );
+    // Terminal jobs reject a second finish.
+    assert!(
+      !client
+        .finish(
+          FDB_SCRAPE_QUEUE_NAME,
+          &second.id,
+          "worker-2",
+          FdbJobOutcome::Completed(None),
+        )
+        .await
+        .expect("second finish")
+    );
+  }
+
+  #[tokio::test]
+  async fn fdb_page_jobs_with_crawl_id_ensure_group_record() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    // Crawl/batch page jobs carry crawl_id; the queue ensures the group even
+    // when a caller did not call ensure_fdb_group first.
+    let ids = queue
+      .add_scrape_jobs(vec![batch_job(
+        "page-1",
+        "https://example.com/page",
+        "team-fdb",
+        Some("auto-group"),
+      )])
+      .await
+      .expect("enqueue page job");
+    assert_eq!(ids, vec!["page-1".to_string()]);
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "auto-group")
+      .expect("auto-created group");
+    assert_eq!(group.owner, "team-fdb");
+    assert_eq!(group.remaining, 1);
+    assert_eq!(group.queued, 1);
+  }
+
+  #[tokio::test]
+  async fn fdb_batch_enqueue_failure_is_all_or_nothing() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    queue
+      .ensure_fdb_group("batch-fail", "team-fdb")
+      .await
+      .expect("ensure group");
+
+    client.fail_next_batch.store(true, Ordering::SeqCst);
+    let result = queue
+      .add_scrape_jobs(vec![
+        batch_job(
+          "fail-1",
+          "https://example.com/fail-1",
+          "team-fdb",
+          Some("batch-fail"),
+        ),
+        batch_job(
+          "fail-2",
+          "https://example.com/fail-2",
+          "team-fdb",
+          Some("batch-fail"),
+        ),
+      ])
+      .await;
+    assert!(matches!(result, Err(QueueError::FoundationDb(_))));
+    assert_eq!(client.job_count(), 0);
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-fail")
+      .expect("group record");
+    assert_eq!((group.remaining, group.queued, group.active), (0, 0, 0));
+
+    // Retrying the same ids after the transient failure publishes both jobs.
+    let ids = queue
+      .add_scrape_jobs(vec![
+        batch_job(
+          "fail-1",
+          "https://example.com/fail-1",
+          "team-fdb",
+          Some("batch-fail"),
+        ),
+        batch_job(
+          "fail-2",
+          "https://example.com/fail-2",
+          "team-fdb",
+          Some("batch-fail"),
+        ),
+      ])
+      .await
+      .expect("retry batch");
+    assert_eq!(ids, vec!["fail-1".to_string(), "fail-2".to_string()]);
+    assert_eq!(client.job_count(), 2);
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-fail")
+      .expect("group record");
+    assert_eq!((group.remaining, group.queued), (2, 2));
+  }
+
+  #[tokio::test]
+  async fn fdb_batch_duplicate_ids_are_all_or_nothing() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    queue
+      .ensure_fdb_group("batch-dup", "team-fdb")
+      .await
+      .expect("ensure group");
+    let first = queue
+      .add_scrape_jobs(vec![batch_job(
+        "existing",
+        "https://example.com/existing",
+        "team-fdb",
+        Some("batch-dup"),
+      )])
+      .await
+      .expect("first enqueue");
+    assert_eq!(first, vec!["existing".to_string()]);
+
+    let result = queue
+      .add_scrape_jobs(vec![
+        batch_job(
+          "fresh",
+          "https://example.com/fresh",
+          "team-fdb",
+          Some("batch-dup"),
+        ),
+        batch_job(
+          "existing",
+          "https://example.com/existing",
+          "team-fdb",
+          Some("batch-dup"),
+        ),
+      ])
+      .await;
+    let error = result.expect_err("duplicate batch must fail");
+    assert!(
+      matches!(&error, QueueError::FoundationDb(message) if message.contains("already exists")),
+      "unexpected error: {error}"
+    );
+    assert!(
+      queue
+        .scrape_queue()
+        .get_job("fresh")
+        .await
+        .expect("read fresh")
+        .is_none()
+    );
+    assert_eq!(client.job_count(), 1);
+    let group = client
+      .group(FDB_SCRAPE_QUEUE_NAME, "batch-dup")
+      .expect("group record");
+    assert_eq!((group.remaining, group.queued), (1, 1));
+
+    // A duplicate within one batch is rejected before anything is stored.
+    let result = queue
+      .add_scrape_jobs(vec![
+        batch_job(
+          "same",
+          "https://example.com/a",
+          "team-fdb",
+          Some("batch-dup"),
+        ),
+        batch_job(
+          "same",
+          "https://example.com/b",
+          "team-fdb",
+          Some("batch-dup"),
+        ),
+      ])
+      .await;
+    assert!(result.is_err());
+    assert!(
+      queue
+        .scrape_queue()
+        .get_job("same")
+        .await
+        .expect("read same")
+        .is_none()
+    );
+    assert_eq!(client.job_count(), 1);
+
+    // Single enqueue keeps the duplicate contract.
+    let single = FdbEnqueueJob {
+      id: "single-dup".to_string(),
+      owner: Some("team-fdb".to_string()),
+      priority: 0,
+      zero_data_retention: false,
+      payload: serde_json::json!({"mode": "single_urls"}),
+    };
+    assert!(
+      client
+        .enqueue(FDB_SCRAPE_QUEUE_NAME, single.clone())
+        .await
+        .expect("insert single")
+    );
+    assert!(
+      !client
+        .enqueue(FDB_SCRAPE_QUEUE_NAME, single)
+        .await
+        .expect("duplicate single")
+    );
+  }
+
+  #[tokio::test]
+  async fn fdb_crawl_jobs_batch_creates_groups_and_is_all_or_nothing() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    let kickoff = |id: &str, crawl_id: &str| ScrapeJob {
+      job_id: id.to_string(),
+      data: ScrapeJobData {
+        mode: JobMode::Kickoff,
+        url: "https://example.com".to_string(),
+        team_id: "team-fdb".to_string(),
+        crawl_id: Some(crawl_id.to_string()),
+        ..ScrapeJobData::default()
+      },
+      priority: Some(10),
+    };
+
+    client.fail_next_batch.store(true, Ordering::SeqCst);
+    let result = queue
+      .add_crawl_jobs(vec![
+        kickoff("kick-1", "crawl-a"),
+        kickoff("kick-2", "crawl-b"),
+      ])
+      .await;
+    assert!(matches!(result, Err(QueueError::FoundationDb(_))));
+    assert_eq!(client.job_count(), 0);
+    for group_id in ["crawl-a", "crawl-b"] {
+      let group = client
+        .group(FDB_SCRAPE_QUEUE_NAME, group_id)
+        .expect("kickoff group");
+      assert_eq!((group.remaining, group.queued), (0, 0));
+    }
+
+    let ids = queue
+      .add_crawl_jobs(vec![
+        kickoff("kick-1", "crawl-a"),
+        kickoff("kick-2", "crawl-b"),
+      ])
+      .await
+      .expect("retry crawl batch");
+    assert_eq!(ids, vec!["kick-1".to_string(), "kick-2".to_string()]);
+    assert_eq!(client.job_count(), 2);
+    for group_id in ["crawl-a", "crawl-b"] {
+      let group = client
+        .group(FDB_SCRAPE_QUEUE_NAME, group_id)
+        .expect("kickoff group");
+      assert_eq!((group.remaining, group.queued), (1, 1));
+    }
+  }
+
+  #[tokio::test]
+  async fn fdb_single_enqueue_failure_leaves_nothing() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    let data = ScrapeJobData {
+      mode: JobMode::SingleUrls,
+      url: "https://example.com/single".to_string(),
+      team_id: "team-fdb".to_string(),
+      ..ScrapeJobData::default()
+    };
+    client.fail_next_enqueue.store(true, Ordering::SeqCst);
+    assert!(queue.add_scrape_job(data.clone(), None).await.is_err());
+    assert_eq!(client.job_count(), 0);
+    let id = queue
+      .add_scrape_job(data, None)
+      .await
+      .expect("single retry");
+    assert_eq!(client.job_count(), 1);
+    assert!(
+      queue
+        .scrape_queue()
+        .get_job(&id)
+        .await
+        .expect("job")
+        .is_some()
     );
   }
 }

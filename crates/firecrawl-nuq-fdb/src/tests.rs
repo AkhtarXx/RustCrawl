@@ -20,8 +20,8 @@ use crate::sweeper::{
 };
 use crate::tx::{Error, MockTx, TxContext};
 use firecrawl_queue::nuq_wire::{
-  COUNTABLE, Entry, GATED, GROUP_ACCOUNTED, GroupMeta, GroupStatus, JobMeta, JobStatus, Keyspace,
-  Location, Status, decode_i64, normalize_owner_id, time_bucket,
+  COUNTABLE, CRAWL_GATED, Entry, GATED, GROUP_ACCOUNTED, GroupMeta, GroupStatus, JobMeta,
+  JobStatus, KEY_GATED, Keyspace, Location, Status, decode_i64, normalize_owner_id, time_bucket,
 };
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
@@ -1244,5 +1244,173 @@ async fn promotion_helpers_direct() -> Result<(), Box<dyn std::error::Error>> {
   assert_eq!(ready_count(&tx, "finished3"), 1);
   let mut txc2 = TxContext::new();
   assert!(!try_complete_group(&tx, ctx, None, "ng", 4000, &mut txc2).await?);
+  Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_job_ids_reject_the_batch_before_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-dup");
+  config.has_groups = true;
+  config.finished_queue = Some("finished-dup".to_owned());
+  let tx = MockTx::new();
+  let ks = Keyspace("q-dup");
+  create_group_core(&tx, ks, "dg", "team", GroupOptions::default(), 1000).await?;
+  let data = json!({"mode": "single_urls", "url": "https://example.invalid"});
+  let added = enqueue(
+    &tx,
+    &config,
+    &[job("dup-1", Some("team"), Some("dg"), data.clone())],
+    &Gate::unlimited(),
+    1000,
+  )
+  .await?;
+  assert_eq!(added.len(), 1);
+  assert_eq!(group_counter(&tx, "q-dup", "dg", "rem"), 1);
+  assert_eq!(group_counter(&tx, "q-dup", "dg", "queued"), 1);
+  assert_eq!(ready_count(&tx, "q-dup"), 1);
+  let original_status = tx
+    .get_raw(&ks.job_status("dup-1"))
+    .ok_or("original status")?;
+  let original_meta = tx.get_raw(&ks.job_meta("dup-1")).ok_or("original meta")?;
+
+  // Existing id plus a fresh id: the whole batch is rejected and the fresh
+  // id is never written (no partial enqueue on the non-transactional double).
+  let duplicate = enqueue(
+    &tx,
+    &config,
+    &[
+      job("fresh", Some("team"), Some("dg"), data.clone()),
+      job(
+        "dup-1",
+        Some("team"),
+        Some("dg"),
+        json!({"mode": "single_urls", "url": "https://overwrite.invalid"}),
+      ),
+    ],
+    &Gate::unlimited(),
+    2000,
+  )
+  .await;
+  assert!(matches!(duplicate, Err(Error::DuplicateJob(id)) if id == "dup-1"));
+  assert!(tx.get_raw(&ks.job_meta("fresh")).is_none());
+  assert!(tx.get_raw(&ks.job_status("fresh")).is_none());
+  assert_eq!(tx.get_raw(&ks.job_status("dup-1")), Some(original_status));
+  assert_eq!(tx.get_raw(&ks.job_meta("dup-1")), Some(original_meta));
+  assert_eq!(group_counter(&tx, "q-dup", "dg", "rem"), 1);
+  assert_eq!(group_counter(&tx, "q-dup", "dg", "queued"), 1);
+  assert_eq!(ready_count(&tx, "q-dup"), 1);
+
+  // Duplicate ids inside one batch are rejected before any write too.
+  let intra = enqueue(
+    &tx,
+    &config,
+    &[
+      job("same", Some("team"), Some("dg"), data.clone()),
+      job("same", Some("team"), Some("dg"), data),
+    ],
+    &Gate::unlimited(),
+    3000,
+  )
+  .await;
+  assert!(matches!(intra, Err(Error::DuplicateJob(id)) if id == "same"));
+  assert!(tx.get_raw(&ks.job_meta("same")).is_none());
+  assert!(tx.get_raw(&ks.job_status("same")).is_none());
+  assert_eq!(group_counter(&tx, "q-dup", "dg", "rem"), 1);
+  assert_eq!(ready_count(&tx, "q-dup"), 1);
+  Ok(())
+}
+
+#[tokio::test]
+async fn unlimited_gate_keeps_group_accounting_and_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-unlimited");
+  config.has_groups = true;
+  config.finished_queue = Some("finished-unlimited".to_owned());
+  let tx = MockTx::new();
+  let ks = Keyspace("q-unlimited");
+  create_group_core(
+    &tx,
+    ks,
+    "ug",
+    "team",
+    GroupOptions {
+      ttl_ms: Some(10_000),
+      max_concurrency: Some(1.0),
+      delay_seconds: None,
+    },
+    1000,
+  )
+  .await?;
+  let data = json!({"mode": "single_urls"});
+  let added = enqueue(
+    &tx,
+    &config,
+    &[
+      job("u1", Some("team"), Some("ug"), data.clone()),
+      job("u2", Some("team"), Some("ug"), data.clone()),
+    ],
+    &Gate::unlimited(),
+    1000,
+  )
+  .await?;
+  assert_eq!(
+    added
+      .iter()
+      .map(|job| job.status.as_str())
+      .collect::<Vec<_>>(),
+    vec!["queued", "queued"]
+  );
+  // Unlimited admission bypasses team/key/crawl gates but still counts the
+  // jobs against the group and marks them countable.
+  let u1_meta = meta(&tx, "q-unlimited", "u1").ok_or("u1 meta")?;
+  assert_eq!(u1_meta.f & GATED, 0);
+  assert_eq!(u1_meta.f & CRAWL_GATED, 0);
+  assert_eq!(u1_meta.f & KEY_GATED, 0);
+  assert_eq!(u1_meta.f & GROUP_ACCOUNTED, GROUP_ACCOUNTED);
+  assert_eq!(u1_meta.f & COUNTABLE, COUNTABLE);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "rem"), 2);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "queued"), 2);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "cact"), 0);
+
+  let claimed = claim(&tx, &config, "u1", "w1", 1000).await?.ok_or("u1")?;
+  assert_eq!(claimed.id, "u1");
+  assert!(
+    finish_or_fail_core(
+      &tx,
+      &config,
+      "u1",
+      "w1",
+      OutcomeKind::Completed,
+      Some(&json!({"ok": true})),
+      None,
+      2000
+    )
+    .await?
+  );
+  let claimed = claim(&tx, &config, "u2", "w2", 2000).await?.ok_or("u2")?;
+  assert_eq!(claimed.id, "u2");
+  assert!(
+    finish_or_fail_core(
+      &tx,
+      &config,
+      "u2",
+      "w2",
+      OutcomeKind::Failed,
+      None,
+      Some("boom"),
+      3000
+    )
+    .await?
+  );
+  let group_meta = crate::groups::read_group_core(&tx, ks, "ug")
+    .await?
+    .ok_or("ug meta")?;
+  assert_eq!(group_meta.s, GroupStatus::Completed);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "rem"), 0);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "completed"), 1);
+  assert_eq!(group_counter(&tx, "q-unlimited", "ug", "failed"), 1);
+  assert_eq!(team_active(&tx, "q-unlimited", "team"), 0);
+  assert_eq!(ready_count(&tx, "finished-unlimited"), 1);
   Ok(())
 }

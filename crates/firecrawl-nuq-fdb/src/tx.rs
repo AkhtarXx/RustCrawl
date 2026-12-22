@@ -13,6 +13,8 @@ pub enum Error<E: std::error::Error + 'static> {
   Tx(#[source] E),
   #[error("invalid NuQ queue or job ID")]
   InvalidKey,
+  #[error("NuQ job id already exists in queue: {0}")]
+  DuplicateJob(String),
   #[error("incomplete NuQ job record")]
   IncompleteJob,
   #[error("invalid NuQ job record: {0}")]

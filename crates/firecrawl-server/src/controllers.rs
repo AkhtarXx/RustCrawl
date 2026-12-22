@@ -1857,6 +1857,15 @@ pub async fn batch_scrape_controller(
     .clone()
     .unwrap_or_else(|| Uuid::now_v7().to_string());
 
+  // A batch scrape has no kickoff job, so register the FoundationDB group
+  // record before persisting crawl state or publishing any page jobs, matching
+  // upstream `batch-scrape.ts`'s `crawlGroup.addGroup` call. Redis is a no-op.
+  state
+    .queue
+    .ensure_fdb_group(&id, TEAM_ID)
+    .await
+    .map_err(queue_error)?;
+
   let priority = if urls.len() > BATCH_LARGE_JOB_THRESHOLD {
     BATCH_LARGE_JOB_PRIORITY
   } else {

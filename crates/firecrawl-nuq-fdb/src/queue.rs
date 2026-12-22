@@ -406,6 +406,30 @@ pub async fn add_jobs_batch_core<T: Tx>(
   let ctx = config.ctx();
   let ks = ctx.ks;
   let mut txc = TxContext::new();
+
+  // Duplicate ids are rejected before any mutation so the whole batch is
+  // all-or-nothing (including on non-transactional test doubles): an existing
+  // id must never overwrite job records or double-count group counters.
+  let mut seen = std::collections::BTreeSet::new();
+  for job in batch {
+    if !seen.insert(job.input.id.as_str()) {
+      return Err(Error::DuplicateJob(job.input.id.clone()));
+    }
+    let meta = tx
+      .get(&ks.job_meta(&job.input.id), false)
+      .await
+      .map_err(Error::Tx)?;
+    let status = tx
+      .get(&ks.job_status(&job.input.id), false)
+      .await
+      .map_err(Error::Tx)?;
+    match (meta, status) {
+      (None, None) => {}
+      (Some(_), Some(_)) => return Err(Error::DuplicateJob(job.input.id.clone())),
+      _ => return Err(Error::IncompleteJob),
+    }
+  }
+
   let team_limit = gate.team_limit;
   let key_gate = if team_limit.is_some() {
     gate.key.as_ref()
@@ -1710,6 +1734,9 @@ mod native {
     match error {
       CoreError::InvalidKey => DbError::InvalidKey,
       CoreError::InvalidRecord(error) => DbError::InvalidRecord(error),
+      CoreError::DuplicateJob(id) => {
+        DbError::Transaction(custom_error(CoreError::<FdbError>::DuplicateJob(id)))
+      }
       CoreError::MixedOwners => {
         DbError::Transaction(custom_error(CoreError::<FdbError>::MixedOwners))
       }
@@ -1766,6 +1793,107 @@ mod native {
         out.append(&mut results);
       }
       Ok(out)
+    }
+
+    /// Enqueue a batch atomically for transaction-sized batches: every job is
+    /// written in one FDB transaction, so a duplicate, gate rejection or
+    /// transaction failure publishes none of them. Oversized batches split at
+    /// the same byte/job budgets as upstream; a later chunk failure compensates
+    /// already-published jobs through `remove_job` (best effort).
+    pub async fn add_jobs_atomic(
+      &self,
+      config: &QueueConfig,
+      jobs: &[NewJob],
+      gate: &Gate,
+    ) -> Result<Vec<EnqueuedJob>, DbError> {
+      if config.name.is_empty() || config.name.len() > 255 {
+        return Err(DbError::InvalidKey);
+      }
+      if jobs.is_empty() {
+        return Ok(Vec::new());
+      }
+      let key_id = if gate.team_limit.is_some() {
+        gate.key.as_ref().map(|k| k.id.as_str())
+      } else {
+        None
+      };
+      let now = unix_ms()?;
+      let (owner, prepared) = prepare_jobs(config, jobs, key_id, now).map_err(prep_error)?;
+      let batches = split_batches(prepared).map_err(prep_error)?;
+      if batches.len() <= 1 {
+        let batch = batches.into_iter().next().unwrap_or_default();
+        let config = config.clone();
+        let owner = owner.clone();
+        let gate = gate.clone();
+        let run = self.database.run(|tx, _| {
+          let config = config.clone();
+          let owner = owner.clone();
+          let gate = gate.clone();
+          let batch = batch.clone();
+          async move {
+            add_jobs_batch_core(&*tx, &config, &batch, owner.as_deref(), &gate, now)
+              .await
+              .map_err(map_core)
+          }
+        });
+        return tokio::time::timeout(self.deadline, run)
+          .await
+          .map_err(|_| DbError::Deadline)??;
+      }
+      let mut out = Vec::with_capacity(jobs.len());
+      for batch in batches {
+        let batch_config = config.clone();
+        let owner = owner.clone();
+        let gate = gate.clone();
+        let run = self.database.run(|tx, _| {
+          let batch_config = batch_config.clone();
+          let owner = owner.clone();
+          let gate = gate.clone();
+          let batch = batch.clone();
+          async move {
+            add_jobs_batch_core(&*tx, &batch_config, &batch, owner.as_deref(), &gate, now)
+              .await
+              .map_err(map_core)
+          }
+        });
+        let mut results = match tokio::time::timeout(self.deadline, run).await {
+          Ok(Ok(results)) => results,
+          Ok(Err(error)) => {
+            for enqueued in out.iter().rev() {
+              let _ = self.remove_job(config, &enqueued.id).await;
+            }
+            return Err(error.into());
+          }
+          Err(_) => {
+            for enqueued in out.iter().rev() {
+              let _ = self.remove_job(config, &enqueued.id).await;
+            }
+            return Err(DbError::Deadline);
+          }
+        };
+        out.append(&mut results);
+      }
+      Ok(out)
+    }
+
+    /// Enqueue one job only when its id is not already stored in the queue.
+    /// The duplicate check and the enqueue run in one transaction, so racing
+    /// producers cannot overwrite the stored job or double-count groups.
+    /// Returns `Ok(false)` when the id already exists.
+    pub async fn enqueue_job_if_absent(
+      &self,
+      config: &QueueConfig,
+      job: NewJob,
+      gate: &Gate,
+    ) -> Result<bool, DbError> {
+      match self
+        .add_jobs_atomic(config, std::slice::from_ref(&job), gate)
+        .await
+      {
+        Ok(jobs) => Ok(!jobs.is_empty()),
+        Err(error) if error.is_duplicate_job() => Ok(false),
+        Err(error) => Err(error),
+      }
     }
 
     pub async fn enqueue_job(

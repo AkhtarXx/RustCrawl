@@ -39,6 +39,11 @@ enum NativeRequest {
     job: NewJob,
     reply: oneshot::Sender<Result<bool, String>>,
   },
+  EnqueueBatch {
+    config: QueueConfig,
+    jobs: Vec<NewJob>,
+    reply: oneshot::Sender<Result<Vec<bool>, String>>,
+  },
   ReadJob {
     config: QueueConfig,
     id: String,
@@ -235,6 +240,23 @@ fn payload_group_id(payload: &serde_json::Value) -> Option<String> {
     .map(str::to_string)
 }
 
+fn new_job_from_enqueue(job: FdbEnqueueJob) -> NewJob {
+  let group_id = payload_group_id(&job.payload);
+  NewJob {
+    id: job.id,
+    data: job.payload,
+    options: JobOptions {
+      priority: Some(job.priority),
+      listenable: None,
+      owner_id: job.owner,
+      group_id,
+      bypass_gate: None,
+      times_out_at_ms: None,
+      zero_data_retention: Some(job.zero_data_retention),
+    },
+  }
+}
+
 async fn handle_request(client: &Client, options: FdbQueueOptions, request: NativeRequest) {
   match request {
     NativeRequest::Health { timeout, reply } => {
@@ -246,11 +268,30 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
       });
     }
     NativeRequest::Enqueue { config, job, reply } => {
+      // `FdbQueueClient::enqueue` returns `false` when the job id already
+      // exists; `enqueue_job_if_absent` checks and inserts in one transaction.
+      // Self-host admission is unlimited (no team/key/queue cap); the core
+      // transaction still rejects duplicate ids and updates group accounting.
       let result = client
-        .enqueue_job(&config, job, &Gate::unlimited())
+        .enqueue_job_if_absent(&config, job, &Gate::unlimited())
         .await
-        .map(|_| true)
         .map_err(map_error);
+      let _ = reply.send(result);
+    }
+    NativeRequest::EnqueueBatch {
+      config,
+      jobs,
+      reply,
+    } => {
+      let count = jobs.len();
+      let result = match client
+        .add_jobs_atomic(&config, &jobs, &Gate::unlimited())
+        .await
+      {
+        Ok(enqueued) => Ok(vec![true; enqueued.len()]),
+        Err(error) if error.is_duplicate_job() => Ok(vec![false; count]),
+        Err(error) => Err(map_error(error)),
+      };
       let _ = reply.send(result);
     }
     NativeRequest::ReadJob { config, id, reply } => {
@@ -495,25 +536,26 @@ impl FdbQueueClient for NativeFdbBackend {
 
   fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool> {
     let config = queue_config(queue, self.options);
-    let group_id = payload_group_id(&job.payload);
-    let new_job = NewJob {
-      id: job.id,
-      data: job.payload,
-      options: JobOptions {
-        priority: Some(job.priority),
-        listenable: None,
-        owner_id: job.owner,
-        group_id,
-        bypass_gate: None,
-        times_out_at_ms: None,
-        zero_data_retention: Some(job.zero_data_retention),
-      },
-    };
+    let new_job = new_job_from_enqueue(job);
     Box::pin(async move {
       self
         .request(|reply| NativeRequest::Enqueue {
           config,
           job: new_job,
+          reply,
+        })
+        .await
+    })
+  }
+
+  fn enqueue_batch(&self, queue: &str, jobs: Vec<FdbEnqueueJob>) -> FdbFuture<'_, Vec<bool>> {
+    let config = queue_config(queue, self.options);
+    let jobs: Vec<NewJob> = jobs.into_iter().map(new_job_from_enqueue).collect();
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::EnqueueBatch {
+          config,
+          jobs,
           reply,
         })
         .await
