@@ -99,8 +99,9 @@ impl Default for FdbRuntimeConfig {
 
 impl FdbRuntimeConfig {
   /// Reads `NUQ_FDB_READY_SHARDS`, `NUQ_FDB_TIME_BUCKETS`,
-  /// `NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS`/`NUQ_FDB_TIMEOUT_MS` and
-  /// `FDB_CLUSTER_FILE`.
+  /// `NUQ_FDB_TIMEOUT_MS` and `FDB_CLUSTER_FILE`. The diagnostic
+  /// `NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS` variable is read only by the
+  /// `firecrawl-nuq-fdb` executable.
   pub fn from_env() -> Self {
     let mut config = Self::default();
     config.queue.ready_shards = env_nonzero("NUQ_FDB_READY_SHARDS", DEFAULT_READY_SHARDS);

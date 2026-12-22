@@ -1,6 +1,6 @@
 # Configuration
 
-The workspace reads environment variables in [Config::from_env](../crates/firecrawl-types/src/config.rs). Compose supplies additional defaults through [docker-compose.yaml](../docker-compose.yaml).
+Core settings are read in [Config::from_env](../crates/firecrawl-types/src/config.rs). Feature modules (parse uploads, FoundationDB runtime, reconciler, LLM abstention/grounding and telemetry) read their own environment variables directly; the main ones are documented below. Compose supplies additional defaults through [docker-compose.yaml](../docker-compose.yaml).
 
 ## Build from source
 
@@ -21,13 +21,13 @@ Run `./target/release/firecrawl-api` and `./target/release/firecrawl-worker` in 
 | `PORT` | `3002` | Direct HTTP listen port. Compose publishes port 13092 on the host by default and uses 3002 internally. Existing .env files override the default. |
 | `HOST` | `localhost` (compose: `0.0.0.0`) | Bind address |
 | `API_PUBLISH_HOST` | `127.0.0.1` | Host interface for the API port published by Compose. Set an explicit address for clients on other machines. |
-| `REDIS_URL` | unset | Redis for BullMQ queues, crawl state |
+| `REDIS_URL` | unset | Redis for crawl state, team leases, upload quota and (unless FoundationDB NuQ is selected) BullMQ queues; still required when `NUQ_BACKEND=fdb` |
 | `REDIS_RATE_LIMIT_URL` | unset | Checked by the admin health route; nothing is rate limited, as in self-hosted upstream |
 | `PLAYWRIGHT_MICROSERVICE_URL` | unset | Browser service endpoint (compose: `http://playwright-service:3000/scrape`) |
 | `LOGGING_LEVEL` | unset | `NONE`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE` |
 | `ENV` | unset | Environment tag (compose sets `local`) |
 
-For a custom Rust browser service, set `RUSTCRAWL_BROWSER_EXTENSIONS=true` in the API and worker process environments to forward the extended selector, screenshot and viewport options. The bundled Compose endpoint enables these automatically. A third-party sidecar must support these fields. Set `JSON_GROUNDING_PROMPT=true` to opt into additional grounding instructions for JSON extraction. This applies to the whole process and requires a configured model. It does not guarantee factual output.
+For a custom Rust browser service, set `RUSTCRAWL_BROWSER_EXTENSIONS=true` in the API and worker process environments to forward the extended selector, screenshot and viewport options. The bundled Compose endpoint enables these automatically. A third-party sidecar must support these fields. Set `JSON_GROUNDING_PROMPT=true` to opt into additional grounding instructions for JSON extraction for every team, or scope it with `JSON_GROUNDING_PROMPT_TEAM_IDS` (comma-separated) and `JSON_GROUNDING_PROMPT_ROLLOUT_PERCENT` (stable team hash share, `0`–`100`). This applies to the whole process and requires a configured model. It does not guarantee factual output.
 
 ### Optional scrape behavior
 
@@ -40,7 +40,7 @@ For a custom Rust browser service, set `RUSTCRAWL_BROWSER_EXTENSIONS=true` in th
 | `dismissCookies` and `dismissPopups` | Remove matching modal elements on the transient page. No agreement or subscription is submitted. These heuristics can hide useful content. |
 | `timeoutBehavior` | The default is `fail`. With `return-partial`, a completed requested output can survive timeout of a secondary transformation. Inspect `metadata.partial` and `metadata.timedOutFormats`. A primary timeout can still fail the scrape. |
 
-Set `JSON_OPTIONAL_ABSTENTION_MODE=enforce` on both API and worker to let the model omit optional top-level string, integer and number fields. RustCrawl makes eligible fields nullable in the model request and strips only synthetic nulls from the result. Explicitly nullable fields and required fields remain untouched. The default is `off`. No shadow requests are sent.
+Set `JSON_OPTIONAL_ABSTENTION_MODE` on both API and worker to `off` (default), `shadow` or `enforce`. `enforce` lets the model omit optional top-level string, integer and number fields: RustCrawl makes eligible fields nullable in the model request and strips only synthetic nulls from the result, while explicitly nullable fields and required fields remain untouched. `shadow` leaves the served result untouched and, for eligible requests sampled at `JSON_OPTIONAL_ABSTENTION_SHADOW_SAMPLE_RATIO` (default `0.01`, clamped to `0`–`1`), runs a detached candidate call with the widened schema and logs shape-only telemetry. Eligibility is fail-closed and blocks zero-data-retention, Safe Mode/lockdown, restricted data policy and unresolved org/database-auth requests. `off` sends no shadow requests.
 
 The `date` filter for search includes both calendar bounds and excludes hits without a usable publication date. The endpoint may return an empty group when the configured provider supplies no dates. Live search providers can also time out.
 
@@ -49,7 +49,7 @@ The `date` filter for search includes both calendar bounds and excludes hits wit
 | Variable | Default | Purpose |
 | -------- | ------- | ------- |
 | `NUM_WORKERS_PER_QUEUE` | `8` | Jobs each worker process handles per queue |
-| `CRAWL_CONCURRENT_REQUESTS` | `10` | Sizes the browser service in compose |
+| `CRAWL_CONCURRENT_REQUESTS` | `10` | Sizes the Compose browser service's open pages (`MAX_CONCURRENT_PAGES`); workers use `NUM_WORKERS_PER_QUEUE` |
 | `MAX_CONCURRENT_JOBS` | `5` | Team-wide limit for queued scrape jobs across workers sharing Redis (`0` = unlimited) |
 | `BROWSER_POOL_SIZE` | `5` | Pages the built-in browser keeps open at once |
 | `API_LISTEN_BACKLOG` | `4096` | TCP listen backlog, subject to the OS limit |
@@ -58,9 +58,11 @@ The `date` filter for search includes both calendar bounds and excludes hits wit
 | `API_QUEUE_TIMEOUT_MS` | `5000` | Maximum API admission wait |
 | `BROWSER_MAX_QUEUED_PAGES` | `64` | Waiting page opens per browser process (`0` disables waiting) |
 | `BROWSER_QUEUE_TIMEOUT_MS` | `5000` | Maximum wait for a browser page slot, within the scrape's remaining browser budget |
-| `WORKER_PORT` | `3005` | Worker `/liveness` and `/metrics` port (not published) |
+| `WORKER_PORT` | `3005` | Worker HTTP port for `/health`, `/liveness` and `/metrics`, bound to `HOST` (not published) |
 
 When the API or browser waiting queue fills or an admission deadline expires, the caller receives HTTP 503 with `Retry-After`. Health and job-status routes bypass the scrape and search admission queue. The API admission wait precedes the request's scrape or search timeout.
+
+The worker and reconciler HTTP endpoints are unauthenticated and bind to `HOST` (default `localhost`); keep them on loopback or a private network.
 
 ### Feature backends
 
@@ -72,19 +74,19 @@ When the API or browser waiting queue fills or an admission deadline expires, th
 | `RUSTXNG_PROFILE` | compose: `standard` | RustXNG provider profile (`standard`, `clean`, `full`); read by Compose when starting the `rustxng` service |
 | `BULL_AUTH_KEY` / `BULL_AUTH_KEY_PREVIOUS` | unset | Enables key-protected admin routes |
 | `PROXY_SERVER` / `PROXY_USERNAME` / `PROXY_PASSWORD` | unset | Proxy for scraping, pages in the browser included (`http://` only) |
-| `FIRECRAWL_LOCAL_BROWSER` | unset | `auto` renders JS pages in the machine's own Chrome when no browser service is set |
+| `FIRECRAWL_LOCAL_BROWSER` | unset | `auto` or `always` enables the built-in Chrome engine when no browser service is configured |
 | `FIRECRAWL_CHROME_PATH` | found automatically | Chrome or Chromium to use |
 | `CHROME_NO_SANDBOX` | `false` (`true` in the browser image) | Runs Chrome without its sandbox; only for containers |
 | `BLOCK_MEDIA` | unset | Block media requests in playwright-service to save proxy bandwidth |
 | `WIKIPEDIA_ENTERPRISE_USERNAME` / `WIKIPEDIA_ENTERPRISE_PASSWORD` | unset | Scrapes Wikimedia sites through their Enterprise API (free account) |
 | `RESTRICTED_COUNTRIES` | unset | ISO codes whose callers may not send `headers` or `actions` |
 | `GEOIP_COUNTRY_DB` | unset (set in the image) | Country MMDB file `RESTRICTED_COUNTRIES` needs |
-| `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for the caller's address |
+| `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for `X-Forwarded-For` when resolving the caller's country; it does not gate `Host`/`X-Forwarded-Proto` use in `PARSE_UPLOAD_PUBLIC_BASE_URL` fallback |
 | `RUSTCRAWL_PDF_OUTPUT` | `markdown` | `source` uses source-order text for eligible text PDFs, up to 1,000 pages or the requested lower limit. Markdown preserves inferred headings and tables. OCR and fallback parsing use their own output. |
 | `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs and raster images, e.g. `eng+urd` |
 | `IMAGE_OCR_ENABLED` | `false` | Enable local OCR for supported raster-image scrape URLs and parse uploads. Requires Tesseract and the requested language packs. |
 | `FORCED_ENGINE_DOMAINS` | unset | JSON map of domains to the engine(s) that must scrape them |
-| `PARSE_UPLOAD_STORAGE_DRIVER` | unset | Storage driver for parse/file uploads (`local`) |
+| `PARSE_UPLOAD_STORAGE_DRIVER` | `local` | Parse upload storage driver: `local`, `s3`, or a host-registered driver name (see [Parse uploads](#parse-uploads)) |
 
 ### Webhooks, scrape tuning, testing, telemetry
 
@@ -105,9 +107,9 @@ file next to `docker-compose.yaml`.
 
 ## Health checks and worker replicas
 
-Use `GET /health/liveness` to check that the API can respond. `GET /health/readiness` sends a write to the queue's Redis with a one-second deadline. Readiness returns HTTP 503 when Redis is unreachable, read-only, or cannot write the `bull:firecrawl:readiness` key. The key expires after five seconds. A replicated deployment should point `REDIS_URL` at a stable endpoint that routes to the writable primary.
+Use `GET /health/liveness` to check that the API can respond. `GET /health/readiness` sends a write to the crawl-state Redis (`bull:firecrawl:readiness`, expiring after five seconds) with a one-second deadline. When the FoundationDB queue is selected (`NUQ_BACKEND=fdb` or a non-empty `FDB_CLUSTER_FILE`), readiness checks the FDB queue first (one-second deadline) and then the Redis crawl store. Readiness returns HTTP 503 with `{"status":"unready","dependency":"fdb"}` or `{"status":"unready","dependency":"redis"}` when the corresponding dependency fails; Redis is unready when unreachable, read-only, or unable to write the readiness key. A replicated deployment should point `REDIS_URL` at a stable endpoint that routes to the writable primary.
 
-Workers in one deployment should use the same Redis database and `MAX_CONCURRENT_JOBS` value. Every replica must run a release that uses Redis leases to participate in the same team limit. The limit applies to queued scrape jobs handled by those workers.
+Workers in one deployment should use the same Redis database and `MAX_CONCURRENT_JOBS` value. Every replica must run a release that uses Redis leases to participate in the same team limit. The limit applies to queued scrape jobs handled by those workers on either queue backend.
 
 ## Search with RustXNG
 
@@ -133,6 +135,21 @@ export SEARXNG_ENDPOINT=http://127.0.0.1:29483
 
 See [docs/RUSTXNG.md](RUSTXNG.md) for the integration contract, profiles, and verification commands.
 
+## Parse uploads
+
+`POST /v2/parse/upload-url` requires a shared signing secret and selects a
+storage driver:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PARSE_UPLOAD_REF_SECRET` | unset | HMAC-SHA256 secret for signed `uploadRef` values. `/v2/parse/upload-url` returns HTTP 503 with code `PARSE_UPLOAD_REF_SECRET_MISSING` when unset; upload-ref parses and direct uploads fail without it. Use the same value on every API replica. |
+| `PARSE_UPLOAD_PUBLIC_BASE_URL` | unset | Base URL for the `uploadUrl` returned by `/v2/parse/upload-url` when the `local` driver is selected (a trailing `/` is trimmed). When unset, the URL is built from `X-Forwarded-Proto` and `Host`, which are trusted regardless of `EXPRESS_TRUST_PROXY`. The `s3` driver returns its presigned endpoint URL instead. |
+| `PARSE_UPLOAD_STORAGE_DRIVER` | `local` | `local`, `s3`, or a host-registered external driver name (see below). |
+
+Staged uploads are limited to 50 MiB and upload references expire after ten
+minutes (both fixed constants). `PUT /v2/parse/upload/{uploadId}` verifies the
+signed reference, driver and team before reading the request body.
+
 ### External staged upload storage
 
 A Rust host embedding the server can register a trusted external driver through
@@ -145,19 +162,22 @@ The driver must enforce object expiry and make deletion idempotent. The API
 applies a ten-second deadline to each driver operation and retries transient
 object-store failures. The standalone API provides the `local` driver by
 default. Server startup rejects an explicitly selected driver if it has not
-been registered or if its configuration is incomplete.
+been registered or if its configuration is incomplete; for the built-in S3
+driver the startup error is the generic upload-storage error, and missing or
+invalid S3 variables are only logged at debug level.
 
-#### Built-in S3-compatible driver
+### Built-in S3-compatible driver
 
-`PARSE_UPLOAD_STORAGE_DRIVER=s3` enables presigned PUT staging (and optional
-direct API PUT proxying) against AWS S3, Cloudflare R2, MinIO or any
-S3-compatible endpoint using AWS Signature Version 4:
+`PARSE_UPLOAD_STORAGE_DRIVER=s3` enables presigned PUT staging (and direct API
+PUT proxying through `PUT /v2/parse/upload/{uploadId}`) against AWS S3,
+Cloudflare R2, MinIO or any S3-compatible endpoint using AWS Signature
+Version 4:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PARSE_UPLOAD_S3_BUCKET` | required | Bucket name (no `/` or whitespace) |
+| `PARSE_UPLOAD_S3_BUCKET` | required | Bucket name (rejects `/` and whitespace; other S3 charset rules are not enforced) |
 | `PARSE_UPLOAD_S3_REGION` | `us-east-1` | SigV4 region (`auto` for Cloudflare R2) |
-| `PARSE_UPLOAD_S3_ENDPOINT` | unset | Custom `http(s)` endpoint; enables path-style URLs (R2, MinIO, local mock) |
+| `PARSE_UPLOAD_S3_ENDPOINT` | unset | Custom `http(s)` endpoint; enables path-style URLs (R2, MinIO, local mock). Plain `http` is accepted for any host, so use `https` unless the endpoint is trusted. |
 | `PARSE_UPLOAD_S3_ACCESS_KEY_ID` | required | Access key id |
 | `PARSE_UPLOAD_S3_SECRET_ACCESS_KEY` | required | Secret access key (redacted in `Debug`) |
 | `PARSE_UPLOAD_S3_SESSION_TOKEN` | unset | Optional session token (query or signed headers) |
@@ -171,23 +191,51 @@ Cloudflare R2/AWS S3 verification requires credentials with bucket write
 access. Upstream's cloud-only GCS driver is not registered and is rejected at
 startup.
 
-### FoundationDB NuQ backend and diagnostics
+## FoundationDB NuQ backend and diagnostics
 
 The native Linux build (`fdb-native` feature on `firecrawl-worker` and
 `firecrawl-server`) can run the API and worker on the FoundationDB NuQ backend.
-Set `NUQ_BACKEND=fdb` (or a non-empty `FDB_CLUSTER_FILE`) to select it; Redis
-is still used for crawl state and, when no FDB backend is selected, for the
-default BullMQ queue. Selecting FDB without a native build fails startup
-explicitly instead of silently opening Redis. The runtime starts the `scrape`
-and `crawl_finished` queue instances, cached read-version health checks,
-upstream `nuq_fdb_*` metrics, a periodic sweeper and `/admin/ops/nuq-fdb-metrics`;
-`/health/readiness` checks FDB before Redis.
+Redis remains required for crawl state, team concurrency leases, the
+`crawl-job-done-repair` hash and upload quota even when FDB is selected; the
+FDB backend replaces only the queue transport. The reconciler binary always
+connects to Redis for crawl state and runs the FDB queue sweep only when FDB is
+selected.
 
-The separate `firecrawl-reconciler` binary drains the durable
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NUQ_BACKEND` | unset | Set to `fdb` (case-insensitive) to select the FoundationDB NuQ queue. Any other value keeps the Redis BullMQ queue unless `FDB_CLUSTER_FILE` is non-empty. |
+| `FDB_CLUSTER_FILE` | native default | Non-empty path selects the FDB backend even without `NUQ_BACKEND=fdb`. Also passed to the native client as the cluster file; when unset the FoundationDB client uses its default cluster file. |
+| `NUQ_FDB_READY_SHARDS` | `2048` | Ready-shard count (positive integer); must match the deployed queues. |
+| `NUQ_FDB_TIME_BUCKETS` | `16` | Time-bucket count (positive integer); must match the deployed queues. |
+| `NUQ_FDB_TIMEOUT_MS` | `2000` | FoundationDB operation timeout in milliseconds (positive integer); read by the API, worker and reconciler when they open the FDB backend. |
+| `NUQ_RECONCILER_INTERVAL_MS` | `60000` | `firecrawl-reconciler` loop interval in milliseconds (positive integer). |
+| `NUQ_RECONCILER_WORKER_PORT` | `3012` | `firecrawl-reconciler` HTTP port on `HOST` for unauthenticated `/health`, `/ready` and `/metrics`. |
+| `NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS` | `2000` | Deadline for the `firecrawl-nuq-fdb` diagnostic executable only; not read by the worker. |
+
+Invalid or non-positive values fall back to the default for `NUQ_FDB_*`
+(except the diagnostic variable), `NUQ_RECONCILER_INTERVAL_MS` and an invalid
+`NUQ_RECONCILER_WORKER_PORT`.
+
+Selecting FDB without a native build fails startup explicitly instead of
+silently opening Redis. The runtime starts the `scrape` and `crawl_finished`
+queue instances, cached read-version health checks (one-second timeout,
+five-second cache), `firecrawl_nuq_fdb_*` and `nuq_fdb_queue_*` metrics, a
+periodic sweeper, and the key-protected `/admin/ops/nuq-fdb-metrics` route;
+`/health/readiness` checks FDB before Redis. The FDB worker serves `/health`,
+`/liveness` and `/metrics` on `WORKER_PORT`, bound to `HOST`; its `/metrics`
+handler queries FDB on each request. Other FDB timings (90-second lease,
+15-second renew, one-second sweep, polling backoff and the five-minute maximum
+delay) are fixed constants.
+
+The separate `firecrawl-reconciler` binary (build it with
+`cargo build --release --locked --bin firecrawl-reconciler`) drains the durable
 `crawl-job-done-repair` hash, reconciles team leases and runs the FDB queue
 sweep. Its loop interval defaults to 60 seconds and its HTTP endpoints
-`/health`, `/ready` and `/metrics` listen on `NUQ_RECONCILER_WORKER_PORT`
-(default `3012`).
+`/health`, `/ready` and `/metrics` listen on `HOST` and
+`NUQ_RECONCILER_WORKER_PORT` (default `3012`); `/ready` checks the Redis crawl
+store and, when FDB is selected, FDB health, with a one-second deadline. A
+failure to bind the reconciler HTTP port is logged and the reconciliation loop
+still runs.
 
 The native diagnostic executable in `firecrawl-nuq-fdb` can check readiness,
 inspect a NuQ job snapshot, and exercise standalone and grouped enqueue, claim,
@@ -195,7 +243,7 @@ renew, finalize, external results, admission/promotion gates, slots, sweeper
 passes and group metadata/cancellation. The write commands change the selected
 database. Use the queue's configured shard and time bucket counts. The
 diagnostic deadline defaults to two seconds and can be set with
-`NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS`.
+`NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS` (invalid values abort startup).
 
 ```sh
 docker build --platform linux/amd64 -f crates/firecrawl-nuq-fdb/Dockerfile -t rustcrawl-nuq-diagnostics:local .
