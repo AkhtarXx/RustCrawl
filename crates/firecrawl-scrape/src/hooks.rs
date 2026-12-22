@@ -298,9 +298,20 @@ fn hooks_slot() -> &'static RwLock<Option<Arc<dyn ScrapeHooks>>> {
   HOOKS.get_or_init(|| RwLock::new(None))
 }
 
-/// Installs the process-wide hook implementation, replacing any previous one.
+/// Installs the process-wide hook implementation if none is installed yet.
+///
+/// Returns `Err(hooks)` when a hook set is already installed, matching the
+/// original one-shot `OnceLock` contract. Use [`replace`] (or [`clear`]
+/// followed by [`install`]) for explicit reconfiguration.
 pub fn install(hooks: Box<dyn ScrapeHooks>) -> Result<(), Box<dyn ScrapeHooks>> {
-  replace(Arc::from(hooks));
+  let mut slot = match hooks_slot().write() {
+    Ok(slot) => slot,
+    Err(poisoned) => poisoned.into_inner(),
+  };
+  if slot.is_some() {
+    return Err(hooks);
+  }
+  *slot = Some(Arc::from(hooks));
   Ok(())
 }
 
@@ -512,5 +523,32 @@ pub(crate) async fn before_clean(
       tracing::warn!("scrape pre-clean hook failed or timed out");
       None
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct NoopHooks;
+  impl ScrapeHooks for NoopHooks {}
+
+  #[test]
+  fn install_is_one_shot_and_replace_clear_reconfigure() {
+    clear();
+    assert!(install(Box::new(NoopHooks)).is_ok());
+    // A second install fails and keeps the first hook set installed.
+    assert!(install(Box::new(NoopHooks)).is_err());
+    assert!(get().is_some());
+
+    // `replace` swaps the installed set without erroring.
+    replace(Arc::new(NoopHooks));
+    assert!(get().is_some());
+
+    // `clear` removes it, after which `install` succeeds again.
+    clear();
+    assert!(get().is_none());
+    assert!(install(Box::new(NoopHooks)).is_ok());
+    clear();
   }
 }

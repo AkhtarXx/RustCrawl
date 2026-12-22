@@ -486,10 +486,13 @@ pub(crate) async fn enrich_images(options: EnrichImagesOptions<'_>) -> EnrichIma
 
   let mut fetched_files: Option<HashMap<String, FetchedImageFileBuffer>> = None;
   if can_host_files && let Some(uploader) = options.upload_file {
+    // Move each fetched buffer out of `kept` into the upload stream instead
+    // of cloning the image bytes, keeping peak memory at one copy. The
+    // buffers are not needed after upload: details only carry `fileUrl`.
     let pending: Vec<(usize, Option<FetchedImageFileBuffer>, String)> = kept
-      .iter()
+      .iter_mut()
       .enumerate()
-      .map(|(idx, item)| (idx, item.fetched_buffer.clone(), item.url.clone()))
+      .map(|(idx, item)| (idx, item.fetched_buffer.take(), item.url.clone()))
       .collect();
     let uploads: Vec<(usize, Option<String>)> =
       stream::iter(pending.into_iter().map(|(idx, buffer, url)| async move {
@@ -1244,6 +1247,157 @@ mod tests {
         .is_some_and(|warning| warning.contains(IMAGE_FILE_UNCONFIGURED_WARNING))
     );
     Ok(())
+  }
+
+  struct RecordingUploader {
+    records: Arc<Mutex<Vec<(String, Vec<u8>, String)>>>,
+  }
+
+  impl ImageFileUploader for RecordingUploader {
+    fn upload<'a>(
+      &'a self,
+      url: &'a str,
+      bytes: &'a [u8],
+      content_type: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+      let records = Arc::clone(&self.records);
+      let url = url.to_string();
+      let bytes = bytes.to_vec();
+      let content_type = content_type.to_string();
+      Box::pin(async move {
+        records
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .push((url, bytes, content_type));
+        Some("https://storage.example/uploaded".to_string())
+      })
+    }
+  }
+
+  #[tokio::test]
+  async fn uploader_receives_fetched_bytes_and_content_type() {
+    let logo = png(16, 12, |_, _| [20, 40, 60, 255]);
+    let data_uri = format!(
+      "data:image/png;base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&logo)
+    );
+    let html = format!(r#"<img src="{data_uri}" alt="Upload me" />"#);
+    let format = ImagesOptions {
+      detailed: None,
+      enrich: vec![Enrichment::Dimensions, Enrichment::File],
+      dedupe: None,
+    };
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let uploader = RecordingUploader {
+      records: Arc::clone(&records),
+    };
+    let cfg = config();
+    let res = enrich_images(EnrichImagesOptions {
+      html: &html,
+      base_url: "https://example.com/page",
+      format: &format,
+      zero_data_retention: false,
+      allow_network_fetch: true,
+      enable_file_buffering: false,
+      skip_tls_verification: false,
+      config: &cfg,
+      deadline: None,
+      max_fetched_images: None,
+      max_image_bytes: None,
+      upload_file: Some(&uploader),
+      branding: None,
+    })
+    .await;
+    let records = records.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(records.len(), 1);
+    let (url, bytes, content_type) = &records[0];
+    assert_eq!(url, &data_uri);
+    assert_eq!(bytes, &logo);
+    assert_eq!(content_type, "image/png");
+    assert_eq!(
+      res.image_details,
+      Some(vec![json!({
+        "url": data_uri,
+        "alt": "Upload me",
+        "width": 16,
+        "height": 12,
+        "fileUrl": "https://storage.example/uploaded"
+      })])
+    );
+  }
+
+  #[tokio::test]
+  async fn detailed_false_with_enrich_keeps_image_details() {
+    let logo = png(32, 24, |_, _| [100, 150, 200, 255]);
+    let data_uri = format!(
+      "data:image/png;base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&logo)
+    );
+    let options: ScrapeOptions = serde_json::from_value(json!({
+      "onlyMainContent": false,
+      "formats": [{"type": "images", "detailed": false, "enrich": ["dimensions"]}]
+    }))
+    .expect("options");
+    let meta = ScrapeMeta::new(
+      "test".to_string(),
+      "https://example.com/page".to_string(),
+      options,
+      InternalOptions::default(),
+    );
+    let document = Document {
+      raw_html: Some(format!(
+        r#"<html><body><img src="{data_uri}" alt="Sample" /></body></html>"#
+      )),
+      metadata: firecrawl_types::DocumentMetadata::from_engine(
+        "https://example.com/page",
+        "https://example.com/page",
+        200,
+      ),
+      ..Document::default()
+    };
+    let document = crate::transformers::execute_transformers(&meta, &config(), document)
+      .await
+      .expect("transformers");
+    assert_eq!(document.images, Some(vec![data_uri.clone()]));
+    assert_eq!(
+      document.image_details,
+      Some(vec![json!({
+        "url": data_uri,
+        "alt": "Sample",
+        "width": 32,
+        "height": 24
+      })])
+    );
+
+    // Plain `detailed: false` without enrich still drops imageDetails.
+    let plain_options: ScrapeOptions = serde_json::from_value(json!({
+      "onlyMainContent": false,
+      "formats": [{"type": "images", "detailed": false}]
+    }))
+    .expect("plain options");
+    let plain_meta = ScrapeMeta::new(
+      "test".to_string(),
+      "https://example.com/page".to_string(),
+      plain_options,
+      InternalOptions::default(),
+    );
+    let plain_document = Document {
+      raw_html: Some(format!(
+        r#"<html><body><img src="{data_uri}" alt="Sample" /></body></html>"#
+      )),
+      metadata: firecrawl_types::DocumentMetadata::from_engine(
+        "https://example.com/page",
+        "https://example.com/page",
+        200,
+      ),
+      ..Document::default()
+    };
+    let plain_document =
+      crate::transformers::execute_transformers(&plain_meta, &config(), plain_document)
+        .await
+        .expect("plain transformers");
+    assert_eq!(plain_document.images, Some(vec![data_uri]));
+    assert!(plain_document.image_details.is_none());
   }
 
   #[test]

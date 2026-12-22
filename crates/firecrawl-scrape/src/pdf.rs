@@ -44,6 +44,10 @@ const FALLBACK_STREAM_LIMIT: usize = 16 * 1024 * 1024;
 /// not run forever on a malformed page tree.
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The scrape pipeline's default request timeout, matching `lib.rs`'s
+/// `DEFAULT_SCRAPE_TIMEOUT`.
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 300_000;
+
 const PDF_MAGIC: &[u8] = b"%PDF";
 static NATIVE_PDF_SLOTS: Semaphore = Semaphore::const_new(4);
 static FALLBACK_PDF_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -344,7 +348,8 @@ pub(crate) async fn extract_pdf_path(
   }
   let scanned = matches!(pdf_kind.as_deref(), Some("Scanned" | "ImageBased"));
   if !scanned && !has_text(&markdown) {
-    match fallback_extract(path, max_pages, meta.options.timeout).await {
+    let budget = fallback_budget(meta.options.timeout, meta.started.elapsed());
+    match fallback_extract(path, max_pages, budget).await {
       Ok(fallback) => {
         // `pageCount.ts`: the fallback only lowers the native page count; a
         // failed native detection (0) stays 0, while a missing total count is
@@ -536,10 +541,13 @@ fn fallback_page_limit(total_pages: i32, max_pages: Option<u32>) -> i32 {
   total_pages.min(i32::try_from(max).unwrap_or(i32::MAX))
 }
 
-fn fallback_budget(timeout_ms: Option<u64>) -> Duration {
-  timeout_ms
-    .map(Duration::from_millis)
-    .map_or(FALLBACK_TIMEOUT, |timeout| timeout.min(FALLBACK_TIMEOUT))
+/// Remaining request time for the independent fallback, capped at the
+/// upstream 60-second worker timeout. Mirrors upstream passing
+/// `meta.abort?.scrapeTimeout()` (the remaining scrape budget) to
+/// `runPdfParseIsolated`.
+fn fallback_budget(timeout_ms: Option<u64>, elapsed: Duration) -> Duration {
+  let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS));
+  timeout.saturating_sub(elapsed).min(FALLBACK_TIMEOUT)
 }
 
 /// The PDF's `/Info /Title` string, decoded the way PDF text strings are.
@@ -649,32 +657,41 @@ async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<Fallbac
 
 /// Run the independent fallbacks when the native extractor failed or produced
 /// no text. The pure-Rust lopdf pass runs first (deterministic and available
-/// everywhere); Poppler runs when that fails or yields no text. Both are
-/// bounded by the request timeout, capped at the upstream 60-second worker
-/// timeout.
+/// everywhere); Poppler runs when that fails or yields no text. Both share
+/// `budget`, the remaining request budget capped at the upstream 60-second
+/// worker timeout, so a slow lopdf pass cannot hand Poppler a fresh timeout.
 async fn fallback_extract(
   path: &str,
   max_pages: Option<u32>,
-  timeout_ms: Option<u64>,
+  budget: Duration,
 ) -> Result<FallbackPdf, String> {
-  let budget = fallback_budget(timeout_ms);
+  if budget.is_zero() {
+    return Err("PDF fallback timed out".to_string());
+  }
+  let started = tokio::time::Instant::now();
   let lopdf_path = path.to_string();
   let fallback_permit = FALLBACK_PDF_SLOTS
     .acquire()
     .await
     .map_err(|error| format!("lopdf fallback unavailable: {error}"))?;
-  let lopdf_result = match tokio::time::timeout(
-    budget,
-    tokio::task::spawn_blocking(move || {
-      let _permit = fallback_permit;
-      lopdf_fallback(&lopdf_path, max_pages)
-    }),
-  )
-  .await
-  {
-    Ok(Ok(result)) => result,
-    Ok(Err(join_error)) => Err(format!("lopdf fallback task failed: {join_error}")),
-    Err(_) => Err("lopdf fallback timed out".to_string()),
+  let lopdf_budget = budget.saturating_sub(started.elapsed());
+  let lopdf_result = if lopdf_budget.is_zero() {
+    drop(fallback_permit);
+    Err("lopdf fallback timed out".to_string())
+  } else {
+    match tokio::time::timeout(
+      lopdf_budget,
+      tokio::task::spawn_blocking(move || {
+        let _permit = fallback_permit;
+        lopdf_fallback(&lopdf_path, max_pages)
+      }),
+    )
+    .await
+    {
+      Ok(Ok(result)) => result,
+      Ok(Err(join_error)) => Err(format!("lopdf fallback task failed: {join_error}")),
+      Err(_) => Err("lopdf fallback timed out".to_string()),
+    }
   };
   if let Ok(fallback) = &lopdf_result
     && !fallback.markdown.trim().is_empty()
@@ -682,10 +699,14 @@ async fn fallback_extract(
     return Ok(fallback.clone());
   }
 
-  let poppler_result = match tokio::time::timeout(budget, isolated_fallback(path, max_pages)).await
-  {
-    Ok(result) => result,
-    Err(_) => Err("Poppler fallback timed out".to_string()),
+  let poppler_budget = budget.saturating_sub(started.elapsed());
+  let poppler_result = if poppler_budget.is_zero() {
+    Err("Poppler fallback timed out".to_string())
+  } else {
+    match tokio::time::timeout(poppler_budget, isolated_fallback(path, max_pages)).await {
+      Ok(result) => result,
+      Err(_) => Err("Poppler fallback timed out".to_string()),
+    }
   };
   match (lopdf_result, poppler_result) {
     (Ok(lopdf), Ok(poppler)) if !poppler.markdown.trim().is_empty() => Ok(FallbackPdf {
@@ -1014,7 +1035,7 @@ mod tests {
     }
     let broken = temp_pdf("broken-xref.pdf", &damaged);
 
-    let fallback = fallback_extract(&broken.0, None, Some(5_000))
+    let fallback = fallback_extract(&broken.0, None, Duration::from_millis(5_000))
       .await
       .expect("independent fallback recovers the damaged-xref PDF");
     assert_eq!(fallback.total_pages, 1);
@@ -1046,10 +1067,15 @@ mod tests {
     let garbage = temp_pdf("garbage.pdf", b"%PDF-1.4\nthis is not a PDF body\n");
     assert!(firecrawl_core::parsers::pdf::process_pdf_file(&garbage.0, None).is_err());
     assert!(
-      fallback_extract(&garbage.0, None, Some(5_000))
+      fallback_extract(&garbage.0, None, Duration::from_millis(5_000))
         .await
         .is_err()
     );
+    // An exhausted request budget fails immediately without running a parser.
+    let expired = fallback_extract(&garbage.0, None, Duration::ZERO)
+      .await
+      .expect_err("zero fallback budget times out");
+    assert!(expired.contains("timed out"));
     // Auto extraction does not panic or invent text; it reports no pages.
     let (markdown, metadata, _) = extract_pdf_path(
       &test_meta(Default::default()),
@@ -1283,6 +1309,41 @@ mod tests {
   }
 
   // ---- PDFInsufficientTimeError ------------------------------------------
+
+  #[test]
+  fn fallback_budget_uses_remaining_request_time() {
+    // Remaining request budget, not the original timeout, bounds the
+    // fallback.
+    assert_eq!(
+      fallback_budget(Some(5_000), Duration::from_millis(2_000)),
+      Duration::from_millis(3_000)
+    );
+    // Exhausted or overrun request budgets collapse to zero.
+    assert_eq!(
+      fallback_budget(Some(5_000), Duration::from_millis(5_000)),
+      Duration::ZERO
+    );
+    assert_eq!(
+      fallback_budget(Some(5_000), Duration::from_millis(9_000)),
+      Duration::ZERO
+    );
+    // Long request timeouts still cap at the upstream 60-second worker
+    // timeout.
+    assert_eq!(
+      fallback_budget(Some(120_000), Duration::ZERO),
+      FALLBACK_TIMEOUT
+    );
+    // An unset timeout uses the pipeline's 5-minute default, minus elapsed.
+    assert_eq!(fallback_budget(None, Duration::ZERO), FALLBACK_TIMEOUT);
+    assert_eq!(
+      fallback_budget(None, Duration::from_millis(250_000)),
+      Duration::from_secs(50)
+    );
+    assert_eq!(
+      fallback_budget(None, Duration::from_millis(280_000)),
+      Duration::from_secs(20)
+    );
+  }
 
   #[test]
   fn insufficient_time_matches_the_original_budget() {
