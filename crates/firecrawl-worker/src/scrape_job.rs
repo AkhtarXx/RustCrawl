@@ -16,6 +16,7 @@ use firecrawl_scrape::internal::{InternalOptions, V1OriginalFormat};
 use firecrawl_scrape::meta::Engine;
 use firecrawl_telemetry::opentelemetry::KeyValue;
 use firecrawl_types::error::ScrapeFailure;
+use firecrawl_types::error_transport::TransportedFailure;
 use firecrawl_types::{Document, ScrapeOptions};
 
 use crate::WorkerError;
@@ -31,15 +32,15 @@ use crate::webhook::{WebhookEvent, WebhookPayload, spawn_webhook_event};
 pub(crate) fn serialize_failure(failure: &ScrapeFailure) -> String {
   let code = failure
     .code()
-    .map(|code| code.as_str().to_string())
-    .unwrap_or_else(|| "UNKNOWN_ERROR".to_string());
-  format!("{code}|{}", json!({ "message": failure.message() }))
+    .map(|code| code.as_str())
+    .unwrap_or("UNKNOWN_ERROR");
+  TransportedFailure::for_message(code, &failure.message()).serialize()
 }
 
 /// `serializeThrownError` for plain `Error` throws (e.g. "Crawl not found"):
 /// they cross the queue as `UNKNOWN_ERROR`.
 pub(crate) fn serialize_plain_error(message: &str) -> String {
-  format!("UNKNOWN_ERROR|{}", json!({ "message": message }))
+  TransportedFailure::for_message("UNKNOWN_ERROR", message).serialize()
 }
 
 /// Fails a job terminally: `Unrecoverable` skips BullMQ retries and its

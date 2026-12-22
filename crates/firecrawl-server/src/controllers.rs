@@ -1638,11 +1638,13 @@ pub async fn crawl_errors_controller(
 /// `deserializeTransportableError` from `lib/error-serde.ts`: a failure is
 /// stored as `CODE|{"message": …}`. Anything else is a plain message.
 fn deserialize_transportable(failed_reason: &str) -> (Option<String>, String) {
-  let parsed = failed_reason.split_once('|').and_then(|(code, payload)| {
-    let payload: Value = serde_json::from_str(payload).ok()?;
-    let message = payload.get("message")?.as_str()?;
-    Some((code.to_string(), message.to_string()))
-  });
+  let parsed =
+    firecrawl_types::error_transport::TransportedFailure::parse(failed_reason).and_then(|error| {
+      Some((
+        error.code,
+        error.payload.get("message")?.as_str()?.to_owned(),
+      ))
+    });
   match parsed {
     Some((code, message)) => (Some(code), message),
     None => (None, failed_reason.to_string()),

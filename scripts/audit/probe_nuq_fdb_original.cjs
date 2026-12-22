@@ -1,5 +1,6 @@
 // Runs inside the pinned Firecrawl image alongside the disposable FDB probe.
 const assert = require("node:assert/strict");
+const { getNuqFdbDatabase } = require("./dist/src/services/worker/nuq-fdb/client.js");
 const { TypedNuQFdbQueue } = require("./dist/src/services/worker/nuq-fdb/queue.js");
 const { NuqFdbGroupOps, NuQFdbJobGroup } = require("./dist/src/services/worker/nuq-fdb/groups.js");
 
@@ -45,6 +46,8 @@ async function run() {
   } else if (action === "read-cancelled-group") {
     const groups = new NuQFdbJobGroup(queue.ks, new NuqFdbGroupOps(queue.ks, null));
     assert.equal((await groups.getGroup("original-group"))?.status, "cancelled");
+    const marker = await getNuqFdbDatabase().doTn(tx => tx.get(queue.ks.taskGroupCancel("original-group")));
+    assert(Buffer.isBuffer(marker) && marker.length === 0);
     const active = await groups.getOngoingByOwner("test-owner");
     assert.deepEqual(active, []);
   } else {

@@ -9,6 +9,7 @@ pub mod agent_interop;
 pub mod config;
 pub mod document;
 pub mod error;
+pub mod error_transport;
 pub mod jsnum;
 pub mod net;
 pub mod options;
