@@ -130,6 +130,7 @@ async fn connect_queue_for(
     firecrawl_queue::queue::QueueBackendKind::Fdb => {
       let runtime = firecrawl_worker::FdbRuntimeConfig::from_env();
       let client = firecrawl_worker::fdb_runtime::open_native_backend(config, &runtime)
+        .await
         .map_err(|error| ServerError::Queue(error.to_string()))?;
       Ok(QueueService::connect_fdb(client, runtime.queue))
     }

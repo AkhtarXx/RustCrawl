@@ -1780,6 +1780,67 @@ mod native {
       out.pop().ok_or(DbError::InvalidKey)
     }
 
+    /// Enqueue one job only when its id is not already stored in the queue.
+    /// The existence check and the enqueue run in one transaction, so two
+    /// producers racing on the same id cannot both insert it. Returns
+    /// `Ok(false)` when the id already exists (the stored job is untouched).
+    pub async fn enqueue_job_if_absent(
+      &self,
+      config: &QueueConfig,
+      job: NewJob,
+      gate: &Gate,
+    ) -> Result<bool, DbError> {
+      if config.name.is_empty() || config.name.len() > 255 {
+        return Err(DbError::InvalidKey);
+      }
+      let key_id = if gate.team_limit.is_some() {
+        gate.key.as_ref().map(|k| k.id.as_str())
+      } else {
+        None
+      };
+      let now = unix_ms()?;
+      let id = job.id.clone();
+      let (owner, prepared) =
+        prepare_jobs(config, std::slice::from_ref(&job), key_id, now).map_err(prep_error)?;
+      let batches = split_batches(prepared).map_err(prep_error)?;
+      // A single job fits in one transaction-sized batch or is rejected by
+      // `split_batches` as `PayloadTooLarge`.
+      let Some(batch) = batches.into_iter().next() else {
+        return Ok(false);
+      };
+      let config = config.clone();
+      let owner = owner.clone();
+      let gate = gate.clone();
+      let run = self.database.run(|tx, _| {
+        let config = config.clone();
+        let owner = owner.clone();
+        let gate = gate.clone();
+        let batch = batch.clone();
+        let id = id.clone();
+        async move {
+          // A non-snapshot read adds a read conflict range on the status key,
+          // so a racing producer with the same id fails and retries into the
+          // duplicate branch instead of overwriting the stored job.
+          let ks = Keyspace(&config.name);
+          if Tx::get(&*tx, &ks.job_status(&id), false)
+            .await
+            .map_err(FdbBindingError::from)?
+            .is_some()
+          {
+            return Ok(None);
+          }
+          add_jobs_batch_core(&*tx, &config, &batch, owner.as_deref(), &gate, now)
+            .await
+            .map(Some)
+            .map_err(map_core)
+        }
+      });
+      let inserted = tokio::time::timeout(self.deadline, run)
+        .await
+        .map_err(|_| DbError::Deadline)??;
+      Ok(inserted.is_some())
+    }
+
     /// Claim the head of one specific ready shard. Dropped entries (tombstones
     /// or cancelled-group diversions) are retried a few times before returning.
     pub async fn claim_from_shard(

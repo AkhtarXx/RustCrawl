@@ -113,7 +113,9 @@ impl std::fmt::Debug for NativeFdbBackend {
 impl Drop for NativeFdbBackend {
   fn drop(&mut self) {
     // Dropping the last sender ends the request loop; the thread then drops
-    // the client before its network guard and exits.
+    // the client before its network guard and exits. Never block the caller
+    // (often a Tokio worker thread) on that shutdown: reap the thread from a
+    // helper thread when it has not finished immediately.
     self.sender.take();
     let handle = self
       .thread
@@ -121,7 +123,15 @@ impl Drop for NativeFdbBackend {
       .unwrap_or_else(|error| error.into_inner())
       .take();
     if let Some(handle) = handle {
-      let _ = handle.join();
+      if handle.is_finished() {
+        let _ = handle.join();
+      } else {
+        let _ = std::thread::Builder::new()
+          .name("nuq-fdb-client-reap".to_string())
+          .spawn(move || {
+            let _ = handle.join();
+          });
+      }
     }
   }
 }
@@ -246,10 +256,11 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
       });
     }
     NativeRequest::Enqueue { config, job, reply } => {
+      // `FdbQueueClient::enqueue` returns `false` when the job id already
+      // exists; `enqueue_job_if_absent` checks and inserts in one transaction.
       let result = client
-        .enqueue_job(&config, job, &Gate::unlimited())
+        .enqueue_job_if_absent(&config, job, &Gate::unlimited())
         .await
-        .map(|_| true)
         .map_err(map_error);
       let _ = reply.send(result);
     }
@@ -380,8 +391,9 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
 
 /// Boots the FoundationDB network and opens the native client on a dedicated
 /// client thread. The network guard lives on that thread and stops when the
-/// backend is dropped.
-pub fn open(
+/// backend is dropped. Startup waits asynchronously for the client thread so
+/// callers never block a Tokio worker thread.
+pub async fn open(
   _config: &Config,
   runtime: &FdbRuntimeConfig,
 ) -> Result<Arc<dyn FdbQueueClient>, WorkerError> {
@@ -393,7 +405,7 @@ pub fn open(
     .or_else(|| std::env::var("FDB_CLUSTER_FILE").ok())
     .filter(|value| !value.trim().is_empty());
   let (sender, mut receiver) = mpsc::unbounded_channel::<NativeRequest>();
-  let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+  let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
   let thread = std::thread::Builder::new()
     .name("nuq-fdb-client".to_string())
     .spawn(move || {
@@ -444,7 +456,7 @@ pub fn open(
     })
     .map_err(|error| WorkerError::Fdb(format!("failed to start FDB client thread: {error}")))?;
 
-  match ready_rx.recv() {
+  match ready_rx.await {
     Ok(Ok(())) => Ok(Arc::new(NativeFdbBackend {
       sender: Some(sender),
       thread: Mutex::new(Some(thread)),
@@ -453,11 +465,18 @@ pub fn open(
       sweeper_id: format!("rustcrawl-fdb-worker-{}", uuid::Uuid::new_v4()),
     })),
     Ok(Err(error)) => {
-      let _ = thread.join();
+      // The client thread has already sent its result and is returning.
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = thread.join();
+      })
+      .await;
       Err(WorkerError::Fdb(error))
     }
     Err(_) => {
-      let _ = thread.join();
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = thread.join();
+      })
+      .await;
       Err(WorkerError::Fdb(
         "FDB client thread stopped before opening the cluster".to_string(),
       ))

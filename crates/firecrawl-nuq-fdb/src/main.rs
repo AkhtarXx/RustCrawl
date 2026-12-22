@@ -314,6 +314,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await?;
       println!("{}", serde_json::to_string(&jobs)?);
     }
+    [command] if command == "enqueue-unique" => {
+      let input: AddJobsInput = read_json()?;
+      let config = input.queue.config()?;
+      let job = input.jobs.into_iter().next().ok_or("missing job")?;
+      let inserted = client
+        .enqueue_job_if_absent(&config, job, &input.gate.gate())
+        .await?;
+      println!("{}", serde_json::json!({ "inserted": inserted }));
+    }
     [command] if command == "claim-job" => {
       let input: ClaimJobInput = read_json()?;
       let config = input.queue.config()?;
@@ -464,6 +473,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         concat!(
           "usage: firecrawl-nuq-fdb health | health-check TIMEOUT_MS | ",
           "inspect-job QUEUE ID | get-job QUEUE ID | ",
+          "enqueue-unique (queue, gate and one job JSON on stdin) | ",
           "renew-lease QUEUE ID TIME_BUCKETS TTL_MS (token on stdin) | ",
           "requeue-expired-standalone QUEUE ID TIME_BUCKETS EXPIRY_MS READY_SHARDS | ",
           "claim-standalone QUEUE SHARD READY_SHARDS TIME_BUCKETS TTL_MS (fresh token on stdin) | ",
