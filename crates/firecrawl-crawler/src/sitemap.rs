@@ -79,7 +79,8 @@ async fn fetch_bounded_bytes(
   max_size: usize,
 ) -> Result<Vec<u8>, String> {
   let response = client
-    .get(url)?
+    .get(url)
+    .await?
     .timeout(timeout)
     .send()
     .await
@@ -129,6 +130,7 @@ async fn fetch_sitemap_xml(
 
   let response = client
     .get(sitemap_url)
+    .await
     .map_err(|error| ScrapeFailure::Sitemap {
       message: format!("{FETCH_FAILED}{error}"),
     })?

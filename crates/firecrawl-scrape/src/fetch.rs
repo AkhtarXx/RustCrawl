@@ -428,6 +428,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
   let mut request = meta
     .http_client()
     .get(url)
+    .await
     .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   for (name, value) in meta.options.headers.iter().flatten() {
     request = request.header(name, value);

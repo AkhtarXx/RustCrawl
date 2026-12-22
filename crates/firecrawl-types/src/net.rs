@@ -4,8 +4,10 @@
 //! from `apps/local/src/guard.rs`.
 //!
 //! [`GuardedClient`] checks a URL before dispatch (the only place an IP
-//! literal is seen), on every redirect hop, and at DNS resolution, so a
-//! hostname cannot point at a private address.
+//! literal is seen), on every redirect hop, at DNS resolution, and by a local
+//! hostname preflight before a request is handed to a proxy, so a hostname
+//! cannot point at a private or metadata address. The configured proxy itself
+//! remains trusted to connect to the validated target; see [`GuardedClient`].
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -168,22 +170,39 @@ pub fn check_url_target(url: &Url, allow_local: bool) -> Result<(), String> {
 }
 
 /// The resolved-address half of the guard: a hostname that resolves, or fails
-/// to resolve, to anything but public unicast is refused.
+/// to resolve, to anything but allowed unicast is refused. `allow_local`
+/// widens the policy to private and loopback addresses, never to link-local
+/// or cloud metadata addresses.
 pub async fn check_host_resolution(host: &str, allow_local: bool) -> Result<(), String> {
-  if allow_local {
-    return Ok(());
+  check_host_resolution_with(host, allow_local, &SystemDnsLookup).await
+}
+
+async fn check_host_resolution_with(
+  host: &str,
+  allow_local: bool,
+  lookup: &dyn DnsLookup,
+) -> Result<(), String> {
+  resolve_with_lookup(host, allow_local, lookup)
+    .await
+    .map(|_| ())
+}
+
+async fn check_target_with(
+  url: &Url,
+  allow_local: bool,
+  lookup: &dyn DnsLookup,
+) -> Result<(), String> {
+  check_url_target(url, allow_local)?;
+  match url.host() {
+    Some(Host::Domain(host)) => check_host_resolution_with(host, allow_local, lookup).await,
+    _ => Ok(()),
   }
-  resolve_allowed(host, allow_local).await.map(|_| ())
 }
 
 /// [`check_url_target`] plus [`check_host_resolution`]: everything that can be
 /// said about a target before connecting to it.
 pub async fn check_target(url: &Url, allow_local: bool) -> Result<(), String> {
-  check_url_target(url, allow_local)?;
-  match url.host() {
-    Some(Host::Domain(host)) => check_host_resolution(host, allow_local).await,
-    _ => Ok(()),
-  }
+  check_target_with(url, allow_local, &SystemDnsLookup).await
 }
 
 /// A DNS answer with the lifetime its source gave it. `cacheable-lookup`
@@ -239,7 +258,15 @@ impl DnsLookup for SystemDnsLookup {
 
 /// The addresses of `host` (port 0), refused when any of them is off limits.
 pub async fn resolve_allowed(host: &str, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
-  let resolution = SystemDnsLookup.lookup(host).await?;
+  resolve_with_lookup(host, allow_local, &SystemDnsLookup).await
+}
+
+async fn resolve_with_lookup(
+  host: &str,
+  allow_local: bool,
+  lookup: &dyn DnsLookup,
+) -> Result<Vec<SocketAddr>, String> {
+  let resolution = lookup.lookup(host).await?;
   guard_addresses(&resolution.addresses, allow_local)
 }
 
@@ -360,6 +387,7 @@ pub fn shared_dns_cache() -> Arc<SharedDnsCache> {
 
 /// The resolver reqwest asks for every connection: guarded, TTL-cached, and
 /// shared across clients with the same local-target policy.
+#[derive(Clone)]
 pub struct GuardedResolver {
   allow_local: bool,
   cache: Arc<SharedDnsCache>,
@@ -410,11 +438,22 @@ impl Resolve for GuardedResolver {
 }
 
 /// An HTTP client for caller-supplied URLs. Every request is checked before
-/// dispatch, and redirects and DNS answers are checked inside the client.
+/// dispatch (including a local DNS resolution of the target hostname), and
+/// redirects and DNS answers are checked inside the client.
+///
+/// When `PROXY_SERVER` is configured, reqwest hands the request to the proxy,
+/// which resolves the destination itself. The target hostname is still
+/// resolved and validated locally before dispatch, but the connection is then
+/// made by the proxy: pinning the connection to the validated address is not
+/// possible through an HTTP proxy, so the configured proxy is trusted to
+/// connect to that validated target (and enforce its own egress policy). A
+/// DNS answer that changes between our preflight and the proxy's lookup is
+/// inside that trusted-proxy boundary.
 #[derive(Debug, Clone)]
 pub struct GuardedClient {
-  client: reqwest::Client,
+  client: Option<reqwest::Client>,
   allow_local: bool,
+  resolver: GuardedResolver,
 }
 
 impl GuardedClient {
@@ -427,7 +466,27 @@ impl GuardedClient {
     skip_tls_verification: bool,
     configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
   ) -> Self {
-    let allow_local = config.allow_local_webhooks;
+    let resolver = GuardedResolver::shared(config.allow_local_webhooks);
+    Self::with_resolver(
+      config,
+      max_redirects,
+      skip_tls_verification,
+      resolver,
+      configure,
+    )
+  }
+
+  /// Like [`GuardedClient::new`], with an explicit guarded resolver. Tests use
+  /// this to inject controlled DNS answers; production callers normally use
+  /// [`GuardedClient::new`].
+  pub fn with_resolver(
+    config: &Config,
+    max_redirects: usize,
+    skip_tls_verification: bool,
+    resolver: GuardedResolver,
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+  ) -> Self {
+    let allow_local = resolver.allow_local;
     let builder =
       reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
@@ -439,40 +498,63 @@ impl GuardedClient {
         }
       }));
     let builder = match proxy_from_config(config) {
-      // The proxy resolves the destination, and its own address is commonly
-      // private, so the resolver guard would only break it.
+      // With a proxy reqwest sends the host name to the proxy instead of
+      // resolving it locally, so a resolver hook would only see the proxy's
+      // own host (which is commonly private). Every request is preflighted
+      // through `resolver` in `request` below instead.
       Some(proxy) => builder.proxy(proxy),
-      None => builder.dns_resolver(GuardedResolver::shared(allow_local)),
+      None => builder.dns_resolver(resolver.clone()),
     };
     let builder = match shared_tls() {
       Some(tls) if !skip_tls_verification => builder.tls_backend_preconfigured(tls),
       _ => builder.danger_accept_invalid_certs(skip_tls_verification),
     };
-    let client = configure(builder).build().unwrap_or_else(|error| {
-      tracing::error!(%error, "Failed to build the guarded HTTP client");
-      unreachable_client()
-    });
+    let client = match configure(builder).build() {
+      Ok(client) => Some(client),
+      Err(error) => {
+        tracing::error!(%error, "Failed to build the guarded HTTP client");
+        unreachable_client()
+      }
+    };
     Self {
       client,
       allow_local,
+      resolver,
     }
   }
 
   /// Starts a GET, or says why the target is refused.
-  pub fn get(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
-    self.request(reqwest::Method::GET, url)
+  pub async fn get(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
+    self.request(reqwest::Method::GET, url).await
   }
 
-  /// Starts a request, or says why the target is refused.
-  pub fn request(
+  /// Starts a request, or says why the target is refused. Hostnames are
+  /// resolved and validated locally before the request is handed to reqwest,
+  /// including when a proxy will make the connection.
+  pub async fn request(
     &self,
     method: reqwest::Method,
     url: &str,
   ) -> Result<reqwest::RequestBuilder, String> {
-    let refused = |reason: String| format!("{INSECURE_CONNECTION} {reason}");
     let parsed = Url::parse(url).map_err(|error| refused(error.to_string()))?;
     check_url_target(&parsed, self.allow_local).map_err(refused)?;
-    Ok(self.client.request(method, parsed))
+    if let Some(Host::Domain(host)) = parsed.host() {
+      self.resolver.resolve_guarded(host).await.map_err(refused)?;
+    }
+    let Some(client) = self.client.as_ref() else {
+      return Err(refused(
+        "the guarded HTTP client is unavailable".to_string(),
+      ));
+    };
+    Ok(client.request(method, parsed))
+  }
+}
+
+fn refused(reason: String) -> String {
+  if reason.starts_with(INSECURE_CONNECTION) {
+    reason
+  } else {
+    format!("{INSECURE_CONNECTION} {reason}")
   }
 }
 
@@ -503,13 +585,16 @@ fn shared_tls() -> Option<rustls::ClientConfig> {
 }
 
 /// Stands in when the guarded client cannot be built: everything goes to the
-/// discard port, so a build failure never yields an unguarded client.
-fn unreachable_client() -> reqwest::Client {
-  let mut builder = reqwest::Client::builder();
-  if let Ok(proxy) = reqwest::Proxy::all("http://127.0.0.1:9") {
-    builder = builder.proxy(proxy);
+/// discard port, so a build failure never yields an unguarded client. Returns
+/// `None` when even that client cannot be built; callers then refuse requests
+/// instead of panicking.
+fn unreachable_client() -> Option<reqwest::Client> {
+  let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+  match reqwest::Proxy::all("http://127.0.0.1:9") {
+    Ok(proxy) => builder = builder.proxy(proxy),
+    Err(_) => return None,
   }
-  builder.build().unwrap_or_default()
+  builder.build().ok()
 }
 
 /// `PROXY_SERVER` / `PROXY_USERNAME` / `PROXY_PASSWORD`, like
@@ -776,18 +861,20 @@ mod tests {
     assert_eq!(redact_url("not a url secret"), "<invalid url>");
   }
 
-  #[test]
-  fn guarded_client_refuses_private_targets_before_dispatch() {
+  #[tokio::test]
+  async fn guarded_client_refuses_private_targets_before_dispatch() {
     let mut config = Config::from_env();
     config.allow_local_webhooks = false;
+    config.proxy_server = None;
     let client = GuardedClient::new(&config, 20, false, |builder| builder);
-    assert!(client.get("http://127.0.0.1:8080/").is_err());
+    assert!(client.get("http://127.0.0.1:8080/").await.is_err());
     assert!(
       client
         .get("http://169.254.169.254/latest/meta-data/")
+        .await
         .is_err()
     );
-    assert!(client.get("https://example.com/").is_ok());
+    assert!(client.get("http://93.184.216.34/").await.is_ok());
   }
 
   #[tokio::test]
@@ -795,5 +882,154 @@ mod tests {
     let refused = resolve_allowed("localhost", false).await;
     assert!(refused.is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)));
     assert!(resolve_allowed("localhost", true).await.is_ok());
+  }
+
+  #[tokio::test]
+  async fn allow_local_still_refuses_hostnames_resolving_to_metadata() {
+    let lookup = ControlledDns::new(vec![
+      answer([169, 254, 169, 254], 0),
+      answer([100, 100, 100, 200], 0),
+      answer([127, 0, 0, 1], 0),
+      answer([169, 254, 169, 254], 0),
+    ]);
+    for host in ["metadata.example", "alibaba-metadata.example"] {
+      let refused = check_host_resolution_with(host, true, &lookup).await;
+      assert!(
+        refused
+          .as_ref()
+          .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+        "allow_local must not admit always-blocked answers for {host}: {refused:?}"
+      );
+    }
+    assert!(
+      check_host_resolution_with("loopback.example", true, &lookup)
+        .await
+        .is_ok()
+    );
+    let refused_target = check_target_with(
+      &target("http://metadata.example/latest/meta-data/"),
+      true,
+      &lookup,
+    )
+    .await;
+    assert!(
+      refused_target
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "check_target must resolve names even with allow_local: {refused_target:?}"
+    );
+
+    let lookup = ControlledDns::new(vec![answer([127, 0, 0, 1], 0)]);
+    let refused = check_host_resolution_with("loopback.example", false, &lookup).await;
+    assert!(refused.is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)));
+  }
+
+  fn proxied_config(allow_local: bool) -> Config {
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = allow_local;
+    config.proxy_server = Some("http://127.0.0.1:9".to_string());
+    config.proxy_username = None;
+    config.proxy_password = None;
+    config
+  }
+
+  #[tokio::test]
+  async fn proxied_client_preflights_hostnames_before_dispatch() {
+    let config = proxied_config(false);
+    let lookup = Arc::new(ControlledDns::new(vec![
+      answer([127, 0, 0, 1], 0),
+      answer([169, 254, 169, 254], 0),
+      answer([93, 184, 216, 34], 0),
+    ]));
+    let resolver = GuardedResolver::new(false, Arc::new(SharedDnsCache::new()), lookup.clone());
+    let client = GuardedClient::with_resolver(&config, 20, false, resolver, |builder| builder);
+
+    let loopback = client.get("http://loopback.example/").await;
+    assert!(
+      loopback
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "hostname resolving to loopback must be refused with a proxy: {:?}",
+      loopback.err()
+    );
+    assert!(client.get("http://metadata.example/latest").await.is_err());
+    assert!(client.get("http://public.example/").await.is_ok());
+    assert_eq!(lookup.calls(), 3);
+  }
+
+  #[tokio::test]
+  async fn proxied_client_with_allow_local_still_refuses_metadata_hostnames() {
+    let config = proxied_config(true);
+    let lookup = Arc::new(ControlledDns::new(vec![
+      answer([169, 254, 169, 254], 0),
+      answer([100, 100, 100, 200], 0),
+      answer([127, 0, 0, 1], 0),
+    ]));
+    let resolver = GuardedResolver::new(true, Arc::new(SharedDnsCache::new()), lookup.clone());
+    let client = GuardedClient::with_resolver(&config, 20, false, resolver, |builder| builder);
+
+    for host in ["metadata.example", "alibaba-metadata.example"] {
+      let refused = client.get(&format!("http://{host}/")).await;
+      assert!(
+        refused
+          .as_ref()
+          .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+        "{host} must stay blocked even with allow_local and a proxy: {:?}",
+        refused.err()
+      );
+    }
+    assert!(client.get("http://loopback.example/").await.is_ok());
+    assert_eq!(lookup.calls(), 3);
+  }
+
+  #[tokio::test]
+  async fn direct_client_preflights_hostnames_with_guarded_resolver() {
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = false;
+    config.proxy_server = None;
+    let lookup = Arc::new(ControlledDns::new(vec![
+      answer([169, 254, 169, 254], 0),
+      answer([93, 184, 216, 34], 0),
+    ]));
+    let resolver = GuardedResolver::new(false, Arc::new(SharedDnsCache::new()), lookup);
+    let client = GuardedClient::with_resolver(&config, 20, false, resolver, |builder| builder);
+    assert!(client.get("http://metadata.example/").await.is_err());
+    assert!(client.get("http://public.example/").await.is_ok());
+  }
+
+  #[tokio::test]
+  async fn unavailable_client_refuses_instead_of_panicking() {
+    let resolver = GuardedResolver::new(
+      false,
+      Arc::new(SharedDnsCache::new()),
+      Arc::new(ControlledDns::new(vec![answer([93, 184, 216, 34], 0)])),
+    );
+    let client = GuardedClient {
+      client: None,
+      allow_local: false,
+      resolver,
+    };
+    let refused = client.get("http://public.example/").await;
+    assert!(
+      refused
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "an unavailable guarded client must refuse requests: {:?}",
+      refused.err()
+    );
+  }
+
+  #[tokio::test]
+  async fn discard_client_falls_back_without_panicking() {
+    let client = unreachable_client().expect("the discard client should build");
+    let failed = client
+      .get("http://example.com/")
+      .timeout(Duration::from_secs(2))
+      .send()
+      .await;
+    assert!(
+      failed.is_err(),
+      "the discard client must not reach the network: {failed:?}"
+    );
   }
 }

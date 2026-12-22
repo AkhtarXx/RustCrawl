@@ -184,6 +184,7 @@ async fn fetch_image_bytes(
   }
   let mut request = client
     .get(url)
+    .await
     .ok()?
     .timeout(effective_timeout)
     .header("Accept", "image/*,*/*;q=0.8")

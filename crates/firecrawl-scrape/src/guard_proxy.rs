@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use firecrawl_types::Config;
-use firecrawl_types::net::{check_ip, check_url_target, resolve_allowed};
+use firecrawl_types::net::{GuardedResolver, check_ip, check_url_target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
@@ -30,11 +30,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPSTREAM_HEADER: usize = 16 * 1024;
 
 /// What Chrome may connect to, and how.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProxyRules {
   allow_local: bool,
   upstream: Option<Upstream>,
   blocked_hosts: &'static [&'static str],
+  resolver: GuardedResolver,
+}
+
+// Equality drives browser reuse, so it compares the policy switches rather
+// than the resolver handle.
+impl PartialEq for ProxyRules {
+  fn eq(&self, other: &Self) -> bool {
+    self.allow_local == other.allow_local
+      && self.upstream == other.upstream
+      && self.blocked_hosts == other.blocked_hosts
+  }
 }
 
 /// The deployment's `PROXY_SERVER`.
@@ -63,6 +74,7 @@ impl ProxyRules {
       allow_local: config.allow_local_webhooks,
       upstream: Upstream::from_config(config)?,
       blocked_hosts,
+      resolver: GuardedResolver::shared(config.allow_local_webhooks),
     })
   }
 }
@@ -204,16 +216,38 @@ async fn allowed_targets(
   let url =
     Url::parse(&format!("http://{name}:{port}/")).map_err(|_| format!("'{name}' is not a host"))?;
   check_url_target(&url, rules.allow_local)?;
-  // With an upstream proxy this is only a pre-check, the proxy resolves the
-  // name itself. Opted-in local targets may resolve only over there.
-  if rules.upstream.is_some() && rules.allow_local {
-    return Ok(Vec::new());
-  }
-  let mut addresses = resolve_allowed(&name, rules.allow_local).await?;
+  // Always resolve and validate locally, including when chaining through
+  // PROXY_SERVER and when ALLOW_LOCAL_WEBHOOKS is on: the guarded resolver
+  // still refuses metadata/link-local answers, and an upstream CONNECT is
+  // pinned to one of these validated addresses so the proxy cannot be rebound
+  // to a different address by a second lookup.
+  let mut addresses = rules.resolver.resolve_guarded(&name).await?;
   for address in &mut addresses {
     address.set_port(port);
   }
   Ok(addresses)
+}
+
+/// The `host:port` authority of a validated address, with IPv6 brackets.
+fn authority(target: SocketAddr) -> String {
+  match target.ip() {
+    IpAddr::V4(ip) => format!("{ip}:{}", target.port()),
+    IpAddr::V6(ip) => format!("[{ip}]:{}", target.port()),
+  }
+}
+
+/// Tunnels through the upstream proxy to the first validated address it
+/// accepts. The CONNECT authority is always an IP literal from the local
+/// guard, never the original hostname.
+async fn connect_via_upstream(upstream: &Upstream, targets: &[SocketAddr]) -> IoResult<TcpStream> {
+  let mut last_error = None;
+  for target in targets {
+    match upstream.connect(&authority(*target)).await {
+      Ok(stream) => return Ok(stream),
+      Err(error) => last_error = Some(error),
+    }
+  }
+  Err(last_error.unwrap_or_else(|| IoError::other("no validated address to connect to")))
 }
 
 async fn reply(client: &mut TcpStream, code: u8) -> IoResult<()> {
@@ -261,14 +295,7 @@ async fn serve(mut client: TcpStream, rules: &ProxyRules) -> IoResult<()> {
   };
   let connect = async {
     match &rules.upstream {
-      Some(upstream) => {
-        let host = if host.contains(':') && !host.starts_with('[') {
-          format!("[{host}]")
-        } else {
-          host.clone()
-        };
-        upstream.connect(&format!("{host}:{port}")).await
-      }
+      Some(upstream) => connect_via_upstream(upstream, &targets).await,
       None => TcpStream::connect(targets.as_slice()).await,
     }
   };
@@ -290,13 +317,80 @@ mod tests {
   #![allow(clippy::unwrap_used)]
 
   use super::*;
+  use firecrawl_types::net::{DnsLookup, DnsResolution, INSECURE_CONNECTION, SharedDnsCache};
+  use std::collections::VecDeque;
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::sync::Mutex;
+
+  /// A controlled DNS backend so tests can map a hostname to any address.
+  struct ControlledDns {
+    answers: Mutex<VecDeque<Result<DnsResolution, String>>>,
+  }
+
+  impl ControlledDns {
+    fn new(answers: Vec<Result<DnsResolution, String>>) -> Self {
+      Self {
+        answers: Mutex::new(answers.into()),
+      }
+    }
+  }
+
+  impl DnsLookup for ControlledDns {
+    fn lookup<'a>(
+      &'a self,
+      _host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>> {
+      Box::pin(async move {
+        self
+          .answers
+          .lock()
+          .unwrap()
+          .pop_front()
+          .unwrap_or_else(|| Err("no prepared DNS answer".to_string()))
+      })
+    }
+  }
+
+  fn dns_answer(ip: IpAddr) -> Result<DnsResolution, String> {
+    Ok(DnsResolution {
+      addresses: vec![SocketAddr::new(ip, 0)],
+      ttl: Duration::from_millis(0),
+    })
+  }
 
   fn rules(allow_local: bool) -> ProxyRules {
     ProxyRules {
       allow_local,
       upstream: None,
       blocked_hosts: &["doubleclick.net"],
+      resolver: GuardedResolver::shared(allow_local),
     }
+  }
+
+  fn rules_with_lookup(
+    allow_local: bool,
+    upstream: Option<Upstream>,
+    lookup: ControlledDns,
+  ) -> ProxyRules {
+    ProxyRules {
+      allow_local,
+      upstream,
+      blocked_hosts: &["doubleclick.net"],
+      resolver: GuardedResolver::new(
+        allow_local,
+        Arc::new(SharedDnsCache::new()),
+        Arc::new(lookup),
+      ),
+    }
+  }
+
+  fn upstream_at(port: u16) -> Option<Upstream> {
+    Some(Upstream {
+      host: "127.0.0.1".to_string(),
+      port,
+      authorization: None,
+    })
   }
 
   /// Asks the proxy for one connection by name and returns its reply code.
@@ -396,5 +490,94 @@ mod tests {
       ..Config::from_env()
     };
     assert!(ProxyRules::from_config(&config, &[]).is_err());
+  }
+
+  #[tokio::test]
+  async fn upstream_with_allow_local_rejects_hostnames_resolving_to_metadata() {
+    let blocked_addresses = [
+      IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+      IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+      IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+    ];
+    for address in blocked_addresses {
+      let rules = rules_with_lookup(
+        true,
+        upstream_at(9),
+        ControlledDns::new(vec![dns_answer(address)]),
+      );
+      let refused = allowed_targets("metadata.example", 80, &rules).await;
+      assert!(
+        refused
+          .as_ref()
+          .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+        "{address} via hostname must stay blocked with allow_local: {refused:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn upstream_without_allow_local_rejects_hostnames_resolving_to_loopback() {
+    let rules = rules_with_lookup(
+      false,
+      upstream_at(9),
+      ControlledDns::new(vec![dns_answer(IpAddr::V4(Ipv4Addr::LOCALHOST))]),
+    );
+    let refused = allowed_targets("loopback.example", 80, &rules).await;
+    assert!(
+      refused
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "hostname resolving to loopback must be refused: {refused:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn upstream_with_allow_local_resolves_and_allows_loopback_hostnames() {
+    let rules = rules_with_lookup(
+      true,
+      upstream_at(9),
+      ControlledDns::new(vec![dns_answer(IpAddr::V4(Ipv4Addr::LOCALHOST))]),
+    );
+    assert_eq!(
+      allowed_targets("loopback.example", 8080, &rules).await,
+      Ok(vec![SocketAddr::from(([127, 0, 0, 1], 8080))])
+    );
+  }
+
+  #[tokio::test]
+  async fn guard_proxy_with_upstream_rejects_hostname_resolving_to_metadata() {
+    let rules = rules_with_lookup(
+      true,
+      upstream_at(9),
+      ControlledDns::new(vec![dns_answer(IpAddr::V4(Ipv4Addr::new(
+        169, 254, 169, 254,
+      )))]),
+    );
+    let proxy = GuardProxy::start(rules).await.unwrap();
+    assert_eq!(
+      ask(&proxy, "metadata.example", 80).await.0,
+      REPLY_NOT_ALLOWED
+    );
+  }
+
+  #[tokio::test]
+  async fn upstream_proxy_is_pinned_to_the_locally_validated_address() {
+    let (port, server) = one_shot(b"HTTP/1.1 200 OK\r\n\r\npong").await;
+    let rules = rules_with_lookup(
+      false,
+      upstream_at(port),
+      ControlledDns::new(vec![dns_answer("93.184.216.34".parse().unwrap())]),
+    );
+    let proxy = GuardProxy::start(rules).await.unwrap();
+    let (code, mut stream) = ask(&proxy, "public.example", 443).await;
+    assert_eq!(code, REPLY_OK);
+    let mut answer = [0u8; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+    let request = server.await.unwrap();
+    assert!(
+      request.starts_with("CONNECT 93.184.216.34:443 HTTP/1.1\r\n"),
+      "the upstream proxy must receive the validated IP, not the hostname: {request}"
+    );
   }
 }
