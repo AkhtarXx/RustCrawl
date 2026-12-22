@@ -6,18 +6,35 @@
 //! here from one background sweep over every active crawl), replacing the original's
 //! nuq queue backend with BullMQ-on-Redis exactly as the port plan pins it.
 //!
-//! `run_worker` connects `firecrawl_queue::QueueService` + `CrawlStore`,
-//! spawns a BullMQ worker on the scrape queue with concurrency
-//! `NUM_WORKERS_PER_QUEUE`, and shuts down gracefully on Ctrl-C/SIGTERM.
+//! `run_worker` selects the queue backend from `NUQ_BACKEND` /
+//! `FDB_CLUSTER_FILE`: the default Redis path connects
+//! `firecrawl_queue::QueueService` + `CrawlStore`, spawns a BullMQ worker on
+//! the scrape queue with concurrency `NUM_WORKERS_PER_QUEUE`, and shuts down
+//! gracefully on Ctrl-C/SIGTERM. When FoundationDB is selected, the NuQ FDB
+//! runtime in [`fdb_runtime`] claims, renews and finishes FDB jobs and runs
+//! the sweeper, health and metrics endpoints. [`reconciler`] is the separate
+//! repair role exposed by the `firecrawl-reconciler` binary.
 
 mod concurrency;
 mod crawl_logic;
 mod crawl_state;
+#[cfg(all(feature = "fdb-native", target_os = "linux"))]
+mod fdb_native;
+pub mod fdb_runtime;
 mod health;
+pub mod reconciler;
 mod scrape_job;
 mod webhook;
 
 pub use concurrency::{ConcurrencyError, ConcurrencyPermit, TeamConcurrencyLimiter};
+pub use fdb_runtime::{
+  FdbJobHandler, FdbProcessOutcome, FdbQueue, FdbRuntime, FdbRuntimeConfig, FdbRuntimeCounters,
+  FdbTerminalObserver, FdbWorker, SweeperHandle,
+};
+pub use reconciler::{
+  CrawlDoneRepairEntry, CrawlRepairSummary, QueueRepairSummary, ReconcilePass, ReconcilerBackend,
+  ReconcilerCounters, RedisReconcilerBackend,
+};
 pub use webhook::{
   DEFAULT_WEBHOOK_EVENTS, WebhookConfig, WebhookEvent, WebhookPayload, WebhookSendResult,
   WebhookSender, WebhookSenderContext, get_webhook_config, signature_header, spawn_webhook_event,
@@ -81,6 +98,10 @@ pub enum WorkerError {
   Bullmq(#[from] bullmq::Error),
   #[error("invalid job payload: {0}")]
   InvalidJob(String),
+  #[error("{0}")]
+  FdbUnavailable(String),
+  #[error("FoundationDB worker error: {0}")]
+  Fdb(String),
 }
 
 fn queue_error(err: firecrawl_queue::QueueError) -> WorkerError {
@@ -235,11 +256,32 @@ pub(crate) fn dispatch(
         if data.get("sitemapUrl").is_some() || data.get("sitemap_url").is_some() {
           crawl_logic::process_sitemap_job(&state, &job_id, &data).await
         } else {
-          Box::pin(scrape_job::process_scrape_job(&state, &job, &data)).await
+          Box::pin(scrape_job::process_scrape_job(&state, &job_id, &data, &job)).await
         }
       }
     }
   })
+}
+
+/// Writes a crawl completion marker and, if the write fails after
+/// `CrawlStore`'s internal retries, queues the durable repair entry drained
+/// by the reconciler role.
+pub(crate) async fn mark_crawl_job_done(
+  state: &WorkerState,
+  crawl_id: &str,
+  job_id: &str,
+  success: bool,
+) -> Result<(), WorkerError> {
+  if let Err(error) = state
+    .store
+    .add_crawl_job_done(crawl_id, job_id, success)
+    .await
+  {
+    let entry = reconciler::CrawlDoneRepairEntry::new(crawl_id, job_id, success);
+    reconciler::queue_crawl_job_done_repair(&state.redis.connection(), &entry).await;
+    return Err(queue_error(error));
+  }
+  Ok(())
 }
 
 async fn record_scrape_terminal(
@@ -247,7 +289,13 @@ async fn record_scrape_terminal(
   job_id: &str,
   success: bool,
 ) -> Result<(), WorkerError> {
-  let Some(job) = state.queue.scrape_queue().get_job(job_id).await? else {
+  let Some(job) = state
+    .queue
+    .scrape_queue()
+    .get_job(job_id)
+    .await
+    .map_err(queue_error)?
+  else {
     return Ok(());
   };
   if !matches!(job.name(), "scrape" | "batch_scrape" | "single_urls") {
@@ -261,16 +309,19 @@ async fn record_scrape_terminal(
   {
     if !success {
       // BullMQ emits Failed for transient attempts as well as final failures.
-      if state.queue.scrape_queue().get_job_state(job_id).await? != JobState::Failed {
+      if state
+        .queue
+        .scrape_queue()
+        .get_job_state(job_id)
+        .await
+        .map_err(queue_error)?
+        != JobState::Failed
+      {
         return Ok(());
       }
       state.redis.jobs_qualified_remove(crawl_id, job_id).await?;
     }
-    state
-      .store
-      .add_crawl_job_done(crawl_id, job_id, success)
-      .await
-      .map_err(queue_error)?;
+    mark_crawl_job_done(state, crawl_id, job_id, success).await?;
   }
   Ok(())
 }
@@ -283,6 +334,12 @@ async fn record_scrape_terminal(
 /// The binary in `src/bin/firecrawl-worker.rs` is a thin wrapper around
 /// this; the server can also embed it for single-process deployments.
 pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
+  if firecrawl_queue::queue::QueueBackendKind::from_env()
+    == firecrawl_queue::queue::QueueBackendKind::Fdb
+  {
+    tracing::info!("NUQ_BACKEND selects FoundationDB; starting NuQ FDB worker");
+    return fdb_runtime::run_fdb_worker(config).await;
+  }
   let queue = QueueService::connect(&config).await.map_err(queue_error)?;
   let store = CrawlStore::connect(&config).await.map_err(queue_error)?;
   let redis = CrawlState::connect(&config).await?;
@@ -373,7 +430,7 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
 /// Resolves on Ctrl-C (`SIGINT`) or, on Unix, `SIGTERM` — what container
 /// orchestrators send. Best practice per Tokio's graceful-shutdown guide:
 /// install both handlers and race them.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
   let ctrl_c = async {
     if tokio::signal::ctrl_c().await.is_err() {
       tracing::warn!("Failed to install CTRL_C handler; shutting down anyway");

@@ -11,17 +11,28 @@
 //! jobs (kickoff, sitemap) to the crawl queue, and the worker spawns one
 //! BullMQ worker per queue with `NUM_WORKERS_PER_QUEUE` concurrency.
 //!
+//! The optional FoundationDB NuQ backend (`NUQ_BACKEND=fdb` or a non-empty
+//! `FDB_CLUSTER_FILE`) uses the same service surface. Its transport is
+//! supplied by a [`FdbQueueClient`] implementation (the native Linux adapter
+//! lives in the worker crate) so this crate stays free of the FDB client
+//! library and continues to compile on every platform.
+//!
 //! Job ids are uuid v7, like the original's `uuidv7()` in
 //! `services/queue-jobs.ts`.
 
 use std::fmt;
+use std::future::Future;
+use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bullmq::options::{QueueOptions, RedisConnectionOptions};
 use bullmq::queue::BulkJob;
-use bullmq::types::{BackoffStrategy, KeepJobs, RemoveOnFinish};
+use bullmq::types::{BackoffStrategy, JobCounts, JobState, KeepJobs, RemoveOnFinish};
 use bullmq::{JobOptions, Queue};
 use firecrawl_types::Config;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::QueueError;
@@ -44,6 +55,13 @@ pub const CRAWL_STATUS_QUEUE_NAME: &str = "CrawlStatusQueue";
 /// `services/queue-service.ts` (`precrawlQueueName = "{precrawlQueue}"`).
 pub const PRECRAWL_QUEUE_NAME: &str = "{precrawlQueue}";
 
+/// The FoundationDB NuQ scrape queue name (`scrapeQueueFdb` in
+/// `services/worker/nuq-fdb/index.ts`).
+pub const FDB_SCRAPE_QUEUE_NAME: &str = "scrape";
+
+/// The FoundationDB crawl-finished queue name (`crawlFinishedQueueFdb`).
+pub const FDB_CRAWL_FINISHED_QUEUE_NAME: &str = "crawl_finished";
+
 /// Retention for finished jobs on the scrape/crawl/status queues. Crawl and
 /// batch status reads page documents from these jobs, so they live as long as
 /// the crawl's own state: 24 hours.
@@ -65,6 +83,464 @@ pub fn new_job_id() -> String {
   Uuid::now_v7().to_string()
 }
 
+/// Which queue transport a process selected from its environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueBackendKind {
+  /// BullMQ on Redis (the default RustCrawl backend).
+  Redis,
+  /// NuQ on FoundationDB (`NUQ_BACKEND=fdb` or `FDB_CLUSTER_FILE`).
+  Fdb,
+}
+
+impl QueueBackendKind {
+  /// Reads `NUQ_BACKEND` and `FDB_CLUSTER_FILE`, matching
+  /// `isFdbConfigured()` in `services/worker/nuq-fdb/client.ts` and the
+  /// worker's `NUQ_BACKEND` switch.
+  pub fn from_env() -> Self {
+    Self::from_values(
+      std::env::var("NUQ_BACKEND").ok().as_deref(),
+      std::env::var("FDB_CLUSTER_FILE").ok().as_deref(),
+    )
+  }
+
+  /// Pure selector used by startup and tests: an explicit `fdb` backend or a
+  /// non-empty cluster file selects FoundationDB; everything else keeps the
+  /// Redis BullMQ backend.
+  pub fn from_values(backend: Option<&str>, cluster_file: Option<&str>) -> Self {
+    let requests_fdb = backend.is_some_and(|value| value.trim().eq_ignore_ascii_case("fdb"));
+    let has_cluster = cluster_file.is_some_and(|value| !value.trim().is_empty());
+    if requests_fdb || has_cluster {
+      Self::Fdb
+    } else {
+      Self::Redis
+    }
+  }
+}
+
+/// Queue-wide FoundationDB settings shared by producers, workers and the
+/// reconciler. Defaults match `config.ts`: 2048 ready shards, 16 time buckets
+/// and the 90 second lease from `ops.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FdbQueueOptions {
+  pub ready_shards: NonZeroU32,
+  pub time_buckets: NonZeroU32,
+  pub lease_ttl: Duration,
+  pub operation_timeout: Duration,
+}
+
+impl Default for FdbQueueOptions {
+  fn default() -> Self {
+    Self {
+      ready_shards: NonZeroU32::new(2048).unwrap_or(NonZeroU32::MIN),
+      time_buckets: NonZeroU32::new(16).unwrap_or(NonZeroU32::MIN),
+      lease_ttl: Duration::from_millis(90_000),
+      operation_timeout: Duration::from_millis(2_000),
+    }
+  }
+}
+
+/// Job lifecycle states of a NuQ FoundationDB record (`NuqFdbJobStatus` in
+/// `services/worker/nuq-fdb/keyspace.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdbJobStatus {
+  Pending,
+  Queued,
+  Active,
+  Completed,
+  Failed,
+  Cancelled,
+}
+
+impl FdbJobStatus {
+  /// BullMQ-compatible state used by callers that predate the FDB backend.
+  pub const fn as_job_state(self) -> JobState {
+    match self {
+      Self::Pending => JobState::Delayed,
+      Self::Queued => JobState::Waiting,
+      Self::Active => JobState::Active,
+      Self::Completed => JobState::Completed,
+      Self::Failed => JobState::Failed,
+      Self::Cancelled => JobState::Unknown,
+    }
+  }
+}
+
+/// A stored job as the queue surface exposes it to status controllers and the
+/// worker's completion repair. For FDB jobs `payload`, `returnvalue` and
+/// `failed_reason` are `None` until the native client exposes those reads.
+#[derive(Debug, Clone, Default)]
+pub struct FdbJobSnapshot {
+  pub status: FdbJobStatus,
+  pub created_at_ms: i64,
+  pub priority: i64,
+  pub finished_at_ms: Option<i64>,
+  pub payload_chunks: u32,
+  pub payload: Option<Value>,
+  pub returnvalue: Option<Value>,
+  pub failed_reason: Option<String>,
+}
+
+impl Default for FdbJobStatus {
+  fn default() -> Self {
+    Self::Pending
+  }
+}
+
+/// One job published to a FoundationDB queue.
+#[derive(Debug, Clone)]
+pub struct FdbEnqueueJob {
+  pub id: String,
+  pub owner: Option<String>,
+  pub priority: i64,
+  pub zero_data_retention: bool,
+  pub payload: Value,
+}
+
+/// A job claimed with a caller-owned lease token.
+#[derive(Debug, Clone)]
+pub struct FdbClaimedJob {
+  pub id: String,
+  pub lease_expires_at_ms: i64,
+  pub payload: Value,
+  /// Group/crawl id when the queue entry carries one (crawl members and
+  /// crawl-finished jobs).
+  pub group_id: Option<String>,
+}
+
+/// Terminal result for an FDB job.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FdbJobOutcome {
+  Completed(Option<Value>),
+  Failed(String),
+}
+
+/// Aggregate queue gauges used by metrics and concurrency checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FdbQueueCounts {
+  pub queued: u64,
+  pub active: u64,
+  pub completed: u64,
+  pub failed: u64,
+  pub backlog: u64,
+}
+
+impl FdbQueueCounts {
+  /// `getWorkerLoadCount()`: admitted jobs in ready shards plus active leases.
+  pub const fn pending_jobs(self) -> u64 {
+    self.queued.saturating_add(self.active)
+  }
+
+  /// Projects the FDB gauges onto BullMQ's `JobCounts` shape.
+  pub const fn as_job_counts(self) -> JobCounts {
+    JobCounts {
+      waiting: self.queued,
+      active: self.active,
+      delayed: self.backlog,
+      prioritized: 0,
+      completed: self.completed,
+      failed: self.failed,
+      waiting_children: 0,
+      paused: 0,
+    }
+  }
+}
+
+/// Result of one sweeper pass over a queue's expired leases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FdbSweepSummary {
+  pub scanned: u64,
+  pub requeued: u64,
+  pub failed: u64,
+  pub skipped: u64,
+}
+
+impl FdbSweepSummary {
+  pub const fn merge(self, other: Self) -> Self {
+    Self {
+      scanned: self.scanned.saturating_add(other.scanned),
+      requeued: self.requeued.saturating_add(other.requeued),
+      failed: self.failed.saturating_add(other.failed),
+      skipped: self.skipped.saturating_add(other.skipped),
+    }
+  }
+}
+
+/// Boxed future returned by [`FdbQueueClient`] methods. The trait stays
+/// object-safe so the queue service, worker and reconciler share one
+/// transport handle without depending on the native FDB crate.
+pub type FdbFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// FoundationDB queue operations the runtime needs. The native Linux
+/// implementation wraps `firecrawl_nuq_fdb::Client`; tests and non-native
+/// builds use an in-memory double.
+pub trait FdbQueueClient: fmt::Debug + Send + Sync {
+  /// Read the cluster's read version for readiness checks.
+  fn health(&self) -> FdbFuture<'_, i64>;
+
+  /// Publish one job. Returns `false` when the job id already exists.
+  fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool>;
+
+  /// Read one job snapshot (and payload/result when the client supports it).
+  fn read_job(&self, queue: &str, id: &str) -> FdbFuture<'_, Option<FdbJobSnapshot>>;
+
+  /// Claim one ready job from `shard` using `token` as the lease owner.
+  fn claim(
+    &self,
+    queue: &str,
+    shard: u32,
+    token: &str,
+    ttl: Duration,
+  ) -> FdbFuture<'_, Option<FdbClaimedJob>>;
+
+  /// Extend the lease when `token` still owns the active job.
+  fn renew(&self, queue: &str, id: &str, token: &str, ttl: Duration) -> FdbFuture<'_, bool>;
+
+  /// Store the terminal outcome. The first finalization wins.
+  fn finish(
+    &self,
+    queue: &str,
+    id: &str,
+    token: &str,
+    outcome: FdbJobOutcome,
+  ) -> FdbFuture<'_, bool>;
+
+  /// Requeue a known expired standalone lease below the stall limit.
+  fn requeue_expired(&self, queue: &str, id: &str, expiry_ms: i64) -> FdbFuture<'_, bool>;
+
+  /// Queue gauges for metrics and `get_job_counts`.
+  fn counts(&self, queue: &str) -> FdbFuture<'_, FdbQueueCounts>;
+
+  /// Sweep expired leases once for `queue`.
+  fn sweep_expired(&self, queue: &str) -> FdbFuture<'_, FdbSweepSummary>;
+
+  /// Shards with queued work, when the client can cheaply list occupancy.
+  /// `Ok(None)` tells the worker to fall back to rotating probes.
+  fn ready_shards(&self, queue: &str) -> FdbFuture<'_, Option<Vec<u32>>>;
+}
+
+/// Formats the Prometheus text of one FDB queue, matching `getMetrics()` in
+/// `services/worker/nuq-fdb/queue.ts`.
+pub fn format_fdb_queue_metrics(queue: &str, counts: &FdbQueueCounts) -> String {
+  let sanitized: String = queue
+    .chars()
+    .map(|ch| {
+      if ch.is_ascii_alphanumeric() || ch == '_' {
+        ch
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  let metric = format!("nuq_fdb_queue_{sanitized}_job_count");
+  let mut text =
+    format!("# HELP {metric} Number of FDB jobs in each status\n# TYPE {metric} gauge\n");
+  for (status, value) in [
+    ("queued", counts.queued),
+    ("active", counts.active),
+    ("completed", counts.completed),
+    ("failed", counts.failed),
+    ("backlog", counts.backlog),
+  ] {
+    text.push_str(&format!("{metric}{{status=\"{status}\"}} {value}\n"));
+  }
+  text
+}
+
+/// Formats the pending-jobs gauge appended by `nuqFdbGetMetrics()`.
+pub fn format_fdb_pending_metric(pending: u64) -> String {
+  format!(
+    "# HELP firecrawl_nuq_fdb_pending_jobs Number of FDB scrape jobs currently admitted to workers or waiting in ready shards\n# TYPE firecrawl_nuq_fdb_pending_jobs gauge\nfirecrawl_nuq_fdb_pending_jobs {pending}\n"
+  )
+}
+
+/// A queue job in the shape status controllers and the worker's repair logic
+/// read. Mirrors the accessors of `bullmq::Job` used by this workspace.
+#[derive(Debug, Clone)]
+pub struct QueueJob {
+  id: String,
+  name: String,
+  data: Value,
+  returnvalue: String,
+  failed_reason: String,
+  finished_on: Option<u64>,
+  timestamp: Option<u64>,
+}
+
+impl QueueJob {
+  pub fn id(&self) -> &str {
+    &self.id
+  }
+
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+
+  pub fn data(&self) -> &Value {
+    &self.data
+  }
+
+  pub fn returnvalue(&self) -> &str {
+    &self.returnvalue
+  }
+
+  pub fn failed_reason(&self) -> &str {
+    &self.failed_reason
+  }
+
+  pub fn finished_on(&self) -> Option<u64> {
+    self.finished_on
+  }
+
+  pub fn timestamp(&self) -> Option<u64> {
+    self.timestamp
+  }
+
+  fn from_bullmq(job: &bullmq::Job) -> Self {
+    Self {
+      id: job.id().to_string(),
+      name: job.name().to_string(),
+      data: job.data().clone(),
+      returnvalue: job.returnvalue().to_string(),
+      failed_reason: job.failed_reason().to_string(),
+      finished_on: job.finished_on(),
+      timestamp: Some(job.timestamp()),
+    }
+  }
+
+  fn from_fdb(id: &str, snapshot: FdbJobSnapshot) -> Self {
+    let data = snapshot.payload.unwrap_or(Value::Null);
+    let name = serde_json::from_value::<ScrapeJobData>(data.clone())
+      .map(|data| data.job_name().as_str().to_string())
+      .unwrap_or_else(|_| match data.get("mode").and_then(Value::as_str) {
+        Some("kickoff") => "crawl_kickoff".to_string(),
+        Some("kickoff_sitemap") => "sitemap".to_string(),
+        Some("single_urls") => "single_urls".to_string(),
+        _ => "scrape".to_string(),
+      });
+    let returnvalue = match snapshot.returnvalue {
+      Some(Value::String(text)) => text,
+      Some(value) => value.to_string(),
+      None => String::new(),
+    };
+    Self {
+      id: id.to_string(),
+      name,
+      data,
+      returnvalue,
+      failed_reason: snapshot.failed_reason.unwrap_or_default(),
+      finished_on: snapshot
+        .finished_at_ms
+        .and_then(|value| u64::try_from(value).ok()),
+      timestamp: u64::try_from(snapshot.created_at_ms).ok(),
+    }
+  }
+}
+
+#[derive(Clone)]
+enum ScrapeQueueBackend {
+  Redis(Arc<Queue>),
+  Fdb {
+    client: Arc<dyn FdbQueueClient>,
+    queue: String,
+  },
+}
+
+/// Backend-agnostic scrape queue handle returned by
+/// [`QueueService::scrape_queue`].
+#[derive(Clone)]
+pub struct ScrapeQueueHandle {
+  backend: ScrapeQueueBackend,
+}
+
+impl fmt::Debug for ScrapeQueueHandle {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match &self.backend {
+      ScrapeQueueBackend::Redis(queue) => f
+        .debug_struct("ScrapeQueueHandle")
+        .field("backend", &"redis")
+        .field("name", &queue.name())
+        .finish(),
+      ScrapeQueueBackend::Fdb { queue, .. } => f
+        .debug_struct("ScrapeQueueHandle")
+        .field("backend", &"fdb")
+        .field("name", queue)
+        .finish(),
+    }
+  }
+}
+
+impl ScrapeQueueHandle {
+  fn redis(queue: Arc<Queue>) -> Self {
+    Self {
+      backend: ScrapeQueueBackend::Redis(queue),
+    }
+  }
+
+  fn fdb(client: Arc<dyn FdbQueueClient>, queue: impl Into<String>) -> Self {
+    Self {
+      backend: ScrapeQueueBackend::Fdb {
+        client,
+        queue: queue.into(),
+      },
+    }
+  }
+
+  /// Whether this handle talks to FoundationDB.
+  pub fn is_fdb(&self) -> bool {
+    matches!(self.backend, ScrapeQueueBackend::Fdb { .. })
+  }
+
+  /// Reads one job from the scrape queue.
+  pub async fn get_job(&self, job_id: &str) -> Result<Option<QueueJob>, QueueError> {
+    match &self.backend {
+      ScrapeQueueBackend::Redis(queue) => {
+        let job = queue.get_job(job_id).await?;
+        Ok(job.as_ref().map(QueueJob::from_bullmq))
+      }
+      ScrapeQueueBackend::Fdb { client, queue } => {
+        let snapshot = client
+          .read_job(queue, job_id)
+          .await
+          .map_err(QueueError::FoundationDb)?;
+        Ok(snapshot.map(|snapshot| QueueJob::from_fdb(job_id, snapshot)))
+      }
+    }
+  }
+
+  /// Reads a job's state, returning `Unknown` for a missing FDB record.
+  pub async fn get_job_state(&self, job_id: &str) -> Result<JobState, QueueError> {
+    match &self.backend {
+      ScrapeQueueBackend::Redis(queue) => Ok(queue.get_job_state(job_id).await?),
+      ScrapeQueueBackend::Fdb { client, queue } => {
+        let snapshot = client
+          .read_job(queue, job_id)
+          .await
+          .map_err(QueueError::FoundationDb)?;
+        Ok(
+          snapshot
+            .map(|snapshot| snapshot.status.as_job_state())
+            .unwrap_or(JobState::Unknown),
+        )
+      }
+    }
+  }
+
+  /// Job counts used by the queue status, concurrency-check and metrics
+  /// controllers.
+  pub async fn get_job_counts(&self) -> Result<JobCounts, QueueError> {
+    match &self.backend {
+      ScrapeQueueBackend::Redis(queue) => Ok(queue.get_job_counts().await?),
+      ScrapeQueueBackend::Fdb { client, queue } => {
+        let counts = client
+          .counts(queue)
+          .await
+          .map_err(QueueError::FoundationDb)?;
+        Ok(counts.as_job_counts())
+      }
+    }
+  }
+}
+
 /// One batch entry for [`QueueService::add_scrape_jobs`] /
 /// [`QueueService::add_crawl_jobs`], mirroring the `{ jobId, data, priority }`
 /// items the original's `addScrapeJobs` receives.
@@ -79,26 +555,44 @@ pub struct ScrapeJob {
   pub priority: Option<i32>,
 }
 
-/// The BullMQ queues used to enqueue scrape and crawl jobs. Ported from the
-/// lazy singletons of `services/queue-service.ts`; connect once at startup
-/// and share the service (it is cheaply cloneable).
+#[derive(Clone)]
+struct FdbQueueHandle {
+  client: Arc<dyn FdbQueueClient>,
+  options: FdbQueueOptions,
+}
+
+/// The queues used to enqueue scrape and crawl jobs. Ported from the lazy
+/// singletons of `services/queue-service.ts`; connect once at startup and
+/// share the service (it is cheaply cloneable). Redis uses the original
+/// BullMQ queues; the FDB backend routes every job through the `scrape` NuQ
+/// queue and keeps the same public methods.
 #[derive(Clone)]
 pub struct QueueService {
   pub registry: Arc<crate::registry::QueueRegistry<Queue>>,
-  scrape: Arc<Queue>,
-  crawl: Arc<Queue>,
-  crawl_status: Arc<Queue>,
-  precrawl: Arc<Queue>,
+  scrape: ScrapeQueueHandle,
+  crawl: Option<Arc<Queue>>,
+  crawl_status: Option<Arc<Queue>>,
+  precrawl: Option<Arc<Queue>>,
+  fdb: Option<FdbQueueHandle>,
 }
 
 impl fmt::Debug for QueueService {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("QueueService")
-      .field("scrape", &SCRAPE_QUEUE_NAME)
-      .field("crawl", &CRAWL_QUEUE_NAME)
-      .field("crawl_status", &CRAWL_STATUS_QUEUE_NAME)
-      .field("precrawl", &PRECRAWL_QUEUE_NAME)
-      .finish()
+    match &self.fdb {
+      None => f
+        .debug_struct("QueueService")
+        .field("backend", &"redis")
+        .field("scrape", &SCRAPE_QUEUE_NAME)
+        .field("crawl", &CRAWL_QUEUE_NAME)
+        .field("crawl_status", &CRAWL_STATUS_QUEUE_NAME)
+        .field("precrawl", &PRECRAWL_QUEUE_NAME)
+        .finish(),
+      Some(_) => f
+        .debug_struct("QueueService")
+        .field("backend", &"fdb")
+        .field("scrape", &FDB_SCRAPE_QUEUE_NAME)
+        .finish(),
+    }
   }
 }
 
@@ -154,9 +648,7 @@ fn check_foundationdb_config(
   backend: Option<&str>,
   cluster_file: Option<&str>,
 ) -> Result<(), QueueError> {
-  let requests_fdb = backend.is_some_and(|value| value.trim().eq_ignore_ascii_case("fdb"));
-  let has_cluster = cluster_file.is_some_and(|value| !value.trim().is_empty());
-  if requests_fdb || has_cluster {
+  if QueueBackendKind::from_values(backend, cluster_file) == QueueBackendKind::Fdb {
     return Err(QueueError::FoundationDbUnavailable);
   }
   Ok(())
@@ -166,6 +658,11 @@ impl QueueService {
   /// Connects the four BullMQ queues against `config.redis_url`. Ported
   /// from the lazy getters of `services/queue-service.ts`, which share one
   /// Redis connection with `maxRetriesPerRequest: null`.
+  ///
+  /// A FoundationDB configuration is rejected here: startup paths that
+  /// support the FDB backend select it before calling this function and use
+  /// [`QueueService::connect_fdb`] instead, so an upstream FDB deployment
+  /// never silently starts on Redis.
   pub async fn connect(config: &Config) -> Result<Self, QueueError> {
     check_foundationdb_config(
       std::env::var("NUQ_BACKEND").ok().as_deref(),
@@ -190,42 +687,111 @@ impl QueueService {
     )
     .await?;
 
+    let scrape = Arc::new(scrape);
+    let crawl = Arc::new(crawl);
+    let crawl_status = Arc::new(crawl_status);
+    let precrawl = Arc::new(precrawl);
     let queues = Self {
       registry: Arc::default(),
-      scrape: Arc::new(scrape),
-      crawl: Arc::new(crawl),
-      crawl_status: Arc::new(crawl_status),
-      precrawl: Arc::new(precrawl),
+      scrape: ScrapeQueueHandle::redis(scrape.clone()),
+      crawl: Some(crawl.clone()),
+      crawl_status: Some(crawl_status.clone()),
+      precrawl: Some(precrawl.clone()),
+      fdb: None,
     };
-    for queue in [
-      &queues.scrape,
-      &queues.crawl,
-      &queues.crawl_status,
-      &queues.precrawl,
-    ] {
-      queues.registry.register(queue.clone());
+    for queue in [&scrape, &crawl, &crawl_status, &precrawl] {
+      queues.registry.register(Arc::clone(queue));
     }
     Ok(queues)
   }
 
+  /// Builds a queue service backed by an already-open FoundationDB client.
+  /// Crawl state stays on Redis, like the upstream NuQ FDB deployment.
+  pub fn connect_fdb(client: Arc<dyn FdbQueueClient>, options: FdbQueueOptions) -> Self {
+    Self {
+      registry: Arc::default(),
+      scrape: ScrapeQueueHandle::fdb(Arc::clone(&client), FDB_SCRAPE_QUEUE_NAME),
+      crawl: None,
+      crawl_status: None,
+      precrawl: None,
+      fdb: Some(FdbQueueHandle { client, options }),
+    }
+  }
+
+  /// The selected backend.
+  pub fn backend_kind(&self) -> QueueBackendKind {
+    if self.fdb.is_some() {
+      QueueBackendKind::Fdb
+    } else {
+      QueueBackendKind::Redis
+    }
+  }
+
+  /// The FoundationDB client when this service uses the FDB backend.
+  pub fn fdb_client(&self) -> Option<Arc<dyn FdbQueueClient>> {
+    self.fdb.as_ref().map(|fdb| Arc::clone(&fdb.client))
+  }
+
+  /// The FoundationDB queue options when this service uses the FDB backend.
+  pub fn fdb_options(&self) -> Option<FdbQueueOptions> {
+    self.fdb.as_ref().map(|fdb| fdb.options)
+  }
+
+  /// Readiness probe for the queue backend. Redis readiness remains the
+  /// crawl store's writable check; FDB readiness reads the cluster's read
+  /// version within one second.
+  pub async fn readiness(&self) -> Result<(), QueueError> {
+    let Some(fdb) = &self.fdb else {
+      return Ok(());
+    };
+    match tokio::time::timeout(Duration::from_secs(1), fdb.client.health()).await {
+      Ok(Ok(_)) => Ok(()),
+      Ok(Err(error)) => Err(QueueError::FoundationDb(error)),
+      Err(_) => Err(QueueError::FoundationDb(
+        "FoundationDB readiness check timed out".to_string(),
+      )),
+    }
+  }
+
+  /// Prometheus metrics for the queue backend. For FDB this is
+  /// `nuqFdbGetMetrics()`: scrape queue counts plus the pending-jobs gauge.
+  pub async fn backend_metrics(&self) -> Result<String, QueueError> {
+    let Some(fdb) = &self.fdb else {
+      return Err(QueueError::FoundationDb(
+        "backend metrics are only collected for FoundationDB".to_string(),
+      ));
+    };
+    let counts = fdb
+      .client
+      .counts(FDB_SCRAPE_QUEUE_NAME)
+      .await
+      .map_err(QueueError::FoundationDb)?;
+    Ok(format!(
+      "{}{}",
+      format_fdb_queue_metrics(FDB_SCRAPE_QUEUE_NAME, &counts),
+      format_fdb_pending_metric(counts.pending_jobs())
+    ))
+  }
+
   /// The scrape queue handle, for worker construction and metrics.
-  pub fn scrape_queue(&self) -> &Queue {
-    self.scrape.as_ref()
+  pub fn scrape_queue(&self) -> ScrapeQueueHandle {
+    self.scrape.clone()
   }
 
-  /// The crawl queue handle.
-  pub fn crawl_queue(&self) -> &Queue {
-    self.crawl.as_ref()
+  /// The crawl queue handle (Redis backend only; FDB routes kickoffs through
+  /// the scrape queue).
+  pub fn crawl_queue(&self) -> Option<&Queue> {
+    self.crawl.as_deref()
   }
 
-  /// The crawl status queue handle.
-  pub fn crawl_status_queue(&self) -> &Queue {
-    self.crawl_status.as_ref()
+  /// The crawl status queue handle (Redis backend only).
+  pub fn crawl_status_queue(&self) -> Option<&Queue> {
+    self.crawl_status.as_deref()
   }
 
-  /// The precrawl queue handle.
-  pub fn precrawl_queue(&self) -> &Queue {
-    self.precrawl.as_ref()
+  /// The precrawl queue handle (Redis backend only).
+  pub fn precrawl_queue(&self) -> Option<&Queue> {
+    self.precrawl.as_deref()
   }
 
   /// Adds one job to a queue with a fresh uuid v7 id and the job kind as
@@ -253,6 +819,57 @@ impl QueueService {
     Ok(job.id().to_string())
   }
 
+  /// Publishes one job through the FoundationDB backend. Every Firecrawl job
+  /// (scrape, kickoff and sitemap) uses the single `scrape` NuQ queue; the
+  /// payload's `mode` selects the processor, like the upstream FDB worker.
+  async fn enqueue_fdb(
+    &self,
+    data: &ScrapeJobData,
+    job_id: String,
+    priority: Option<i32>,
+  ) -> Result<String, QueueError> {
+    let fdb = self.fdb.as_ref().ok_or_else(|| {
+      QueueError::FoundationDb("queue service is not configured for FoundationDB".to_string())
+    })?;
+    let resolved = i64::from(crate::priority::resolve_job_priority(
+      priority.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY),
+    ));
+    let mut payload = serde_json::to_value(data)?;
+    if data.mode == JobMode::KickoffSitemap
+      && let (Some(fields), Some(sitemap_url)) =
+        (payload.as_object_mut(), data.sitemap_url.as_deref())
+    {
+      // The upstream FDB decoder requires the camelCase key; BullMQ's
+      // `ScrapeJobData` serializes it snake_case, so publish both.
+      fields
+        .entry("sitemapUrl".to_string())
+        .or_insert_with(|| Value::String(sitemap_url.to_string()));
+    }
+    let zero_data_retention = data.zero_data_retention.unwrap_or(false)
+      || data.internal.zero_data_retention.unwrap_or(false);
+    let owner = (!data.team_id.trim().is_empty()).then(|| data.team_id.clone());
+    let inserted = fdb
+      .client
+      .enqueue(
+        FDB_SCRAPE_QUEUE_NAME,
+        FdbEnqueueJob {
+          id: job_id.clone(),
+          owner,
+          priority: resolved,
+          zero_data_retention,
+          payload,
+        },
+      )
+      .await
+      .map_err(QueueError::FoundationDb)?;
+    if !inserted {
+      return Err(QueueError::FoundationDb(
+        "job id already exists in the FoundationDB queue".to_string(),
+      ));
+    }
+    Ok(job_id)
+  }
+
   /// Adds a single scrape job to the scrape queue, like the original's
   /// `addScrapeJob` (controllers resolve the priority first with
   /// [`crate::resolve_job_priority`]). Returns the job id.
@@ -262,14 +879,35 @@ impl QueueService {
     priority: Option<i32>,
   ) -> Result<String, QueueError> {
     let job_id = new_job_id();
-    Self::enqueue(self.scrape.as_ref(), &data, job_id, priority).await
+    if self.fdb.is_some() {
+      return self.enqueue_fdb(&data, job_id, priority).await;
+    }
+    let queue = match &self.scrape.backend {
+      ScrapeQueueBackend::Redis(queue) => queue.as_ref(),
+      ScrapeQueueBackend::Fdb { .. } => return Err(QueueError::FoundationDbUnavailable),
+    };
+    Self::enqueue(queue, &data, job_id, priority).await
   }
 
   /// Adds scrape jobs in one bulk call, like the original's `addScrapeJobs`
   /// (empty batches are a no-op returning success). Returns the job ids in
   /// input order.
   pub async fn add_scrape_jobs(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
-    self.add_bulk(self.scrape.as_ref(), jobs).await
+    if self.fdb.is_some() {
+      let mut ids = Vec::with_capacity(jobs.len());
+      for job in jobs {
+        let id = self
+          .enqueue_fdb(&job.data, job.job_id.clone(), job.priority)
+          .await?;
+        ids.push(id);
+      }
+      return Ok(ids);
+    }
+    let queue = match &self.scrape.backend {
+      ScrapeQueueBackend::Redis(queue) => queue.as_ref(),
+      ScrapeQueueBackend::Fdb { .. } => return Err(QueueError::FoundationDbUnavailable),
+    };
+    self.add_bulk(queue, jobs).await
   }
 
   /// Adds a single crawl-workflow job (kickoff or sitemap) to the crawl
@@ -283,13 +921,34 @@ impl QueueService {
     priority: Option<i32>,
   ) -> Result<String, QueueError> {
     let job_id = new_job_id();
-    Self::enqueue(self.crawl.as_ref(), &data, job_id, priority).await
+    if self.fdb.is_some() {
+      return self.enqueue_fdb(&data, job_id, priority).await;
+    }
+    let queue = self
+      .crawl
+      .as_deref()
+      .ok_or(QueueError::FoundationDbUnavailable)?;
+    Self::enqueue(queue, &data, job_id, priority).await
   }
 
   /// Adds crawl-workflow jobs in one bulk call, the crawl-side counterpart of
   /// [`QueueService::add_scrape_jobs`].
   pub async fn add_crawl_jobs(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
-    self.add_bulk(self.crawl.as_ref(), jobs).await
+    if self.fdb.is_some() {
+      let mut ids = Vec::with_capacity(jobs.len());
+      for job in jobs {
+        let id = self
+          .enqueue_fdb(&job.data, job.job_id.clone(), job.priority)
+          .await?;
+        ids.push(id);
+      }
+      return Ok(ids);
+    }
+    let queue = self
+      .crawl
+      .as_deref()
+      .ok_or(QueueError::FoundationDbUnavailable)?;
+    self.add_bulk(queue, jobs).await
   }
 
   async fn add_bulk(&self, queue: &Queue, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
@@ -321,6 +980,8 @@ mod tests {
   use super::*;
   use crate::job::{JobMode, JobName};
   use crate::priority::LARGE_BATCH_JOB_PRIORITY;
+  use std::collections::HashMap;
+  use std::sync::Mutex;
 
   #[test]
   fn queue_names_are_the_originals() {
@@ -328,6 +989,8 @@ mod tests {
     assert_eq!(CRAWL_QUEUE_NAME, "CrawlQueue");
     assert_eq!(CRAWL_STATUS_QUEUE_NAME, "CrawlStatusQueue");
     assert_eq!(PRECRAWL_QUEUE_NAME, "{precrawlQueue}");
+    assert_eq!(FDB_SCRAPE_QUEUE_NAME, "scrape");
+    assert_eq!(FDB_CRAWL_FINISHED_QUEUE_NAME, "crawl_finished");
   }
 
   #[test]
@@ -374,6 +1037,26 @@ mod tests {
   }
 
   #[test]
+  fn backend_selection_recognizes_fdb_switches() {
+    assert_eq!(
+      QueueBackendKind::from_values(None, None),
+      QueueBackendKind::Redis
+    );
+    assert_eq!(
+      QueueBackendKind::from_values(Some("postgres"), Some("  ")),
+      QueueBackendKind::Redis
+    );
+    assert_eq!(
+      QueueBackendKind::from_values(Some(" FDB "), None),
+      QueueBackendKind::Fdb
+    );
+    assert_eq!(
+      QueueBackendKind::from_values(None, Some("/etc/foundationdb/fdb.cluster")),
+      QueueBackendKind::Fdb
+    );
+  }
+
+  #[test]
   fn connection_options_fall_back_to_local_redis() {
     let mut config = Config::from_env();
     config.redis_url = None;
@@ -400,5 +1083,271 @@ mod tests {
     };
     assert_eq!(job.data.job_name(), JobName::Scrape);
     assert_eq!(resolved_priority(job.priority, &job.data), 21);
+  }
+
+  #[derive(Debug, Default)]
+  struct FakeFdbState {
+    jobs: HashMap<(String, String), FakeJob>,
+  }
+
+  #[derive(Debug, Clone)]
+  struct FakeJob {
+    status: FdbJobStatus,
+    payload: Value,
+    priority: i64,
+    owner: Option<String>,
+    returnvalue: Option<Value>,
+    failed_reason: Option<String>,
+  }
+
+  #[derive(Debug)]
+  struct FakeFdbClient {
+    state: Mutex<FakeFdbState>,
+    fail_health: std::sync::atomic::AtomicBool,
+  }
+
+  impl FakeFdbClient {
+    fn new() -> Self {
+      Self {
+        state: Mutex::new(FakeFdbState {
+          jobs: HashMap::new(),
+        }),
+        fail_health: std::sync::atomic::AtomicBool::new(false),
+      }
+    }
+
+    fn insert_completed(&self, queue: &str, id: &str, payload: Value, value: Value) {
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state.jobs.insert(
+        (queue.to_string(), id.to_string()),
+        FakeJob {
+          status: FdbJobStatus::Completed,
+          payload,
+          priority: 0,
+          owner: None,
+          returnvalue: Some(value),
+          failed_reason: None,
+        },
+      );
+    }
+  }
+
+  impl FdbQueueClient for FakeFdbClient {
+    fn health(&self) -> FdbFuture<'_, i64> {
+      Box::pin(async move {
+        if self.fail_health.load(std::sync::atomic::Ordering::SeqCst) {
+          Err("unavailable".to_string())
+        } else {
+          Ok(42)
+        }
+      })
+    }
+
+    fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool> {
+      let queue = queue.to_string();
+      Box::pin(async move {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (queue, job.id);
+        if state.jobs.contains_key(&key) {
+          return Ok(false);
+        }
+        state.jobs.insert(
+          key,
+          FakeJob {
+            status: FdbJobStatus::Queued,
+            payload: job.payload,
+            priority: job.priority,
+            owner: job.owner,
+            returnvalue: None,
+            failed_reason: None,
+          },
+        );
+        Ok(true)
+      })
+    }
+
+    fn read_job(&self, queue: &str, id: &str) -> FdbFuture<'_, Option<FdbJobSnapshot>> {
+      let key = (queue.to_string(), id.to_string());
+      Box::pin(async move {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(state.jobs.get(&key).map(|job| FdbJobSnapshot {
+          status: job.status,
+          created_at_ms: 100,
+          priority: job.priority,
+          finished_at_ms: (job.status == FdbJobStatus::Completed).then_some(200),
+          payload_chunks: 1,
+          payload: Some(job.payload.clone()),
+          returnvalue: job.returnvalue.clone(),
+          failed_reason: job.failed_reason.clone(),
+        }))
+      })
+    }
+
+    fn claim(
+      &self,
+      _queue: &str,
+      _shard: u32,
+      _token: &str,
+      _ttl: Duration,
+    ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
+      Box::pin(async { Ok(None) })
+    }
+
+    fn renew(&self, _queue: &str, _id: &str, _token: &str, _ttl: Duration) -> FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn finish(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _token: &str,
+      _outcome: FdbJobOutcome,
+    ) -> FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn requeue_expired(&self, _queue: &str, _id: &str, _expiry_ms: i64) -> FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn counts(&self, queue: &str) -> FdbFuture<'_, FdbQueueCounts> {
+      let queue = queue.to_string();
+      Box::pin(async move {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts = FdbQueueCounts::default();
+        for ((job_queue, _), job) in &state.jobs {
+          if *job_queue != queue {
+            continue;
+          }
+          match job.status {
+            FdbJobStatus::Pending => counts.backlog = counts.backlog.saturating_add(1),
+            FdbJobStatus::Queued => counts.queued = counts.queued.saturating_add(1),
+            FdbJobStatus::Active => counts.active = counts.active.saturating_add(1),
+            FdbJobStatus::Completed => counts.completed = counts.completed.saturating_add(1),
+            FdbJobStatus::Failed => counts.failed = counts.failed.saturating_add(1),
+            FdbJobStatus::Cancelled => {}
+          }
+        }
+        Ok(counts)
+      })
+    }
+
+    fn sweep_expired(&self, _queue: &str) -> FdbFuture<'_, FdbSweepSummary> {
+      Box::pin(async { Ok(FdbSweepSummary::default()) })
+    }
+
+    fn ready_shards(&self, _queue: &str) -> FdbFuture<'_, Option<Vec<u32>>> {
+      Box::pin(async { Ok(Some(Vec::new())) })
+    }
+  }
+
+  #[tokio::test]
+  async fn fdb_queue_service_enqueues_reads_and_reports_readiness() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    assert_eq!(queue.backend_kind(), QueueBackendKind::Fdb);
+    assert!(queue.scrape_queue().is_fdb());
+    assert!(queue.readiness().await.is_ok());
+
+    let data = ScrapeJobData {
+      mode: JobMode::SingleUrls,
+      url: "https://example.com/fdb".to_string(),
+      team_id: "team-fdb".to_string(),
+      priority: Some(12),
+      ..ScrapeJobData::default()
+    };
+    let id = queue
+      .add_scrape_job(data.clone(), None)
+      .await
+      .expect("enqueue fdb job");
+    {
+      let state = client.state.lock().unwrap_or_else(|e| e.into_inner());
+      let job = state
+        .jobs
+        .get(&(FDB_SCRAPE_QUEUE_NAME.to_string(), id.clone()))
+        .expect("stored fdb job");
+      assert_eq!(job.status, FdbJobStatus::Queued);
+      assert_eq!(job.priority, 12);
+      assert_eq!(job.owner.as_deref(), Some("team-fdb"));
+      assert_eq!(
+        job.payload.get("url"),
+        Some(&Value::String("https://example.com/fdb".into()))
+      );
+      assert_eq!(
+        job.payload.get("mode"),
+        Some(&Value::String("single_urls".into()))
+      );
+    }
+    assert_eq!(
+      queue
+        .scrape_queue()
+        .get_job_state(&id)
+        .await
+        .expect("state"),
+      JobState::Waiting
+    );
+    let counts = queue.scrape_queue().get_job_counts().await.expect("counts");
+    assert_eq!(counts.waiting, 1);
+    assert_eq!(counts.active, 0);
+
+    client.insert_completed(
+      FDB_SCRAPE_QUEUE_NAME,
+      "done-1",
+      serde_json::to_value(&data).unwrap_or(Value::Null),
+      serde_json::json!({"markdown": "hello"}),
+    );
+    let job = queue
+      .scrape_queue()
+      .get_job("done-1")
+      .await
+      .expect("read job")
+      .expect("job exists");
+    assert_eq!(job.id(), "done-1");
+    assert_eq!(job.returnvalue(), r#"{"markdown":"hello"}"#);
+    assert_eq!(
+      job.data().get("url"),
+      Some(&Value::String("https://example.com/fdb".into()))
+    );
+
+    let metrics = queue.backend_metrics().await.expect("metrics");
+    assert!(metrics.contains("nuq_fdb_queue_scrape_job_count{status=\"queued\"} 1"));
+    assert!(metrics.contains("firecrawl_nuq_fdb_pending_jobs 1"));
+
+    client
+      .fail_health
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(queue.readiness().await.is_err());
+    client
+      .fail_health
+      .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(queue.readiness().await.is_ok());
+  }
+
+  #[tokio::test]
+  async fn fdb_crawl_jobs_use_the_scrape_queue_and_sitemap_camel_case_key() {
+    let client = Arc::new(FakeFdbClient::new());
+    let queue = QueueService::connect_fdb(client.clone(), FdbQueueOptions::default());
+    let data = ScrapeJobData {
+      mode: JobMode::KickoffSitemap,
+      url: "https://example.com/sitemap.xml".to_string(),
+      sitemap_url: Some("https://example.com/sitemap.xml".to_string()),
+      team_id: "team-fdb".to_string(),
+      ..ScrapeJobData::default()
+    };
+    let id = queue
+      .add_crawl_job(data, Some(15))
+      .await
+      .expect("enqueue sitemap kickoff");
+    let state = client.state.lock().unwrap_or_else(|e| e.into_inner());
+    let job = state
+      .jobs
+      .get(&(FDB_SCRAPE_QUEUE_NAME.to_string(), id))
+      .expect("sitemap job stored in scrape queue");
+    assert_eq!(job.priority, 15);
+    assert_eq!(
+      job.payload.get("sitemapUrl"),
+      Some(&Value::String("https://example.com/sitemap.xml".into()))
+    );
   }
 }

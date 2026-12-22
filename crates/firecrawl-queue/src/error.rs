@@ -22,6 +22,10 @@ pub enum QueueError {
   )]
   FoundationDbUnavailable,
 
+  /// A FoundationDB queue operation failed or the backend is unavailable.
+  #[error("FoundationDB queue error: {0}")]
+  FoundationDb(String),
+
   /// A BullMQ queue operation failed.
   #[error("bullmq error: {0}")]
   BullMq(#[from] bullmq::Error),

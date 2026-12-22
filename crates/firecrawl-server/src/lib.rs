@@ -59,9 +59,7 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
   if !parse::upload_storage_configured(&config) {
     return Err(ServerError::UploadStorage);
   }
-  let queue = QueueService::connect(&config)
-    .await
-    .map_err(|error| ServerError::Queue(error.to_string()))?;
+  let queue = connect_queue(&config).await?;
   let store = CrawlStore::connect(&config)
     .await
     .map_err(|error| ServerError::Store(error.to_string()))?;
@@ -96,6 +94,30 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
     .await;
   firecrawl_scrape::shutdown_browser().await;
   served.map_err(|error| ServerError::Serve(error.to_string()))
+}
+
+/// Selects the queue backend from `NUQ_BACKEND` / `FDB_CLUSTER_FILE`:
+/// Redis BullMQ by default, or the FoundationDB NuQ queue through the
+/// worker's native adapter when FDB is configured.
+async fn connect_queue(config: &Config) -> Result<QueueService, ServerError> {
+  connect_queue_for(firecrawl_queue::queue::QueueBackendKind::from_env(), config).await
+}
+
+async fn connect_queue_for(
+  kind: firecrawl_queue::queue::QueueBackendKind,
+  config: &Config,
+) -> Result<QueueService, ServerError> {
+  match kind {
+    firecrawl_queue::queue::QueueBackendKind::Redis => QueueService::connect(config)
+      .await
+      .map_err(|error| ServerError::Queue(error.to_string())),
+    firecrawl_queue::queue::QueueBackendKind::Fdb => {
+      let runtime = firecrawl_worker::FdbRuntimeConfig::from_env();
+      let client = firecrawl_worker::fdb_runtime::open_native_backend(config, &runtime)
+        .map_err(|error| ServerError::Queue(error.to_string()))?;
+      Ok(QueueService::connect_fdb(client, runtime.queue))
+    }
+  }
 }
 
 async fn bind_listener(host: &str, port: u16, backlog: u32) -> std::io::Result<TcpListener> {
@@ -170,5 +192,22 @@ mod tests {
     let rendered = error.to_string();
     assert!(rendered.contains("localhost:3002"));
     assert!(rendered.contains("busy"));
+  }
+
+  #[cfg(not(all(feature = "fdb-native", target_os = "linux")))]
+  #[tokio::test]
+  async fn selecting_fdb_backend_without_native_build_reports_queue_error() {
+    let config = firecrawl_types::Config::from_env();
+    let result =
+      super::connect_queue_for(firecrawl_queue::queue::QueueBackendKind::Fdb, &config).await;
+    match result {
+      Err(super::ServerError::Queue(message)) => {
+        assert!(
+          message.contains("FoundationDB"),
+          "unexpected message: {message}"
+        );
+      }
+      other => panic!("expected queue error, got {other:?}"),
+    }
   }
 }

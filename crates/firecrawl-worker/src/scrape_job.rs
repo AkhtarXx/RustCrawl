@@ -7,6 +7,8 @@
 //! behavior: redirect guarding, URL locking, link discovery, crawl bookkeeping
 //! and the per-page webhooks.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -322,12 +324,31 @@ fn slot_retry_delay(wait: Duration, outstanding: u64) -> Duration {
 /// jobs" (`withZeroDataRetention` → `withTraceContextAsync` →
 /// `withSpan("worker.scrape.process", …)`, scrape-worker.ts), plus the
 /// `jobDurationSeconds` / `recordScrapeJobFinished` metrics.
+/// Defers a paced crawl page to a later timestamp. BullMQ moves the real job
+/// back to the delayed set; the FoundationDB worker records the timestamp and
+/// sleeps while its lease heartbeat keeps the claim alive.
+pub(crate) trait JobDelay: Sync {
+  fn defer(
+    &self,
+    timestamp_ms: u64,
+  ) -> Pin<Box<dyn Future<Output = Result<(), bullmq::Error>> + Send + '_>>;
+}
+
+impl JobDelay for bullmq::Job {
+  fn defer(
+    &self,
+    timestamp_ms: u64,
+  ) -> Pin<Box<dyn Future<Output = Result<(), bullmq::Error>> + Send + '_>> {
+    Box::pin(async move { bullmq::Job::move_to_delayed(self, timestamp_ms).await })
+  }
+}
+
 pub(crate) async fn process_scrape_job(
   state: &crate::WorkerState,
-  job: &bullmq::Job,
+  job_id: &str,
   data: &Value,
+  delay: &dyn JobDelay,
 ) -> Result<Value, bullmq::Error> {
-  let job_id = job.id();
   let input = ScrapeJobInput::parse(data)
     .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
   tracing::info!(job_id, url = %input.url, crawl_id = ?input.crawl_id, "🐂 Worker taking job");
@@ -358,7 +379,7 @@ pub(crate) async fn process_scrape_job(
       firecrawl_telemetry::with_span_result(
         "scrape.job",
         attributes,
-        process_scrape_job_scoped(state, job, input),
+        process_scrape_job_scoped(state, job_id, input, delay),
       ),
     ),
   ))
@@ -374,10 +395,10 @@ pub(crate) async fn process_scrape_job(
 /// The unwrapped job body (`processJobWithTracing`'s `processJob` half).
 async fn process_scrape_job_scoped(
   state: &crate::WorkerState,
-  job: &bullmq::Job,
+  job_id: &str,
   mut input: ScrapeJobInput,
+  delay: &dyn JobDelay,
 ) -> Result<Value, bullmq::Error> {
-  let job_id = job.id();
   // The stored crawl: fetched once, kept as JSON for field reads.
   let mut stored = None;
   if let Some(crawl_id) = input.crawl_id.as_deref() {
@@ -438,7 +459,7 @@ async fn process_scrape_job_scoped(
 
   // `delay` and `maxConcurrency`: a page whose crawl has no free slot goes
   // back to the queue instead of blocking a worker slot.
-  let (slots, delay) = stored
+  let (slots, slot_delay) = stored
     .as_ref()
     .map(crawl_pacing)
     .unwrap_or((None, Duration::ZERO));
@@ -461,8 +482,8 @@ async fn process_scrape_job_scoped(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .saturating_add(retry_in);
-      job
-        .move_to_delayed(u64::try_from(retry_at.as_millis()).unwrap_or(u64::MAX))
+      delay
+        .defer(u64::try_from(retry_at.as_millis()).unwrap_or(u64::MAX))
         .await?;
       return Err(bullmq::Error::Delayed);
     }
@@ -471,7 +492,7 @@ async fn process_scrape_job_scoped(
   if let Some(crawl_id) = paced_crawl.as_deref()
     && let Err(err) = state
       .redis
-      .release_crawl_slot(crawl_id, job_id, delay)
+      .release_crawl_slot(crawl_id, job_id, slot_delay)
       .await
   {
     tracing::warn!(

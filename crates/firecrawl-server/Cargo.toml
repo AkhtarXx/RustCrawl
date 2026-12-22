@@ -16,6 +16,10 @@ version.workspace = true
 name = "firecrawl-api"
 path = "src/main.rs"
 
+[features]
+# Native FoundationDB NuQ backend (Linux); forwards to the worker's adapter.
+fdb-native = ["firecrawl-worker/fdb-native"]
+
 [dependencies]
 firecrawl-types = { path = "../firecrawl-types" }
 firecrawl-scrape = { path = "../firecrawl-scrape" }
