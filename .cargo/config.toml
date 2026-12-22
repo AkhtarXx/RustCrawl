@@ -1,0 +1,5 @@
+[env]
+# Debug-build async futures in the service/core wiring and Chromium tests need
+# more than the default 2 MiB test-thread stack; CI and local cargo test runs
+# inherit this value.
+RUST_MIN_STACK = "16777216"

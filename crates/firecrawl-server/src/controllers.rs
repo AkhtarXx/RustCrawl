@@ -810,8 +810,6 @@ pub async fn scrape_controller(
     Ok(opened) => opened,
     Err(response) => return Ok(response),
   };
-  let ctx = opened.ctx.clone();
-
   let contributed = service.requests.top_level_fields(RequestKind::Scrape);
   let contributed_options = service.requests.scrape_options_fields();
   let core_body = strip_contributed_fields(opened.body.clone(), &contributed, &contributed_options);
@@ -1167,7 +1165,6 @@ pub async fn crawl_controller(
   ctx.zero_data_retention = request
     .zero_data_retention
     .unwrap_or(ctx.zero_data_retention);
-  let zero_data_retention = ctx.zero_data_retention;
   let ctx_value = context_value(&ctx);
   let request_id = ctx.request_id.clone();
 
@@ -1185,7 +1182,7 @@ pub async fn crawl_controller(
   }
 
   let id = Uuid::now_v7().to_string();
-  let zero_data_retention = request.zero_data_retention.unwrap_or(false);
+  let zero_data_retention = ctx.zero_data_retention;
 
   // The prompt flow of crawl.ts: enhance the prompt with the site's URL
   // structure (up to 50 links), generate crawler options from it, then hold
@@ -2150,7 +2147,6 @@ pub async fn batch_scrape_controller(
   ctx.zero_data_retention = request
     .zero_data_retention
     .unwrap_or(ctx.zero_data_retention);
-  let zero_data_retention = ctx.zero_data_retention;
   let ctx_value = context_value(&ctx);
   let request_id = ctx.request_id.clone();
 
@@ -2226,7 +2222,7 @@ pub async fn batch_scrape_controller(
   } else {
     BATCH_JOB_PRIORITY
   };
-  let zero_data_retention = request.zero_data_retention.unwrap_or(false);
+  let zero_data_retention = ctx.zero_data_retention;
 
   // The stored crawl this batch runs under: the append target when appending,
   // otherwise a fresh record (`crawlerOptions: null` marks a batch scrape).

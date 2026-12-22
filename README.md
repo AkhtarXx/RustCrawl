@@ -43,7 +43,7 @@ curl --fail-with-body http://127.0.0.1:13092/v2/scrape \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
 
-This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a Chromium sidecar, and the bundled RustXNG search service. Check `/health/readiness` to verify the API can write to Redis. Set `API_PUBLISH_HOST` to an explicit address for clients on other machines. If you set `TEST_API_KEY` in `.env`, send `Authorization: Bearer <your key>` with each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
+This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a Chromium sidecar, and the bundled RustXNG search service. Check `/health/readiness` to verify the API can reach its queue backend and write to Redis (when `NUQ_BACKEND=fdb` is selected, FDB health is checked first). Set `API_PUBLISH_HOST` to an explicit address for clients on other machines. If you set `TEST_API_KEY` in `.env`, send `Authorization: Bearer <your key>` with each API request. See [configuration and source builds](docs/CONFIGURATION.md) and the [RustXNG integration notes](docs/RUSTXNG.md).
 
 ## What runs in Rust
 
@@ -53,13 +53,13 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Crawl and map | Discovery, scope, robots rules, sitemaps, batches, and job status |
 | Documents | PDF and document parsing, isolated PDF text recovery, OCR for scanned PDFs and opt-in raster image OCR |
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
-| Job processing | Rust workers and BullMQ on Redis |
+| Job processing | Rust workers with BullMQ on Redis (default) or the optional FoundationDB NuQ backend and reconciler |
 
-The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 149 have a Rust reimplementation, 56 have a replacement, and 21 remain partial. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 167 have a Rust reimplementation, 56 have a replacement, and 3 remain partial. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 
-Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. The optional FoundationDB NuQ backend, provider extension layer and an independent bounded PDF fallback are implemented; core controller wiring for the service registry, live native FDB worker/server end-to-end runs and hosted S3/R2 upload verification remain open. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests)
+Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. The optional FoundationDB NuQ backend, provider extension layer and an independent bounded PDF fallback are implemented; service modules/request/worker-role wiring, true cross-site OOPIF frames and hosted S3/R2 upload verification remain open. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests)
 
 ## Contributing and licensing
 

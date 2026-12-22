@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use firecrawl_scrape::internal::InternalOptions;
 use firecrawl_search::{SearchKind, SearchQuery, SearchRequest, SearchResponse};
@@ -212,18 +211,6 @@ async fn service_search_response(
   // fallthrough as contributed `firecrawl-search` providers; `None` lets the
   // built-in dispatch answer instead.
   firecrawl_search::filter_contributed_response(response, &query, kind)
-}
-
-fn invalid_body(reason: &str) -> Response {
-  (
-    StatusCode::BAD_REQUEST,
-    Json(json!({
-      "success": false,
-      "error": "Invalid request body",
-      "details": [{ "message": reason }],
-    })),
-  )
-    .into_response()
 }
 
 /// `getItemsToScrape` + `scrapeSearchResults` + `mergeScrapedContent`: scrapes
