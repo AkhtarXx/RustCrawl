@@ -49,6 +49,7 @@ chrono.workspace = true
 futures.workspace = true
 hmac.workspace = true
 redis.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

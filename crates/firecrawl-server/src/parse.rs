@@ -14,9 +14,12 @@
 //! `parsePayloadMiddleware`, the 50 MB multer cap).
 //!
 //! Raster image OCR is gated by the deployment's IMAGE_OCR_ENABLED setting.
-//! The
-//! GCS storage driver is cloud-only: `PARSE_UPLOAD_STORAGE_DRIVER=gcs`
-//! disables the staged-upload routes with the storage guard's 404.
+//! Staged uploads use the in-memory `local` driver by default. Hosted storage
+//! is replaceable: `PARSE_UPLOAD_STORAGE_DRIVER=s3` selects the built-in
+//! S3-compatible driver (AWS S3, Cloudflare R2, MinIO) configured through
+//! `PARSE_UPLOAD_S3_*`, and an embedding host can register another driver with
+//! [`install_parse_upload_driver`]. The upstream cloud-only GCS driver is not
+//! included.
 //!
 //! Billing, agent interop, cost tracking, spans and the team concurrency
 //! semaphore of the original parse flow are hosted-service concerns;
@@ -24,8 +27,8 @@
 //! `noLimits`), so the port proceeds straight to the scrape pipeline with
 //! `internal.is_parse = true` and `internal.uploaded_file` set.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::multipart::{Multipart, MultipartError};
 use axum::extract::{FromRequest, Path, Query, Request, State};
@@ -33,15 +36,17 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Json;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
 use firecrawl_scrape::internal::{InternalOptions, UploadedFile, UploadedFileKind};
 use firecrawl_scrape::meta::Engine;
 use firecrawl_types::document::True;
 use firecrawl_types::options::{Format, ScrapeOptions};
 use firecrawl_types::{Config, Document};
+use futures::StreamExt as _;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::country::{ClientIp, check_country};
@@ -516,8 +521,11 @@ pub struct UploadTarget {
 pub type UploadFuture<'a, T> =
   std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// Driver for externally staged objects. Read implementations must enforce
-/// the byte bound during transfer. Delete must be idempotent for retries.
+/// Driver for staged uploads. Read implementations must enforce the byte bound
+/// during transfer. Delete must be idempotent for retries. A driver may also
+/// accept direct PUT bodies through the API server by implementing
+/// [`ParseUploadDriver::supports_direct_upload`] and
+/// [`ParseUploadDriver::receive`].
 pub trait ParseUploadDriver: Send + Sync {
   fn prepare<'a>(
     &'a self,
@@ -525,15 +533,36 @@ pub trait ParseUploadDriver: Send + Sync {
     content_type: Option<&'a str>,
     expires_at_ms: i64,
   ) -> UploadFuture<'a, UploadTarget>;
+  /// Whether `PUT /v2/parse/upload/:uploadId` is enabled for this driver. When
+  /// false (the default), the route answers 404 like the original's
+  /// `parseLocalUploadStorageGuard`.
+  fn supports_direct_upload(&self) -> bool {
+    false
+  }
+  /// Optional direct-upload handler. `None` (the default) disables the route.
+  fn receive<'a>(
+    &'a self,
+    object: &'a StoredUploadRef,
+    body: &'a [u8],
+  ) -> Option<UploadFuture<'a, ()>> {
+    let _ = (object, body);
+    None
+  }
   fn read<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, Vec<u8>>;
   fn delete<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, ()>;
 }
 
-type InstalledUploadDriver = (&'static str, Box<dyn ParseUploadDriver>);
-static UPLOAD_DRIVER: std::sync::OnceLock<InstalledUploadDriver> = std::sync::OnceLock::new();
+static UPLOAD_DRIVERS: OnceLock<Mutex<HashMap<&'static str, Arc<dyn ParseUploadDriver>>>> =
+  OnceLock::new();
+
+fn upload_drivers() -> &'static Mutex<HashMap<&'static str, Arc<dyn ParseUploadDriver>>> {
+  UPLOAD_DRIVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Register a non-local driver before the server starts listening. Select the
 /// same name in PARSE_UPLOAD_STORAGE_DRIVER on all instances that use it.
+/// Multiple drivers may be registered under distinct names; a duplicate name is
+/// rejected.
 pub fn install_parse_upload_driver(
   name: &'static str,
   driver: Box<dyn ParseUploadDriver>,
@@ -546,14 +575,52 @@ pub fn install_parse_upload_driver(
   {
     return Err("invalid external upload storage name");
   }
-  UPLOAD_DRIVER
-    .set((name, driver))
-    .map_err(|_| "external upload storage already registered")
+  let mut drivers = upload_drivers()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if drivers.contains_key(name) {
+    return Err("external upload storage already registered");
+  }
+  drivers.insert(name, Arc::from(driver));
+  Ok(())
 }
 
-fn external_driver(config: &Config) -> Option<&'static dyn ParseUploadDriver> {
-  let (name, driver) = UPLOAD_DRIVER.get()?;
-  (*name == driver_name(config)).then_some(driver.as_ref())
+static BUILTIN_S3_DRIVER: OnceLock<Option<Arc<S3UploadDriver>>> = OnceLock::new();
+
+fn builtin_s3_driver() -> Option<Arc<S3UploadDriver>> {
+  BUILTIN_S3_DRIVER
+    .get_or_init(|| match S3UploadConfig::from_env() {
+      Ok(config) => match S3UploadDriver::new(config) {
+        Ok(driver) => Some(Arc::new(driver)),
+        Err(error) => {
+          tracing::warn!(%error, "Invalid S3 parse upload storage configuration");
+          None
+        }
+      },
+      Err(error) => {
+        tracing::debug!(%error, "S3 parse upload storage is not configured");
+        None
+      }
+    })
+    .clone()
+}
+
+/// The selected driver when it is not `local`: either a host-registered driver
+/// or the built-in S3-compatible driver (`PARSE_UPLOAD_STORAGE_DRIVER=s3`).
+fn external_driver(config: &Config) -> Option<Arc<dyn ParseUploadDriver>> {
+  let name = driver_name(config);
+  if name == "local" {
+    return None;
+  }
+  if let Ok(drivers) = upload_drivers().lock()
+    && let Some(driver) = drivers.get(name)
+  {
+    return Some(Arc::clone(driver));
+  }
+  if name == "s3" {
+    return builtin_s3_driver().map(|driver| driver as Arc<dyn ParseUploadDriver>);
+  }
+  None
 }
 
 pub(crate) fn upload_storage_configured(config: &Config) -> bool {
@@ -562,19 +629,26 @@ pub(crate) fn upload_storage_configured(config: &Config) -> bool {
 
 const STORAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-async fn storage_result<T>(future: UploadFuture<'_, T>) -> Result<T, String> {
-  tokio::time::timeout(STORAGE_DEADLINE, future)
+async fn storage_result_with_deadline<T>(
+  future: UploadFuture<'_, T>,
+  deadline: std::time::Duration,
+) -> Result<T, String> {
+  tokio::time::timeout(deadline, future)
     .await
     .map_err(|_| "Upload storage timed out.".to_string())?
+}
+
+async fn storage_result<T>(future: UploadFuture<'_, T>) -> Result<T, String> {
+  storage_result_with_deadline(future, STORAGE_DEADLINE).await
 }
 
 async fn delete_staged_object(config: &Config, stored: &StoredUploadRef) {
   if local_driver_enabled(config) {
     delete_local_upload(&stored.upload_id);
   } else if let Some(driver) = external_driver(config)
-    && storage_result(driver.delete(stored)).await.is_err()
+    && let Err(error) = storage_result(driver.delete(stored)).await
   {
-    tracing::warn!(upload_id = %stored.upload_id, "Failed to delete staged upload");
+    tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to delete staged upload");
   }
 }
 
@@ -682,6 +756,668 @@ fn commit_local_upload(
       max_bytes,
     },
   );
+}
+
+// ---------------------------------------------------------------------------
+// The built-in S3-compatible storage driver (AWS S3, Cloudflare R2, MinIO).
+// ---------------------------------------------------------------------------
+
+const S3_DEFAULT_REGION: &str = "us-east-1";
+const S3_DEFAULT_URL_TTL_SECONDS: u64 = 600;
+const S3_MAX_URL_TTL_SECONDS: u64 = 604_800;
+const S3_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 3_000;
+const S3_DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const S3_MAX_ATTEMPTS: u32 = 5;
+const S3_DEFAULT_RETRY_BASE_DELAY_MS: u64 = 100;
+const S3_MAX_RETRY_BASE_DELAY_MS: u64 = 5_000;
+const S3_EMPTY_PAYLOAD_SHA256: &str =
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Configuration for the built-in S3-compatible upload driver
+/// (`PARSE_UPLOAD_STORAGE_DRIVER=s3`). [`S3UploadConfig::from_env`] reads the
+/// `PARSE_UPLOAD_S3_*` variables; tests and embedding hosts can construct it
+/// directly.
+#[derive(Clone)]
+pub struct S3UploadConfig {
+  /// Bucket that stores `parse-uploads/<team>/<uploadId>/<filename>` objects.
+  pub bucket: String,
+  /// SigV4 region (`auto` for Cloudflare R2, `us-east-1` by default).
+  pub region: String,
+  /// Custom S3-compatible endpoint (R2, MinIO, a local mock). Requests use
+  /// path-style URLs against this endpoint. When unset, requests go to
+  /// `https://<bucket>.s3.<region>.amazonaws.com`.
+  pub endpoint: Option<String>,
+  pub access_key_id: String,
+  pub secret_access_key: String,
+  pub session_token: Option<String>,
+  /// Lifetime of the presigned PUT URL, bounded by the uploadRef expiry.
+  pub url_ttl_seconds: u64,
+  /// Per-attempt HTTP request timeout.
+  pub request_timeout_ms: u64,
+  /// Total attempts for transient HTTP failures and transport errors.
+  pub max_attempts: u32,
+  /// Base backoff delay; the nth retry waits `base * 2^(n-1)` ms.
+  pub retry_base_delay_ms: u64,
+}
+
+impl std::fmt::Debug for S3UploadConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("S3UploadConfig")
+      .field("bucket", &self.bucket)
+      .field("region", &self.region)
+      .field("endpoint", &self.endpoint)
+      .field("access_key_id", &self.access_key_id)
+      .field("secret_access_key", &"<redacted>")
+      .field(
+        "session_token",
+        &self.session_token.as_ref().map(|_| "<redacted>"),
+      )
+      .field("url_ttl_seconds", &self.url_ttl_seconds)
+      .field("request_timeout_ms", &self.request_timeout_ms)
+      .field("max_attempts", &self.max_attempts)
+      .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+      .finish()
+  }
+}
+
+fn parse_env_u64(value: Option<String>, name: &str, default: u64) -> Result<u64, String> {
+  match value {
+    None => Ok(default),
+    Some(raw) => raw
+      .trim()
+      .parse::<u64>()
+      .map_err(|_| format!("{name} must be a positive integer")),
+  }
+}
+
+impl S3UploadConfig {
+  /// Reads the S3-compatible driver configuration from `PARSE_UPLOAD_S3_*`.
+  pub fn from_env() -> Result<Self, String> {
+    Self::from_lookup(|name| std::env::var(name).ok())
+  }
+
+  fn from_lookup<F>(lookup: F) -> Result<Self, String>
+  where
+    F: Fn(&str) -> Option<String>,
+  {
+    let get = |name: &str| {
+      lookup(name)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    };
+    let required =
+      |name: &str| get(name).ok_or_else(|| format!("{name} is required for the s3 upload driver"));
+    let config = Self {
+      bucket: required("PARSE_UPLOAD_S3_BUCKET")?,
+      region: get("PARSE_UPLOAD_S3_REGION").unwrap_or_else(|| S3_DEFAULT_REGION.to_string()),
+      endpoint: get("PARSE_UPLOAD_S3_ENDPOINT"),
+      access_key_id: required("PARSE_UPLOAD_S3_ACCESS_KEY_ID")?,
+      secret_access_key: required("PARSE_UPLOAD_S3_SECRET_ACCESS_KEY")?,
+      session_token: get("PARSE_UPLOAD_S3_SESSION_TOKEN"),
+      url_ttl_seconds: parse_env_u64(
+        get("PARSE_UPLOAD_S3_URL_TTL_SECONDS"),
+        "PARSE_UPLOAD_S3_URL_TTL_SECONDS",
+        S3_DEFAULT_URL_TTL_SECONDS,
+      )?,
+      request_timeout_ms: parse_env_u64(
+        get("PARSE_UPLOAD_S3_REQUEST_TIMEOUT_MS"),
+        "PARSE_UPLOAD_S3_REQUEST_TIMEOUT_MS",
+        S3_DEFAULT_REQUEST_TIMEOUT_MS,
+      )?,
+      max_attempts: u32::try_from(parse_env_u64(
+        get("PARSE_UPLOAD_S3_MAX_ATTEMPTS"),
+        "PARSE_UPLOAD_S3_MAX_ATTEMPTS",
+        u64::from(S3_DEFAULT_MAX_ATTEMPTS),
+      )?)
+      .map_err(|_| "PARSE_UPLOAD_S3_MAX_ATTEMPTS is out of range".to_string())?,
+      retry_base_delay_ms: parse_env_u64(
+        get("PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS"),
+        "PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS",
+        S3_DEFAULT_RETRY_BASE_DELAY_MS,
+      )?,
+    };
+    config.validate()?;
+    Ok(config)
+  }
+
+  fn validate(&self) -> Result<(), String> {
+    if self.bucket.is_empty()
+      || self.bucket.contains('/')
+      || self.bucket.chars().any(char::is_whitespace)
+    {
+      return Err(
+        "PARSE_UPLOAD_S3_BUCKET must be a bucket name without slashes or whitespace".to_string(),
+      );
+    }
+    if self.region.is_empty() || self.region.chars().any(char::is_whitespace) {
+      return Err("PARSE_UPLOAD_S3_REGION must not be empty or contain whitespace".to_string());
+    }
+    if self.access_key_id.is_empty() || self.secret_access_key.is_empty() {
+      return Err("S3 credentials must not be empty".to_string());
+    }
+    if self.url_ttl_seconds == 0 || self.url_ttl_seconds > S3_MAX_URL_TTL_SECONDS {
+      return Err(format!(
+        "PARSE_UPLOAD_S3_URL_TTL_SECONDS must be between 1 and {S3_MAX_URL_TTL_SECONDS}"
+      ));
+    }
+    if self.request_timeout_ms == 0 {
+      return Err("PARSE_UPLOAD_S3_REQUEST_TIMEOUT_MS must be at least 1".to_string());
+    }
+    if self.max_attempts == 0 || self.max_attempts > S3_MAX_ATTEMPTS {
+      return Err(format!(
+        "PARSE_UPLOAD_S3_MAX_ATTEMPTS must be between 1 and {S3_MAX_ATTEMPTS}"
+      ));
+    }
+    if self.retry_base_delay_ms > S3_MAX_RETRY_BASE_DELAY_MS {
+      return Err(format!(
+        "PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS must be at most {S3_MAX_RETRY_BASE_DELAY_MS}"
+      ));
+    }
+    if let Some(endpoint) = &self.endpoint {
+      let url = url::Url::parse(endpoint)
+        .map_err(|error| format!("PARSE_UPLOAD_S3_ENDPOINT is not a valid URL: {error}"))?;
+      if !matches!(url.scheme(), "http" | "https") {
+        return Err("PARSE_UPLOAD_S3_ENDPOINT must use http or https".to_string());
+      }
+      if url.host_str().is_none() {
+        return Err("PARSE_UPLOAD_S3_ENDPOINT must include a host".to_string());
+      }
+      if !url.username().is_empty() || url.password().is_some() {
+        return Err("PARSE_UPLOAD_S3_ENDPOINT must not include credentials".to_string());
+      }
+      if url.query().is_some() || url.fragment().is_some() {
+        return Err("PARSE_UPLOAD_S3_ENDPOINT must not include a query or fragment".to_string());
+      }
+    }
+    Ok(())
+  }
+
+  fn object_location(&self, object_path: &str) -> Result<S3ObjectLocation, String> {
+    let key = object_path.trim_start_matches('/');
+    if key.is_empty() {
+      return Err("S3 object path must not be empty".to_string());
+    }
+    let encoded_key = s3_uri_encode(key, false);
+    if let Some(endpoint) = &self.endpoint {
+      let url =
+        url::Url::parse(endpoint).map_err(|error| format!("invalid S3 endpoint: {error}"))?;
+      let host_name = url
+        .host_str()
+        .ok_or_else(|| "S3 endpoint is missing a host".to_string())?;
+      let host = match url.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name.to_string(),
+      };
+      let base_path = url.path().trim_end_matches('/');
+      let canonical_uri = format!(
+        "{base_path}/{}/{}",
+        s3_uri_encode(&self.bucket, false),
+        encoded_key
+      );
+      let base_url = format!("{}://{host}{canonical_uri}", url.scheme());
+      Ok(S3ObjectLocation {
+        base_url,
+        canonical_uri,
+        host,
+      })
+    } else {
+      let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
+      let canonical_uri = format!("/{encoded_key}");
+      let base_url = format!("https://{host}{canonical_uri}");
+      Ok(S3ObjectLocation {
+        base_url,
+        canonical_uri,
+        host,
+      })
+    }
+  }
+}
+
+struct S3ObjectLocation {
+  base_url: String,
+  canonical_uri: String,
+  host: String,
+}
+
+/// RFC 3986 percent-encoding for SigV4 (`/` is kept in canonical paths and
+/// encoded in query values).
+fn s3_uri_encode(input: &str, encode_slash: bool) -> String {
+  let mut encoded = String::with_capacity(input.len());
+  for byte in input.bytes() {
+    let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+    if unreserved || (!encode_slash && byte == b'/') {
+      encoded.push(char::from(byte));
+    } else {
+      encoded.push_str(&format!("%{byte:02X}"));
+    }
+  }
+  encoded
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+  let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+  for byte in bytes {
+    out.push_str(&format!("{byte:02x}"));
+  }
+  out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+  let mut hasher = Sha256::new();
+  hasher.update(data);
+  hex_encode(&hasher.finalize())
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+  let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) else {
+    return [0u8; 32];
+  };
+  mac.update(data);
+  let bytes = mac.finalize().into_bytes();
+  let mut out = [0u8; 32];
+  for (slot, byte) in out.iter_mut().zip(bytes.iter()) {
+    *slot = *byte;
+  }
+  out
+}
+
+fn s3_signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+  let initial = format!("AWS4{secret}");
+  let date_key = hmac_sha256(initial.as_bytes(), date.as_bytes());
+  let region_key = hmac_sha256(&date_key, region.as_bytes());
+  let service_key = hmac_sha256(&region_key, b"s3");
+  hmac_sha256(&service_key, b"aws4_request")
+}
+
+fn s3_credential_scope(date: &str, region: &str) -> String {
+  format!("{date}/{region}/s3/aws4_request")
+}
+
+fn s3_string_to_sign(amz_date: &str, scope: &str, canonical_request: &str) -> String {
+  format!(
+    "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+    sha256_hex(canonical_request.as_bytes())
+  )
+}
+
+/// Builds the presigned-URL query string (including `X-Amz-Signature`) for a
+/// SigV4 query-string authenticated request with an unsigned payload.
+fn s3_presigned_query(
+  config: &S3UploadConfig,
+  method: &str,
+  host: &str,
+  canonical_uri: &str,
+  now: DateTime<Utc>,
+  expires_in_secs: u64,
+) -> String {
+  let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+  let date = now.format("%Y%m%d").to_string();
+  let scope = s3_credential_scope(&date, &config.region);
+  let mut params: Vec<(String, String)> = vec![
+    (
+      "X-Amz-Algorithm".to_string(),
+      "AWS4-HMAC-SHA256".to_string(),
+    ),
+    (
+      "X-Amz-Credential".to_string(),
+      format!("{}/{scope}", config.access_key_id),
+    ),
+    ("X-Amz-Date".to_string(), amz_date.clone()),
+    ("X-Amz-Expires".to_string(), expires_in_secs.to_string()),
+    ("X-Amz-SignedHeaders".to_string(), "host".to_string()),
+  ];
+  if let Some(token) = &config.session_token {
+    params.push(("X-Amz-Security-Token".to_string(), token.clone()));
+  }
+  let mut sorted: Vec<(String, String)> = params
+    .into_iter()
+    .map(|(key, value)| (s3_uri_encode(&key, true), s3_uri_encode(&value, true)))
+    .collect();
+  sorted.sort();
+  let canonical_query = sorted
+    .iter()
+    .map(|(key, value)| format!("{key}={value}"))
+    .collect::<Vec<_>>()
+    .join("&");
+  let canonical_headers = format!("host:{host}\n");
+  let canonical_request = format!(
+    "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+  );
+  let string_to_sign = s3_string_to_sign(&amz_date, &scope, &canonical_request);
+  let signing_key = s3_signing_key(&config.secret_access_key, &date, &config.region);
+  let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+  format!("{canonical_query}&X-Amz-Signature={signature}")
+}
+
+struct S3SignedHeaders {
+  amz_date: String,
+  payload_hash: String,
+  authorization: String,
+  session_token: Option<String>,
+}
+
+/// Builds SigV4 `Authorization` plus the `x-amz-*` headers for a header-signed
+/// request.
+fn s3_sign_headers(
+  config: &S3UploadConfig,
+  method: &str,
+  host: &str,
+  canonical_uri: &str,
+  now: DateTime<Utc>,
+  payload_hash: &str,
+) -> S3SignedHeaders {
+  let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+  let date = now.format("%Y%m%d").to_string();
+  let scope = s3_credential_scope(&date, &config.region);
+  let mut headers: Vec<(&str, &str)> = vec![
+    ("host", host),
+    ("x-amz-content-sha256", payload_hash),
+    ("x-amz-date", &amz_date),
+  ];
+  if let Some(token) = &config.session_token {
+    headers.push(("x-amz-security-token", token));
+  }
+  headers.sort_by_key(|header| header.0);
+  let canonical_headers = headers
+    .iter()
+    .map(|(name, value)| format!("{name}:{value}\n"))
+    .collect::<Vec<_>>()
+    .join("");
+  let signed_headers = headers
+    .iter()
+    .map(|(name, _)| *name)
+    .collect::<Vec<_>>()
+    .join(";");
+  let canonical_request =
+    format!("{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+  let string_to_sign = s3_string_to_sign(&amz_date, &scope, &canonical_request);
+  let signing_key = s3_signing_key(&config.secret_access_key, &date, &config.region);
+  let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+  let authorization = format!(
+    "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+    config.access_key_id
+  );
+  S3SignedHeaders {
+    amz_date,
+    payload_hash: payload_hash.to_string(),
+    authorization,
+    session_token: config.session_token.clone(),
+  }
+}
+
+fn s3_signed_request(
+  client: &reqwest::Client,
+  method: reqwest::Method,
+  location: &S3ObjectLocation,
+  config: &S3UploadConfig,
+  payload_hash: &str,
+  now: DateTime<Utc>,
+  timeout: std::time::Duration,
+) -> reqwest::RequestBuilder {
+  let signed = s3_sign_headers(
+    config,
+    method.as_str(),
+    &location.host,
+    &location.canonical_uri,
+    now,
+    payload_hash,
+  );
+  let mut builder = client
+    .request(method, &location.base_url)
+    .timeout(timeout)
+    .header("x-amz-date", signed.amz_date)
+    .header("x-amz-content-sha256", signed.payload_hash)
+    .header("authorization", signed.authorization);
+  if let Some(token) = signed.session_token {
+    builder = builder.header("x-amz-security-token", token);
+  }
+  builder
+}
+
+fn s3_retryable_status(status: u16) -> bool {
+  matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+async fn read_s3_body(response: reqwest::Response, max_bytes: u64) -> Result<Vec<u8>, String> {
+  const TOO_LARGE: &str = "Uploaded file exceeds maximum size of 50MB.";
+  if let Some(length) = response.content_length()
+    && length > max_bytes
+  {
+    return Err(TOO_LARGE.to_string());
+  }
+  let mut stream = response.bytes_stream();
+  let mut data: Vec<u8> = Vec::new();
+  while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(|error| format!("S3 GET body failed: {}", error.without_url()))?;
+    let next_len = data.len().saturating_add(chunk.len());
+    if u64::try_from(next_len).unwrap_or(u64::MAX) > max_bytes {
+      return Err(TOO_LARGE.to_string());
+    }
+    data.extend_from_slice(&chunk);
+  }
+  Ok(data)
+}
+
+/// S3-compatible staged-upload driver with AWS Signature Version 4 signing.
+pub struct S3UploadDriver {
+  config: S3UploadConfig,
+  client: reqwest::Client,
+}
+
+impl std::fmt::Debug for S3UploadDriver {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("S3UploadDriver")
+      .field("config", &self.config)
+      .finish()
+  }
+}
+
+impl S3UploadDriver {
+  /// Validates `config` and builds the HTTP client.
+  pub fn new(config: S3UploadConfig) -> Result<Self, String> {
+    config.validate()?;
+    let client = reqwest::Client::builder()
+      .no_proxy()
+      .connect_timeout(std::time::Duration::from_millis(config.request_timeout_ms))
+      .build()
+      .map_err(|error| format!("failed to build S3 HTTP client: {error}"))?;
+    Ok(Self { config, client })
+  }
+
+  fn timeout(&self) -> std::time::Duration {
+    std::time::Duration::from_millis(self.config.request_timeout_ms)
+  }
+
+  async fn backoff(&self, retry_index: u32) {
+    let exponent = retry_index.min(10);
+    let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
+    let delay_ms = self.config.retry_base_delay_ms.saturating_mul(multiplier);
+    if delay_ms > 0 {
+      tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+  }
+
+  async fn put_object(&self, object: &StoredUploadRef, body: &[u8]) -> Result<(), String> {
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > object.max_bytes {
+      return Err("Uploaded file exceeds maximum size of 50MB.".to_string());
+    }
+    let location = self.config.object_location(&object.object_path)?;
+    let payload_hash = sha256_hex(body);
+    let timeout = self.timeout();
+    let mut last_error = "S3 PUT failed".to_string();
+    for attempt in 0..self.config.max_attempts {
+      if attempt > 0 {
+        self.backoff(attempt.saturating_sub(1)).await;
+      }
+      let request = s3_signed_request(
+        &self.client,
+        reqwest::Method::PUT,
+        &location,
+        &self.config,
+        &payload_hash,
+        Utc::now(),
+        timeout,
+      )
+      .header("content-type", "application/octet-stream")
+      .body(body.to_vec());
+      match request.send().await {
+        Ok(response) => {
+          let status = response.status().as_u16();
+          if (200..300).contains(&status) {
+            return Ok(());
+          }
+          last_error = format!("S3 PUT returned HTTP {status}");
+          if !s3_retryable_status(status) {
+            return Err(last_error);
+          }
+        }
+        Err(error) => {
+          last_error = format!("S3 PUT request failed: {}", error.without_url());
+        }
+      }
+    }
+    Err(last_error)
+  }
+
+  async fn read_object(&self, object: &StoredUploadRef) -> Result<Vec<u8>, String> {
+    let location = self.config.object_location(&object.object_path)?;
+    let timeout = self.timeout();
+    let mut last_error = "S3 GET failed".to_string();
+    for attempt in 0..self.config.max_attempts {
+      if attempt > 0 {
+        self.backoff(attempt.saturating_sub(1)).await;
+      }
+      let request = s3_signed_request(
+        &self.client,
+        reqwest::Method::GET,
+        &location,
+        &self.config,
+        S3_EMPTY_PAYLOAD_SHA256,
+        Utc::now(),
+        timeout,
+      );
+      match request.send().await {
+        Ok(response) => {
+          let status = response.status().as_u16();
+          if (200..300).contains(&status) {
+            return read_s3_body(response, object.max_bytes).await;
+          }
+          if status == 404 {
+            return Err(
+              "Uploaded file is not available. Upload the file before parsing.".to_string(),
+            );
+          }
+          last_error = format!("S3 GET returned HTTP {status}");
+          if !s3_retryable_status(status) {
+            return Err(last_error);
+          }
+        }
+        Err(error) => {
+          last_error = format!("S3 GET request failed: {}", error.without_url());
+        }
+      }
+    }
+    Err(last_error)
+  }
+
+  async fn delete_object(&self, object: &StoredUploadRef) -> Result<(), String> {
+    let location = self.config.object_location(&object.object_path)?;
+    let timeout = self.timeout();
+    let mut last_error = "S3 DELETE failed".to_string();
+    for attempt in 0..self.config.max_attempts {
+      if attempt > 0 {
+        self.backoff(attempt.saturating_sub(1)).await;
+      }
+      let request = s3_signed_request(
+        &self.client,
+        reqwest::Method::DELETE,
+        &location,
+        &self.config,
+        S3_EMPTY_PAYLOAD_SHA256,
+        Utc::now(),
+        timeout,
+      );
+      match request.send().await {
+        Ok(response) => {
+          let status = response.status().as_u16();
+          if (200..300).contains(&status) || status == 404 {
+            return Ok(());
+          }
+          last_error = format!("S3 DELETE returned HTTP {status}");
+          if !s3_retryable_status(status) {
+            return Err(last_error);
+          }
+        }
+        Err(error) => {
+          last_error = format!("S3 DELETE request failed: {}", error.without_url());
+        }
+      }
+    }
+    Err(last_error)
+  }
+}
+
+impl ParseUploadDriver for S3UploadDriver {
+  fn prepare<'a>(
+    &'a self,
+    object: &'a StoredUploadRef,
+    content_type: Option<&'a str>,
+    expires_at_ms: i64,
+  ) -> UploadFuture<'a, UploadTarget> {
+    Box::pin(async move {
+      let now = Utc::now();
+      let remaining_ms = expires_at_ms.saturating_sub(now.timestamp_millis());
+      if remaining_ms <= 0 {
+        return Err("Upload URL has already expired.".to_string());
+      }
+      let remaining_secs = u64::try_from(remaining_ms)
+        .unwrap_or(u64::MAX)
+        .div_ceil(1000);
+      let expires_in = self.config.url_ttl_seconds.min(remaining_secs).max(1);
+      let location = self.config.object_location(&object.object_path)?;
+      let query = s3_presigned_query(
+        &self.config,
+        "PUT",
+        &location.host,
+        &location.canonical_uri,
+        now,
+        expires_in,
+      );
+      let url = format!("{}?{query}", location.base_url);
+      let headers = BTreeMap::from([(
+        "Content-Type".to_string(),
+        content_type
+          .unwrap_or("application/octet-stream")
+          .to_string(),
+      )]);
+      Ok(UploadTarget {
+        url,
+        method: "PUT".to_string(),
+        headers,
+        fields: None,
+      })
+    })
+  }
+
+  fn supports_direct_upload(&self) -> bool {
+    true
+  }
+
+  fn receive<'a>(
+    &'a self,
+    object: &'a StoredUploadRef,
+    body: &'a [u8],
+  ) -> Option<UploadFuture<'a, ()>> {
+    Some(Box::pin(async move { self.put_object(object, body).await }))
+  }
+
+  fn read<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, Vec<u8>> {
+    Box::pin(async move { self.read_object(object).await })
+  }
+
+  fn delete<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, ()> {
+    Box::pin(async move { self.delete_object(object).await })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,7 +1891,7 @@ async fn resolve_upload_ref_body(
       .ok_or_else(|| bad_request("Upload storage is unavailable.".to_string()))?;
     storage_result(driver.read(&stored))
       .await
-      .map_err(|_| bad_request("Uploaded file is not available.".to_string()))?
+      .map_err(bad_request)?
   };
   if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > stored.max_bytes {
     delete_staged_object(&config, &stored).await;
@@ -1703,8 +2439,20 @@ pub async fn parse_local_upload_controller(
   Query(query): Query<ParseUploadPutQuery>,
   req: Request,
 ) -> Result<Json<ParseUploadStoredResponse>, ApiError> {
-  // parseLocalUploadStorageGuard.
-  if !local_driver_enabled(&state.config) {
+  let local = local_driver_enabled(&state.config);
+  let external = if local {
+    None
+  } else {
+    external_driver(&state.config)
+  };
+
+  // parseLocalUploadStorageGuard: the local driver, or an external driver
+  // that implements receiveUpload. Drivers without it disable the route.
+  if !local
+    && !external
+      .as_ref()
+      .is_some_and(|driver| driver.supports_direct_upload())
+  {
     return Err(ApiError::Coded {
       status: StatusCode::NOT_FOUND,
       code: "NOT_FOUND",
@@ -1735,7 +2483,38 @@ pub async fn parse_local_upload_controller(
     });
   }
 
-  receive_local_upload(&payload.upload_id, &payload.team_id, &body)?;
+  if local {
+    receive_local_upload(&payload.upload_id, &payload.team_id, &body)?;
+  } else {
+    let Some(driver) = external else {
+      return Err(ApiError::Coded {
+        status: StatusCode::NOT_FOUND,
+        code: "NOT_FOUND",
+        message: "Local parse upload storage is disabled.".to_string(),
+      });
+    };
+    let stored = StoredUploadRef {
+      upload_id: payload.upload_id.clone(),
+      team_id: payload.team_id.clone(),
+      object_path: payload.object_path.clone(),
+      max_bytes: payload.max_bytes,
+    };
+    let Some(future) = driver.receive(&stored, &body) else {
+      return Err(ApiError::Coded {
+        status: StatusCode::NOT_FOUND,
+        code: "NOT_FOUND",
+        message: "Local parse upload storage is disabled.".to_string(),
+      });
+    };
+    if let Err(error) = storage_result(future).await {
+      tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to store direct parse upload");
+      return Err(ApiError::Coded {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE",
+        message: "Unable to store uploaded file.".to_string(),
+      });
+    }
+  }
 
   Ok(Json(ParseUploadStoredResponse { success: True }))
 }
@@ -2154,9 +2933,11 @@ mod tests {
       now_ms().saturating_sub(1_000),
       1024,
     );
-    receive_local_upload(&upload_id, TEAM_ID, b"x")
-      .ok()
-      .unwrap_or(());
+    // An expired record answers the original's 404 on direct upload.
+    let refusal = receive_local_upload(&upload_id, TEAM_ID, b"x");
+    assert!(matches!(&refusal, Err(r) if r.code == "NOT_FOUND"
+        && r.status == StatusCode::NOT_FOUND
+        && r.message == "Upload URL not found or expired."));
     let stored = StoredUploadRef {
       upload_id,
       team_id: TEAM_ID.to_string(),
@@ -2437,5 +3218,692 @@ mod tests {
     };
     assert_eq!(error.0, "UNSUPPORTED_FILE_TYPE");
     assert!(error.1.contains("Supported file extensions: "));
+  }
+
+  // ---- S3-compatible hosted driver ----------------------------------------
+
+  fn fixed_utc() -> DateTime<Utc> {
+    use chrono::TimeZone as _;
+    chrono::Utc
+      .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
+      .single()
+      .unwrap_or_else(Utc::now)
+  }
+
+  fn s3_fixture_config(endpoint: Option<String>) -> S3UploadConfig {
+    S3UploadConfig {
+      bucket: "test-bucket".to_string(),
+      region: "auto".to_string(),
+      endpoint,
+      access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+      secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+      session_token: None,
+      url_ttl_seconds: 600,
+      request_timeout_ms: 1_000,
+      max_attempts: 3,
+      retry_base_delay_ms: 1,
+    }
+  }
+
+  #[derive(Default)]
+  struct MockS3State {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    requests: Mutex<Vec<MockS3Request>>,
+    failures: Mutex<std::collections::VecDeque<MockS3Failure>>,
+  }
+
+  #[derive(Debug, Clone)]
+  struct MockS3Request {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+  }
+
+  #[derive(Debug, Clone, Copy)]
+  struct MockS3Failure {
+    method: &'static str,
+    status: u16,
+    delay_ms: u64,
+  }
+
+  fn push_mock_failure(state: &MockS3State, method: &'static str, status: u16, delay_ms: u64) {
+    state
+      .failures
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .push_back(MockS3Failure {
+        method,
+        status,
+        delay_ms,
+      });
+  }
+
+  async fn mock_s3_handler(
+    State(state): State<Arc<MockS3State>>,
+    request: Request,
+  ) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let authorization = request
+      .headers()
+      .get("authorization")
+      .and_then(|value| value.to_str().ok())
+      .map(str::to_string);
+    let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+      .await
+      .map(|bytes| bytes.to_vec())
+      .unwrap_or_default();
+    state
+      .requests
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .push(MockS3Request {
+        method: method.clone(),
+        path: path.clone(),
+        authorization,
+        body: body.clone(),
+      });
+    let failure = {
+      let mut failures = state
+        .failures
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      match failures.front() {
+        Some(front) if front.method == method => failures.pop_front(),
+        _ => None,
+      }
+    };
+    if let Some(failure) = failure {
+      if failure.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(failure.delay_ms)).await;
+      }
+      let status =
+        StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+      return (status, "mock S3 failure").into_response();
+    }
+    let key = path
+      .strip_prefix("/test-bucket/")
+      .map(str::to_string)
+      .unwrap_or_else(|| path.trim_start_matches('/').to_string());
+    match method.as_str() {
+      "PUT" => {
+        state
+          .objects
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .insert(key, body);
+        StatusCode::OK.into_response()
+      }
+      "GET" => {
+        let object = state
+          .objects
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .get(&key)
+          .cloned();
+        match object {
+          Some(bytes) => (StatusCode::OK, bytes).into_response(),
+          None => StatusCode::NOT_FOUND.into_response(),
+        }
+      }
+      "DELETE" => {
+        state
+          .objects
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .remove(&key);
+        StatusCode::NO_CONTENT.into_response()
+      }
+      _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+  }
+
+  async fn spawn_mock_s3()
+  -> Result<(String, Arc<MockS3State>, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
+    let state = Arc::new(MockS3State::default());
+    let app = Router::new()
+      .fallback(mock_s3_handler)
+      .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{address}"), state, handle))
+  }
+
+  fn s3_test_object(upload_id: &str, max_bytes: u64) -> StoredUploadRef {
+    StoredUploadRef {
+      upload_id: upload_id.to_string(),
+      team_id: TEAM_ID.to_string(),
+      object_path: format!("parse-uploads/bypass/{upload_id}/a.html"),
+      max_bytes,
+    }
+  }
+
+  #[test]
+  fn s3_sigv4_matches_botocore_reference_vectors() -> Result<(), String> {
+    // Expected values were generated independently with botocore 1.44.22
+    // (S3SigV4QueryAuth and SigV4Auth) for the fixed timestamp below.
+    let config = s3_fixture_config(Some("http://127.0.0.1:19000".to_string()));
+    let location = config
+      .object_location("parse-uploads/bypass/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3/hosted.html")?;
+    assert_eq!(
+      location.base_url,
+      "http://127.0.0.1:19000/test-bucket/parse-uploads/bypass/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3/hosted.html"
+    );
+    assert_eq!(location.host, "127.0.0.1:19000");
+    let now = fixed_utc();
+    let presigned = s3_presigned_query(
+      &config,
+      "PUT",
+      &location.host,
+      &location.canonical_uri,
+      now,
+      600,
+    );
+    assert_eq!(
+      presigned,
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260102%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=f8f1103610a406e2f0e22efec98182604b5637971c2d609cbe244cb9ad3b0a93"
+    );
+
+    let get = s3_sign_headers(
+      &config,
+      "GET",
+      &location.host,
+      &location.canonical_uri,
+      now,
+      S3_EMPTY_PAYLOAD_SHA256,
+    );
+    assert_eq!(get.amz_date, "20260102T030405Z");
+    assert_eq!(
+      get.authorization,
+      "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=838b04125b35027cc6123d3815228ac7b6bc606063677dc3f3e70241403c6e8d"
+    );
+
+    let put_hash = sha256_hex(b"hello s3");
+    let put = s3_sign_headers(
+      &config,
+      "PUT",
+      &location.host,
+      &location.canonical_uri,
+      now,
+      &put_hash,
+    );
+    assert_eq!(
+      put.authorization,
+      "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=466fc97dfc7f6e5c06089c85c3cf555a429f5451858abeea5e383200cbe6f43d"
+    );
+
+    let delete = s3_sign_headers(
+      &config,
+      "DELETE",
+      &location.host,
+      &location.canonical_uri,
+      now,
+      S3_EMPTY_PAYLOAD_SHA256,
+    );
+    assert_eq!(
+      delete.authorization,
+      "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=ab1a55006383e689d3eaf7c6026634d00242df8eb5dc4f458ee88edd834cb07e"
+    );
+
+    let mut token_config = config;
+    token_config.session_token = Some("FwoGZXIvYXdzEBYaDKtesttoken".to_string());
+    let token_query = s3_presigned_query(
+      &token_config,
+      "PUT",
+      &location.host,
+      &location.canonical_uri,
+      now,
+      600,
+    );
+    assert_eq!(
+      token_query,
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260102%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=600&X-Amz-Security-Token=FwoGZXIvYXdzEBYaDKtesttoken&X-Amz-SignedHeaders=host&X-Amz-Signature=42c10452e20037bf561dc29a6f2b5050e221797a2a40789094bb99a6662afa60"
+    );
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn s3_prepare_builds_presigned_put_targets_and_bounds_expiry()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = s3_fixture_config(Some("http://127.0.0.1:19000".to_string()));
+    config.url_ttl_seconds = 30;
+    let driver = S3UploadDriver::new(config.clone())?;
+    let object = StoredUploadRef {
+      upload_id: "u1".to_string(),
+      team_id: TEAM_ID.to_string(),
+      object_path: "parse-uploads/bypass/u1/a b.html".to_string(),
+      max_bytes: PARSE_UPLOAD_MAX_BYTES,
+    };
+    let target = driver
+      .prepare(&object, Some("text/html"), now_ms().saturating_add(60_000))
+      .await
+      .map_err(std::io::Error::other)?;
+    assert_eq!(target.method, "PUT");
+    assert_eq!(
+      target.headers.get("Content-Type").map(String::as_str),
+      Some("text/html")
+    );
+    assert!(target.fields.is_none());
+    assert!(
+      target
+        .url
+        .starts_with("http://127.0.0.1:19000/test-bucket/parse-uploads/bypass/u1/a%20b.html?")
+    );
+    assert!(target.url.contains("X-Amz-Expires=30&"));
+    assert!(target.url.contains("X-Amz-SignedHeaders=host"));
+    assert!(target.url.contains("X-Amz-Signature="));
+
+    // The presigned lifetime never exceeds the uploadRef expiry.
+    config.url_ttl_seconds = 600;
+    let driver = S3UploadDriver::new(config)?;
+    let short = driver
+      .prepare(&object, None, now_ms().saturating_add(1_000))
+      .await
+      .map_err(std::io::Error::other)?;
+    assert!(short.url.contains("X-Amz-Expires=1&"));
+    assert_eq!(
+      short.headers.get("Content-Type").map(String::as_str),
+      Some("application/octet-stream")
+    );
+    let expired = driver
+      .prepare(&object, None, now_ms().saturating_sub(1_000))
+      .await;
+    assert!(matches!(expired, Err(message) if message == "Upload URL has already expired."));
+
+    let aws = S3UploadDriver::new(S3UploadConfig {
+      endpoint: None,
+      region: "us-east-1".to_string(),
+      ..s3_fixture_config(None)
+    })?;
+    let aws_target = aws
+      .prepare(&object, None, now_ms().saturating_add(60_000))
+      .await
+      .map_err(std::io::Error::other)?;
+    assert!(aws_target.url.starts_with(
+      "https://test-bucket.s3.us-east-1.amazonaws.com/parse-uploads/bypass/u1/a%20b.html?"
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn s3_config_lookup_requires_credentials_and_validates_bounds() {
+    let missing = S3UploadConfig::from_lookup(|_: &str| None::<String>);
+    assert!(matches!(missing, Err(message) if message.contains("PARSE_UPLOAD_S3_BUCKET")));
+
+    let complete = |name: &str| match name {
+      "PARSE_UPLOAD_S3_BUCKET" => Some(" bucket ".to_string()),
+      "PARSE_UPLOAD_S3_ACCESS_KEY_ID" => Some("key".to_string()),
+      "PARSE_UPLOAD_S3_SECRET_ACCESS_KEY" => Some("secret".to_string()),
+      _ => None,
+    };
+    let config = S3UploadConfig::from_lookup(complete)
+      .ok()
+      .unwrap_or_else(|| s3_fixture_config(None));
+    assert_eq!(config.bucket, "bucket");
+    assert_eq!(config.region, "us-east-1");
+    assert_eq!(config.url_ttl_seconds, 600);
+    assert_eq!(config.request_timeout_ms, 3_000);
+    assert_eq!(config.max_attempts, 3);
+    assert_eq!(config.retry_base_delay_ms, 100);
+    assert!(config.endpoint.is_none());
+
+    let custom = |name: &str| match name {
+      "PARSE_UPLOAD_S3_BUCKET" => Some("bucket".to_string()),
+      "PARSE_UPLOAD_S3_REGION" => Some("auto".to_string()),
+      "PARSE_UPLOAD_S3_ENDPOINT" => Some("https://account.r2.cloudflarestorage.com".to_string()),
+      "PARSE_UPLOAD_S3_ACCESS_KEY_ID" => Some("key".to_string()),
+      "PARSE_UPLOAD_S3_SECRET_ACCESS_KEY" => Some("secret".to_string()),
+      "PARSE_UPLOAD_S3_URL_TTL_SECONDS" => Some("120".to_string()),
+      "PARSE_UPLOAD_S3_REQUEST_TIMEOUT_MS" => Some("1500".to_string()),
+      "PARSE_UPLOAD_S3_MAX_ATTEMPTS" => Some("4".to_string()),
+      "PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS" => Some("25".to_string()),
+      _ => None,
+    };
+    let config = S3UploadConfig::from_lookup(custom)
+      .ok()
+      .unwrap_or_else(|| s3_fixture_config(None));
+    assert_eq!(config.region, "auto");
+    assert_eq!(
+      config.endpoint.as_deref(),
+      Some("https://account.r2.cloudflarestorage.com")
+    );
+    assert_eq!(config.url_ttl_seconds, 120);
+    assert_eq!(config.request_timeout_ms, 1500);
+    assert_eq!(config.max_attempts, 4);
+    assert_eq!(config.retry_base_delay_ms, 25);
+
+    let mut bad = s3_fixture_config(None);
+    bad.max_attempts = 6;
+    assert!(bad.validate().is_err());
+    bad.max_attempts = 3;
+    bad.url_ttl_seconds = 0;
+    assert!(bad.validate().is_err());
+    bad.url_ttl_seconds = 600;
+    bad.endpoint = Some("ftp://example.com".to_string());
+    assert!(bad.validate().is_err());
+    bad.endpoint = Some("http://user:pass@example.com".to_string());
+    assert!(bad.validate().is_err());
+    bad.endpoint = Some("https://example.com?x=1".to_string());
+    assert!(bad.validate().is_err());
+
+    let debug = format!("{:?}", s3_fixture_config(None));
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("wJalrXUtnFEMI"));
+  }
+
+  #[tokio::test]
+  async fn s3_driver_read_retries_bounds_and_reports_missing_objects()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, state, server) = spawn_mock_s3().await?;
+    let driver = S3UploadDriver::new(s3_fixture_config(Some(endpoint)))?;
+    let object = s3_test_object("read-1", 1024);
+    state
+      .objects
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .insert(object.object_path.clone(), b"<html>ok</html>".to_vec());
+    push_mock_failure(&state, "GET", 503, 0);
+    push_mock_failure(&state, "GET", 500, 0);
+    let bytes = driver.read(&object).await.map_err(std::io::Error::other)?;
+    assert_eq!(bytes, b"<html>ok</html>".to_vec());
+    {
+      let requests = state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      assert_eq!(requests.len(), 3);
+      for request in requests.iter() {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+          request.path,
+          "/test-bucket/parse-uploads/bypass/read-1/a.html"
+        );
+        assert!(request.authorization.as_deref().is_some_and(|value| {
+          value.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
+        }));
+      }
+    }
+
+    // Non-retryable statuses surface immediately without extra attempts.
+    push_mock_failure(&state, "GET", 403, 0);
+    let denied = driver.read(&object).await;
+    assert!(matches!(denied, Err(message) if message.contains("HTTP 403")));
+    assert_eq!(
+      state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len(),
+      4
+    );
+
+    // The byte bound is enforced while reading the response.
+    let small = StoredUploadRef {
+      max_bytes: 4,
+      ..object.clone()
+    };
+    let oversized = driver.read(&small).await;
+    assert!(
+      matches!(oversized, Err(message) if message == "Uploaded file exceeds maximum size of 50MB.")
+    );
+
+    let missing = s3_test_object("read-missing", 1024);
+    let not_found = driver.read(&missing).await;
+    assert!(
+      matches!(not_found, Err(message) if message == "Uploaded file is not available. Upload the file before parsing.")
+    );
+    server.abort();
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn s3_driver_delete_retries_and_treats_missing_objects_as_success()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, state, server) = spawn_mock_s3().await?;
+    let driver = S3UploadDriver::new(s3_fixture_config(Some(endpoint)))?;
+    let object = s3_test_object("delete-1", 1024);
+    state
+      .objects
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .insert(object.object_path.clone(), b"bytes".to_vec());
+    push_mock_failure(&state, "DELETE", 500, 0);
+    driver
+      .delete(&object)
+      .await
+      .map_err(std::io::Error::other)?;
+    assert_eq!(
+      state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len(),
+      2
+    );
+    assert!(
+      !state
+        .objects
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&object.object_path)
+    );
+
+    // A 404 for a missing object is an idempotent success.
+    push_mock_failure(&state, "DELETE", 404, 0);
+    driver
+      .delete(&object)
+      .await
+      .map_err(std::io::Error::other)?;
+    // A normal delete of an already missing object is also a success.
+    driver
+      .delete(&object)
+      .await
+      .map_err(std::io::Error::other)?;
+
+    push_mock_failure(&state, "DELETE", 403, 0);
+    let before = state
+      .requests
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .len();
+    let denied = driver.delete(&object).await;
+    assert!(matches!(denied, Err(message) if message.contains("HTTP 403")));
+    assert_eq!(
+      state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len(),
+      before.saturating_add(1)
+    );
+    server.abort();
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn s3_driver_put_retries_and_surfaces_failures() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, state, server) = spawn_mock_s3().await?;
+    let driver = S3UploadDriver::new(s3_fixture_config(Some(endpoint)))?;
+    let object = s3_test_object("put-1", 1024);
+    push_mock_failure(&state, "PUT", 503, 0);
+    let Some(future) = driver.receive(&object, b"payload") else {
+      return Err("S3 driver did not expose a direct upload handler".into());
+    };
+    future.await.map_err(std::io::Error::other)?;
+    assert_eq!(
+      state
+        .objects
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&object.object_path),
+      Some(&b"payload".to_vec())
+    );
+    {
+      let requests = state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      assert_eq!(requests.len(), 2);
+      assert_eq!(
+        requests.first().map(|request| request.body.clone()),
+        Some(b"payload".to_vec())
+      );
+      assert!(
+        requests
+          .first()
+          .and_then(|request| request.authorization.as_deref())
+          .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 Credential="))
+      );
+    }
+
+    push_mock_failure(&state, "PUT", 403, 0);
+    let Some(future) = driver.receive(&object, b"payload") else {
+      return Err("S3 driver did not expose a direct upload handler".into());
+    };
+    let denied = future.await;
+    assert!(matches!(denied, Err(message) if message.contains("HTTP 403")));
+
+    // Oversized direct uploads fail before making a request.
+    let before = state
+      .requests
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .len();
+    let small = StoredUploadRef {
+      max_bytes: 4,
+      ..object
+    };
+    let Some(future) = driver.receive(&small, b"payload") else {
+      return Err("S3 driver did not expose a direct upload handler".into());
+    };
+    let oversized = future.await;
+    assert!(
+      matches!(oversized, Err(message) if message == "Uploaded file exceeds maximum size of 50MB.")
+    );
+    assert_eq!(
+      state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len(),
+      before
+    );
+    server.abort();
+    Ok(())
+  }
+
+  struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+
+  #[tokio::test]
+  async fn storage_deadline_cancels_and_drops_in_flight_driver_future() {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&dropped);
+    let future: UploadFuture<'static, ()> = Box::pin(async move {
+      let _guard = DropFlag(flag);
+      std::future::pending::<Result<(), String>>().await
+    });
+    let result = storage_result_with_deadline(future, std::time::Duration::from_millis(20)).await;
+    assert!(matches!(result, Err(message) if message == "Upload storage timed out."));
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+  }
+
+  #[tokio::test]
+  async fn s3_driver_request_timeout_cancels_and_allows_retry()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, state, server) = spawn_mock_s3().await?;
+    let mut config = s3_fixture_config(Some(endpoint));
+    config.request_timeout_ms = 80;
+    config.max_attempts = 1;
+    let driver = S3UploadDriver::new(config.clone())?;
+    let object = s3_test_object("timeout-1", 1024);
+    push_mock_failure(&state, "GET", 200, 1_500);
+    let started = std::time::Instant::now();
+    let timed_out = driver.read(&object).await;
+    assert!(timed_out.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_200));
+
+    // After the cancelled attempt, a later request succeeds normally. A fresh
+    // client avoids reusing the connection the cancelled request occupied.
+    state
+      .objects
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .insert(
+        object.object_path.clone(),
+        b"<html>after timeout</html>".to_vec(),
+      );
+    let retry_driver = S3UploadDriver::new(config)?;
+    let bytes = retry_driver
+      .read(&object)
+      .await
+      .map_err(std::io::Error::other)?;
+    assert_eq!(bytes, b"<html>after timeout</html>".to_vec());
+    server.abort();
+    Ok(())
+  }
+
+  struct DummyDriver;
+
+  impl ParseUploadDriver for DummyDriver {
+    fn prepare<'a>(
+      &'a self,
+      _object: &'a StoredUploadRef,
+      _content_type: Option<&'a str>,
+      _expires_at_ms: i64,
+    ) -> UploadFuture<'a, UploadTarget> {
+      Box::pin(async { Err("dummy".to_string()) })
+    }
+    fn read<'a>(&'a self, _object: &'a StoredUploadRef) -> UploadFuture<'a, Vec<u8>> {
+      Box::pin(async { Err("dummy".to_string()) })
+    }
+    fn delete<'a>(&'a self, _object: &'a StoredUploadRef) -> UploadFuture<'a, ()> {
+      Box::pin(async { Err("dummy".to_string()) })
+    }
+  }
+
+  #[test]
+  fn upload_driver_registry_rejects_invalid_and_duplicate_names() {
+    assert_eq!(
+      install_parse_upload_driver("Bad Name", Box::new(DummyDriver)),
+      Err("invalid external upload storage name")
+    );
+    assert_eq!(
+      install_parse_upload_driver("local", Box::new(DummyDriver)),
+      Err("invalid external upload storage name")
+    );
+    assert!(install_parse_upload_driver("unit-fixture", Box::new(DummyDriver)).is_ok());
+    assert_eq!(
+      install_parse_upload_driver("unit-fixture", Box::new(DummyDriver)),
+      Err("external upload storage already registered")
+    );
+    let mut config = Config::from_env();
+    config.parse_upload_storage_driver = Some("unit-fixture".to_string());
+    assert!(external_driver(&config).is_some());
+    assert!(upload_storage_configured(&config));
+    config.parse_upload_storage_driver = Some("unregistered-fixture".to_string());
+    assert!(external_driver(&config).is_none());
+    assert!(!upload_storage_configured(&config));
+    config.parse_upload_storage_driver = Some("local".to_string());
+    assert!(external_driver(&config).is_none());
+    assert!(upload_storage_configured(&config));
+    assert!(!DummyDriver.supports_direct_upload());
+    let object = StoredUploadRef {
+      upload_id: String::new(),
+      team_id: String::new(),
+      object_path: String::new(),
+      max_bytes: 0,
+    };
+    assert!(DummyDriver.receive(&object, b"").is_none());
   }
 }
