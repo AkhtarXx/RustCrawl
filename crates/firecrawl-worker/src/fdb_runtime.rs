@@ -8,7 +8,6 @@
 //! in-memory lease double. On Linux with the `fdb-native` feature,
 //! [`crate::fdb_native`] adapts `firecrawl_nuq_fdb::Client` to the trait.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -29,7 +28,6 @@ use firecrawl_queue::queue::{
   format_fdb_pending_metric, format_fdb_queue_metrics,
 };
 use firecrawl_types::Config;
-use rand::Rng;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -49,8 +47,6 @@ const DEFAULT_POLL_MAX_MS: u64 = 10_000;
 const DEFAULT_SWEEP_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 1_000;
 const DEFAULT_HEALTH_CACHE_MS: u64 = 5_000;
-const DEFAULT_SHARD_PROBES: usize = 4;
-const DEFAULT_FALLBACK_SCAN_BATCH: u32 = 32;
 const MAX_DELAY_MS: u64 = 5 * 60 * 1_000;
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -82,8 +78,6 @@ pub struct FdbRuntimeConfig {
   pub sweep_interval: Duration,
   pub health_timeout: Duration,
   pub health_cache: Duration,
-  pub shard_probes: usize,
-  pub fallback_scan_batch: u32,
   pub cluster_file: Option<String>,
 }
 
@@ -98,8 +92,6 @@ impl Default for FdbRuntimeConfig {
       sweep_interval: Duration::from_millis(DEFAULT_SWEEP_INTERVAL_MS),
       health_timeout: Duration::from_millis(DEFAULT_HEALTH_TIMEOUT_MS),
       health_cache: Duration::from_millis(DEFAULT_HEALTH_CACHE_MS),
-      shard_probes: DEFAULT_SHARD_PROBES,
-      fallback_scan_batch: DEFAULT_FALLBACK_SCAN_BATCH,
       cluster_file: None,
     }
   }
@@ -214,7 +206,6 @@ pub struct FdbQueue {
   name: String,
   client: Arc<dyn FdbQueueClient>,
   options: FdbQueueOptions,
-  shard_cursor: AtomicU64,
 }
 
 impl FdbQueue {
@@ -226,91 +217,13 @@ impl FdbQueue {
     self.options
   }
 
-  /// Claims the next ready job using random probes, then either the queue's
-  /// non-empty shard listing or a rotating bounded shard scan. Per-shard
-  /// errors (for example a grouped head the native client cannot parse yet)
-  /// are remembered but do not stop the probe from trying other shards.
-  pub async fn claim_next(
-    &self,
-    token: &str,
-    probes: usize,
-    fallback_scan_batch: u32,
-  ) -> Result<Option<FdbClaimedJob>, String> {
-    let total = self.options.ready_shards.get();
-    let probe_count = u32::try_from(probes).unwrap_or(4).clamp(1, total);
-    let mut tried = HashSet::new();
-    let mut last_error: Option<String> = None;
-    for _ in 0..probe_count {
-      let shard = {
-        let mut rng = rand::rng();
-        rng.random_range(0..total)
-      };
-      if !tried.insert(shard) {
-        continue;
-      }
-      match self
-        .client
-        .claim(&self.name, shard, token, self.options.lease_ttl)
-        .await
-      {
-        Ok(Some(job)) => return Ok(Some(job)),
-        Ok(None) => {}
-        Err(error) => last_error = Some(error),
-      }
-    }
-    match self.client.ready_shards(&self.name).await {
-      Ok(Some(mut shards)) => {
-        shards.retain(|shard| *shard < total && !tried.contains(shard));
-        if !shards.is_empty() {
-          let offset = {
-            let mut rng = rand::rng();
-            rng.random_range(0..shards.len())
-          };
-          shards.rotate_left(offset);
-        }
-        for shard in shards.into_iter().take(8) {
-          match self
-            .client
-            .claim(&self.name, shard, token, self.options.lease_ttl)
-            .await
-          {
-            Ok(Some(job)) => return Ok(Some(job)),
-            Ok(None) => {}
-            Err(error) => last_error = Some(error),
-          }
-        }
-      }
-      Ok(None) => {
-        let batch = fallback_scan_batch.clamp(1, total);
-        let start = u32::try_from(
-          self
-            .shard_cursor
-            .fetch_add(u64::from(batch), Ordering::Relaxed)
-            % u64::from(total),
-        )
-        .unwrap_or(0);
-        for offset in 0..batch {
-          let shard = start.saturating_add(offset) % total;
-          if tried.contains(&shard) {
-            continue;
-          }
-          match self
-            .client
-            .claim(&self.name, shard, token, self.options.lease_ttl)
-            .await
-          {
-            Ok(Some(job)) => return Ok(Some(job)),
-            Ok(None) => {}
-            Err(error) => last_error = Some(error),
-          }
-        }
-      }
-      Err(error) => last_error = Some(error),
-    }
-    match last_error {
-      Some(error) => Err(error),
-      None => Ok(None),
-    }
+  /// Claims the next ready job through the client's queue-wide claim
+  /// (`getJobToProcess`: random probes plus a sparse-shard occupancy scan).
+  pub async fn claim_next(&self, token: &str) -> Result<Option<FdbClaimedJob>, String> {
+    self
+      .client
+      .claim_any(&self.name, token, self.options.lease_ttl)
+      .await
   }
 
   pub async fn renew(&self, id: &str, token: &str) -> Result<bool, String> {
@@ -367,13 +280,11 @@ impl FdbRuntime {
       name: FDB_SCRAPE_QUEUE_NAME.to_string(),
       client: Arc::clone(&client),
       options: config.queue,
-      shard_cursor: AtomicU64::new(0),
     };
     let crawl_finished = FdbQueue {
       name: FDB_CRAWL_FINISHED_QUEUE_NAME.to_string(),
       client: Arc::clone(&client),
       options: config.queue,
-      shard_cursor: AtomicU64::new(0),
     };
     Self {
       client,
@@ -671,15 +582,7 @@ impl FdbWorker {
         break;
       }
       let token = self.new_token();
-      let claim = self
-        .runtime
-        .scrape
-        .claim_next(
-          &token,
-          self.runtime.config.shard_probes,
-          self.runtime.config.fallback_scan_batch,
-        )
-        .await;
+      let claim = self.runtime.scrape.claim_next(&token).await;
       let job = match claim {
         Ok(Some(job)) => {
           poll_delay = self.runtime.config.poll_reset;
@@ -1019,14 +922,7 @@ async fn run_crawl_finished_loop(
       break;
     }
     let token = worker.new_token();
-    let claim = runtime
-      .crawl_finished
-      .claim_next(
-        &token,
-        runtime.config.shard_probes,
-        runtime.config.fallback_scan_batch,
-      )
-      .await;
+    let claim = runtime.crawl_finished.claim_next(&token).await;
     let job = match claim {
       Ok(Some(job)) => {
         poll_delay = runtime.config.poll_reset;
@@ -1340,6 +1236,39 @@ mod tests {
       })
     }
 
+    fn claim_any(
+      &self,
+      queue: &str,
+      token: &str,
+      ttl: Duration,
+    ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
+      let queue = queue.to_string();
+      let token = token.to_string();
+      Box::pin(async move {
+        let shard = {
+          let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+          state
+            .jobs
+            .iter()
+            .filter(|((job_queue, _), job)| {
+              *job_queue == queue && job.status == FdbJobStatus::Queued
+            })
+            .min_by(|((_, left_id), left), ((_, right_id), right)| {
+              (left.priority, left.created_ms, left_id.as_str()).cmp(&(
+                right.priority,
+                right.created_ms,
+                right_id.as_str(),
+              ))
+            })
+            .map(|((_, id), _)| mock_time_bucket(id, self.ready_shards))
+        };
+        match shard {
+          Some(shard) => self.claim(&queue, shard, &token, ttl).await,
+          None => Ok(None),
+        }
+      })
+    }
+
     fn claim(
       &self,
       queue: &str,
@@ -1384,6 +1313,10 @@ mod tests {
           group_id: job.group_id.clone(),
         }))
       })
+    }
+
+    fn create_group(&self, _queue: &str, _id: &str, _owner: &str) -> FdbFuture<'_, bool> {
+      Box::pin(async { Ok(true) })
     }
 
     fn renew(&self, queue: &str, id: &str, token: &str, ttl: Duration) -> FdbFuture<'_, bool> {
@@ -1579,8 +1512,6 @@ mod tests {
       sweep_interval: Duration::from_millis(10),
       health_timeout: Duration::from_millis(40),
       health_cache: Duration::from_millis(20),
-      shard_probes: 2,
-      fallback_scan_batch: 4,
       cluster_file: None,
     }
   }
@@ -1890,7 +1821,7 @@ mod tests {
     let runtime = Arc::new(FdbRuntime::new(client.clone(), config));
     let claimed = runtime
       .scrape
-      .claim_next("token-dead", 4, 8)
+      .claim_next("token-dead")
       .await
       .expect("claim")
       .expect("job");
@@ -2131,40 +2062,28 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn claim_next_uses_shard_listing_and_rotating_fallback() {
-    let client = Arc::new(MockFdbClient::new(4));
+  async fn claim_next_picks_lowest_priority_job_across_shards() {
+    let client = Arc::new(MockFdbClient::new(8));
     client.seed(
       FDB_SCRAPE_QUEUE_NAME,
-      "listed",
+      "later",
       scrape_payload("https://l.test"),
-      0,
+      5,
     );
-    let mut config = test_config();
-    config.queue.ready_shards = std::num::NonZeroU32::new(4).unwrap_or(std::num::NonZeroU32::MIN);
-    config.fallback_scan_batch = 4;
-    let runtime = FdbRuntime::new(client.clone(), config);
-    let claimed = runtime
-      .scrape
-      .claim_next("token-listed", 1, 1)
-      .await
-      .expect("claim")
-      .expect("job via ready shard listing");
-    assert_eq!(claimed.id, "listed");
-
-    client.scan_support.store(false, Ordering::Relaxed);
     client.seed(
       FDB_SCRAPE_QUEUE_NAME,
-      "rotated",
-      scrape_payload("https://r.test"),
-      0,
+      "urgent",
+      scrape_payload("https://u.test"),
+      1,
     );
+    let runtime = FdbRuntime::new(client.clone(), test_config());
     let claimed = runtime
       .scrape
-      .claim_next("token-rotated", 1, 4)
+      .claim_next("token")
       .await
       .expect("claim")
-      .expect("job via rotating scan");
-    assert_eq!(claimed.id, "rotated");
+      .expect("job");
+    assert_eq!(claimed.id, "urgent");
   }
 
   #[tokio::test]
@@ -2192,7 +2111,7 @@ mod tests {
     let token = worker.new_token();
     let job = runtime
       .crawl_finished
-      .claim_next(&token, 4, 4)
+      .claim_next(&token)
       .await
       .expect("claim")
       .expect("crawl_finished job");

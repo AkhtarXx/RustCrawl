@@ -10,13 +10,17 @@
 //! current-thread runtime owned by one OS thread; callers await a `Send`
 //! oneshot reply.
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use firecrawl_nuq_fdb::{Client, NewStandaloneJob, Outcome};
+use firecrawl_nuq_fdb::{
+  ClaimedJobView, Client, Gate, GroupOptions, JobOptions, JobView, NewJob, QueueConfig, SweepStats,
+};
 use firecrawl_queue::queue::{
-  FDB_SCRAPE_QUEUE_NAME, FdbClaimedJob, FdbEnqueueJob, FdbFuture, FdbJobOutcome, FdbJobSnapshot,
-  FdbJobStatus, FdbQueueClient, FdbQueueCounts, FdbQueueOptions, FdbSweepSummary,
+  FDB_CRAWL_FINISHED_QUEUE_NAME, FDB_SCRAPE_QUEUE_NAME, FdbClaimedJob, FdbEnqueueJob, FdbFuture,
+  FdbJobOutcome, FdbJobSnapshot, FdbJobStatus, FdbQueueClient, FdbQueueCounts, FdbQueueOptions,
+  FdbSweepSummary,
 };
 use firecrawl_types::Config;
 use foundationdb::api::FdbApiBuilder;
@@ -26,23 +30,36 @@ use crate::WorkerError;
 use crate::fdb_runtime::FdbRuntimeConfig;
 
 enum NativeRequest {
-  Health(oneshot::Sender<Result<i64, String>>),
+  Health {
+    timeout: Duration,
+    reply: oneshot::Sender<Result<i64, String>>,
+  },
   Enqueue {
-    queue: String,
-    job: FdbEnqueueJob,
+    config: QueueConfig,
+    job: NewJob,
     reply: oneshot::Sender<Result<bool, String>>,
   },
   ReadJob {
-    queue: String,
+    config: QueueConfig,
     id: String,
     reply: oneshot::Sender<Result<Option<FdbJobSnapshot>, String>>,
   },
-  Claim {
-    queue: String,
+  ClaimAny {
+    config: QueueConfig,
+    token: String,
+    reply: oneshot::Sender<Result<Option<FdbClaimedJob>, String>>,
+  },
+  ClaimShard {
+    config: QueueConfig,
     shard: u32,
     token: String,
-    ttl: Duration,
     reply: oneshot::Sender<Result<Option<FdbClaimedJob>, String>>,
+  },
+  CreateGroup {
+    queue: String,
+    id: String,
+    owner: String,
+    reply: oneshot::Sender<Result<bool, String>>,
   },
   Renew {
     queue: String,
@@ -52,7 +69,7 @@ enum NativeRequest {
     reply: oneshot::Sender<Result<bool, String>>,
   },
   Finish {
-    queue: String,
+    config: QueueConfig,
     id: String,
     token: String,
     outcome: FdbJobOutcome,
@@ -64,12 +81,24 @@ enum NativeRequest {
     expiry_ms: i64,
     reply: oneshot::Sender<Result<bool, String>>,
   },
+  Counts {
+    config: QueueConfig,
+    reply: oneshot::Sender<Result<FdbQueueCounts, String>>,
+  },
+  Sweep {
+    config: QueueConfig,
+    sweep_external_slots: bool,
+    sweeper_id: String,
+    reply: oneshot::Sender<Result<FdbSweepSummary, String>>,
+  },
 }
 
 pub struct NativeFdbBackend {
   sender: Option<mpsc::UnboundedSender<NativeRequest>>,
   thread: Mutex<Option<std::thread::JoinHandle<()>>>,
   options: FdbQueueOptions,
+  health_timeout: Duration,
+  sweeper_id: String,
 }
 
 impl std::fmt::Debug for NativeFdbBackend {
@@ -101,88 +130,173 @@ fn map_error(error: firecrawl_nuq_fdb::Error) -> String {
   error.to_string()
 }
 
-fn status(status: firecrawl_queue::nuq_wire::Status) -> FdbJobStatus {
-  use firecrawl_queue::nuq_wire::Status;
-  match status {
-    Status::Pending => FdbJobStatus::Pending,
-    Status::Queued => FdbJobStatus::Queued,
-    Status::Active => FdbJobStatus::Active,
-    Status::Completed => FdbJobStatus::Completed,
-    Status::Failed => FdbJobStatus::Failed,
-    Status::Cancelled => FdbJobStatus::Cancelled,
+fn now_ms() -> i64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .ok()
+    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+    .unwrap_or(0)
+}
+
+fn queue_config(queue: &str, options: FdbQueueOptions) -> QueueConfig {
+  let is_scrape = queue == FDB_SCRAPE_QUEUE_NAME;
+  QueueConfig {
+    name: queue.to_string(),
+    ready_shards: options.ready_shards,
+    buckets: options.time_buckets,
+    team_pending_shards: NonZeroU32::MIN,
+    has_groups: is_scrape,
+    finished_queue: is_scrape.then(|| FDB_CRAWL_FINISHED_QUEUE_NAME.to_string()),
+    stores_results_externally: false,
+    lease_ms: i64::try_from(options.lease_ttl.as_millis()).unwrap_or(i64::MAX),
   }
+}
+
+fn parse_status(value: &str) -> FdbJobStatus {
+  match value {
+    "pending" => FdbJobStatus::Pending,
+    "queued" => FdbJobStatus::Queued,
+    "active" => FdbJobStatus::Active,
+    "completed" => FdbJobStatus::Completed,
+    "failed" => FdbJobStatus::Failed,
+    "cancelled" => FdbJobStatus::Cancelled,
+    _ => FdbJobStatus::Pending,
+  }
+}
+
+fn snapshot_from_view(view: JobView) -> FdbJobSnapshot {
+  FdbJobSnapshot {
+    status: parse_status(&view.status),
+    created_at_ms: view.created_at_ms,
+    priority: view.priority,
+    finished_at_ms: view.finished_at_ms,
+    payload_chunks: view.payload_chunks,
+    payload: view.data,
+    returnvalue: view.returnvalue,
+    failed_reason: view.failed_reason,
+  }
+}
+
+fn claimed_from_view(view: ClaimedJobView) -> FdbClaimedJob {
+  FdbClaimedJob {
+    id: view.id,
+    lease_expires_at_ms: view.lease_expires_at_ms,
+    payload: view.data,
+    group_id: view.group_id,
+  }
+}
+
+fn sweep_summary(stats: &SweepStats) -> FdbSweepSummary {
+  let scanned = u64::try_from(stats.leases_scanned).unwrap_or(u64::MAX);
+  let requeued = u64::try_from(stats.leases_requeued).unwrap_or(u64::MAX);
+  let failed = u64::try_from(stats.leases_failed).unwrap_or(u64::MAX);
+  FdbSweepSummary {
+    scanned,
+    requeued,
+    failed,
+    skipped: scanned.saturating_sub(requeued).saturating_sub(failed),
+  }
+}
+
+/// Parses the Prometheus gauge lines emitted by `Client::get_metrics`.
+fn parse_metric_counts(metrics: &str) -> FdbQueueCounts {
+  let mut counts = FdbQueueCounts::default();
+  for line in metrics.lines() {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+      continue;
+    }
+    let Some((key, value)) = line.rsplit_once(' ') else {
+      continue;
+    };
+    let Ok(value) = value.trim().parse::<u64>() else {
+      continue;
+    };
+    if key.ends_with("status=\"queued\"}") {
+      counts.queued = value;
+    } else if key.ends_with("status=\"active\"}") {
+      counts.active = value;
+    } else if key.ends_with("status=\"completed\"}") {
+      counts.completed = value;
+    } else if key.ends_with("status=\"failed\"}") {
+      counts.failed = value;
+    } else if key.ends_with("status=\"backlog\"}") {
+      counts.backlog = value;
+    }
+  }
+  counts
+}
+
+fn payload_group_id(payload: &serde_json::Value) -> Option<String> {
+  ["crawl_id", "crawlId", "group_id", "groupId"]
+    .iter()
+    .find_map(|key| payload.get(*key).and_then(serde_json::Value::as_str))
+    .filter(|value| !value.is_empty())
+    .map(str::to_string)
 }
 
 async fn handle_request(client: &Client, options: FdbQueueOptions, request: NativeRequest) {
   match request {
-    NativeRequest::Health(reply) => {
-      let _ = reply.send(client.read_version().await.map_err(map_error));
+    NativeRequest::Health { timeout, reply } => {
+      let ok = client.health_check(timeout).await;
+      let _ = reply.send(if ok {
+        Ok(1)
+      } else {
+        Err("FoundationDB health check failed".to_string())
+      });
     }
-    NativeRequest::Enqueue { queue, job, reply } => {
+    NativeRequest::Enqueue { config, job, reply } => {
       let result = client
-        .enqueue_standalone(
-          &queue,
-          options.ready_shards,
-          NewStandaloneJob {
-            id: &job.id,
-            owner: job.owner.as_deref(),
-            priority: job.priority,
-            zero_data_retention: job.zero_data_retention,
-            payload: &job.payload,
-          },
-        )
+        .enqueue_job(&config, job, &Gate::unlimited())
         .await
+        .map(|_| true)
         .map_err(map_error);
       let _ = reply.send(result);
     }
-    NativeRequest::ReadJob { queue, id, reply } => {
+    NativeRequest::ReadJob { config, id, reply } => {
       let result = client
-        .read_job(&queue, &id)
+        .get_job(&config, &id)
         .await
         .map_err(map_error)
-        .map(|snapshot| {
-          snapshot.map(|snapshot| FdbJobSnapshot {
-            status: status(snapshot.status),
-            created_at_ms: snapshot.created_at_ms,
-            priority: snapshot.priority,
-            finished_at_ms: snapshot.finished_at_ms,
-            payload_chunks: snapshot.payload_chunks,
-            // The native client currently exposes metadata/status snapshots
-            // only; payload and inline return-value reads arrive with the
-            // queue library's getJob/getReturnValue support.
-            payload: None,
-            returnvalue: None,
-            failed_reason: None,
-          })
-        });
+        .map(|view| view.map(snapshot_from_view));
       let _ = reply.send(result);
     }
-    NativeRequest::Claim {
-      queue,
-      shard,
+    NativeRequest::ClaimAny {
+      config,
       token,
-      ttl,
       reply,
     } => {
       let result = client
-        .claim_standalone::<serde_json::Value>(
-          &queue,
-          shard,
-          options.ready_shards,
-          options.time_buckets,
-          &token,
-          ttl,
-        )
+        .claim_job(&config, &token)
         .await
         .map_err(map_error)
-        .map(|claimed| {
-          claimed.map(|job| FdbClaimedJob {
-            id: job.id,
-            lease_expires_at_ms: job.lease_expires_at_ms,
-            payload: job.payload,
-            group_id: None,
-          })
-        });
+        .map(|view| view.map(claimed_from_view));
+      let _ = reply.send(result);
+    }
+    NativeRequest::ClaimShard {
+      config,
+      shard,
+      token,
+      reply,
+    } => {
+      let result = client
+        .claim_from_shard(&config, i64::from(shard), &token)
+        .await
+        .map_err(map_error)
+        .map(|view| view.map(claimed_from_view));
+      let _ = reply.send(result);
+    }
+    NativeRequest::CreateGroup {
+      queue,
+      id,
+      owner,
+      reply,
+    } => {
+      let result = client
+        .create_group(&queue, &id, &owner, GroupOptions::default())
+        .await
+        .map(|_| true)
+        .map_err(map_error);
       let _ = reply.send(result);
     }
     NativeRequest::Renew {
@@ -199,21 +313,21 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
       let _ = reply.send(result);
     }
     NativeRequest::Finish {
-      queue,
+      config,
       id,
       token,
       outcome,
       reply,
     } => {
-      let outcome = match &outcome {
-        FdbJobOutcome::Completed(Some(value)) => Outcome::Completed(Some(value)),
-        FdbJobOutcome::Completed(None) => Outcome::Completed(None),
-        FdbJobOutcome::Failed(reason) => Outcome::Failed(reason.as_str()),
-      };
-      let result = client
-        .finish_standalone(&queue, &id, options.time_buckets, &token, outcome)
-        .await
-        .map_err(map_error);
+      let result = match &outcome {
+        FdbJobOutcome::Completed(value) => {
+          client
+            .finish_job(&config, &id, &token, value.as_ref())
+            .await
+        }
+        FdbJobOutcome::Failed(reason) => client.fail_job(&config, &id, &token, reason).await,
+      }
+      .map_err(map_error);
       let _ = reply.send(result);
     }
     NativeRequest::RequeueExpired {
@@ -234,6 +348,33 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
         .map_err(map_error);
       let _ = reply.send(result);
     }
+    NativeRequest::Counts { config, reply } => {
+      let result = client
+        .get_metrics(&config.name)
+        .await
+        .map_err(map_error)
+        .map(|text| parse_metric_counts(&text));
+      let _ = reply.send(result);
+    }
+    NativeRequest::Sweep {
+      config,
+      sweep_external_slots,
+      sweeper_id,
+      reply,
+    } => {
+      let now = now_ms();
+      let result = client
+        .sweep_once(
+          std::slice::from_ref(&config),
+          sweep_external_slots,
+          &sweeper_id,
+          now,
+        )
+        .await
+        .map_err(map_error)
+        .map(|stats| stats.first().map(sweep_summary).unwrap_or_default());
+      let _ = reply.send(result);
+    }
   }
 }
 
@@ -245,6 +386,7 @@ pub fn open(
   runtime: &FdbRuntimeConfig,
 ) -> Result<Arc<dyn FdbQueueClient>, WorkerError> {
   let options = runtime.queue;
+  let health_timeout = runtime.health_timeout;
   let cluster = runtime
     .cluster_file
     .clone()
@@ -307,6 +449,8 @@ pub fn open(
       sender: Some(sender),
       thread: Mutex::new(Some(thread)),
       options,
+      health_timeout,
+      sweeper_id: format!("rustcrawl-fdb-worker-{}", uuid::Uuid::new_v4()),
     })),
     Ok(Err(error)) => {
       let _ = thread.join();
@@ -341,24 +485,66 @@ impl NativeFdbBackend {
 
 impl FdbQueueClient for NativeFdbBackend {
   fn health(&self) -> FdbFuture<'_, i64> {
-    Box::pin(async move { self.request(NativeRequest::Health).await })
+    let timeout = self.health_timeout;
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::Health { timeout, reply })
+        .await
+    })
   }
 
   fn enqueue(&self, queue: &str, job: FdbEnqueueJob) -> FdbFuture<'_, bool> {
-    let queue = queue.to_string();
+    let config = queue_config(queue, self.options);
+    let group_id = payload_group_id(&job.payload);
+    let new_job = NewJob {
+      id: job.id,
+      data: job.payload,
+      options: JobOptions {
+        priority: Some(job.priority),
+        listenable: None,
+        owner_id: job.owner,
+        group_id,
+        bypass_gate: None,
+        times_out_at_ms: None,
+        zero_data_retention: Some(job.zero_data_retention),
+      },
+    };
     Box::pin(async move {
       self
-        .request(|reply| NativeRequest::Enqueue { queue, job, reply })
+        .request(|reply| NativeRequest::Enqueue {
+          config,
+          job: new_job,
+          reply,
+        })
         .await
     })
   }
 
   fn read_job(&self, queue: &str, id: &str) -> FdbFuture<'_, Option<FdbJobSnapshot>> {
-    let queue = queue.to_string();
+    let config = queue_config(queue, self.options);
     let id = id.to_string();
     Box::pin(async move {
       self
-        .request(|reply| NativeRequest::ReadJob { queue, id, reply })
+        .request(|reply| NativeRequest::ReadJob { config, id, reply })
+        .await
+    })
+  }
+
+  fn claim_any(
+    &self,
+    queue: &str,
+    token: &str,
+    _ttl: Duration,
+  ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
+    let config = queue_config(queue, self.options);
+    let token = token.to_string();
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::ClaimAny {
+          config,
+          token,
+          reply,
+        })
         .await
     })
   }
@@ -368,17 +554,32 @@ impl FdbQueueClient for NativeFdbBackend {
     queue: &str,
     shard: u32,
     token: &str,
-    ttl: Duration,
+    _ttl: Duration,
   ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
-    let queue = queue.to_string();
+    let config = queue_config(queue, self.options);
     let token = token.to_string();
     Box::pin(async move {
       self
-        .request(|reply| NativeRequest::Claim {
-          queue,
+        .request(|reply| NativeRequest::ClaimShard {
+          config,
           shard,
           token,
-          ttl,
+          reply,
+        })
+        .await
+    })
+  }
+
+  fn create_group(&self, queue: &str, id: &str, owner: &str) -> FdbFuture<'_, bool> {
+    let queue = queue.to_string();
+    let id = id.to_string();
+    let owner = owner.to_string();
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::CreateGroup {
+          queue,
+          id,
+          owner,
           reply,
         })
         .await
@@ -409,13 +610,13 @@ impl FdbQueueClient for NativeFdbBackend {
     token: &str,
     outcome: FdbJobOutcome,
   ) -> FdbFuture<'_, bool> {
-    let queue = queue.to_string();
+    let config = queue_config(queue, self.options);
     let id = id.to_string();
     let token = token.to_string();
     Box::pin(async move {
       self
         .request(|reply| NativeRequest::Finish {
-          queue,
+          config,
           id,
           token,
           outcome,
@@ -440,21 +641,34 @@ impl FdbQueueClient for NativeFdbBackend {
     })
   }
 
-  fn counts(&self, _queue: &str) -> FdbFuture<'_, FdbQueueCounts> {
-    Box::pin(async {
-      Err("FoundationDB queue counts are not exposed by firecrawl-nuq-fdb::Client yet".to_string())
+  fn counts(&self, queue: &str) -> FdbFuture<'_, FdbQueueCounts> {
+    let config = queue_config(queue, self.options);
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::Counts { config, reply })
+        .await
     })
   }
 
-  fn sweep_expired(&self, _queue: &str) -> FdbFuture<'_, FdbSweepSummary> {
-    Box::pin(async {
-      Err("FoundationDB lease scanning is not exposed by firecrawl-nuq-fdb::Client yet".to_string())
+  fn sweep_expired(&self, queue: &str) -> FdbFuture<'_, FdbSweepSummary> {
+    let config = queue_config(queue, self.options);
+    let sweep_external_slots = config.name == FDB_SCRAPE_QUEUE_NAME;
+    let sweeper_id = self.sweeper_id.clone();
+    Box::pin(async move {
+      self
+        .request(|reply| NativeRequest::Sweep {
+          config,
+          sweep_external_slots,
+          sweeper_id,
+          reply,
+        })
+        .await
     })
   }
 
   fn ready_shards(&self, _queue: &str) -> FdbFuture<'_, Option<Vec<u32>>> {
-    // The worker falls back to its rotating shard scan until the client
-    // exposes ready-shard occupancy counters.
+    // `claim_any` uses the queue core's occupancy scan; the shard listing is
+    // no longer needed by the worker loop.
     Box::pin(async { Ok(None) })
   }
 }

@@ -283,6 +283,16 @@ pub trait FdbQueueClient: fmt::Debug + Send + Sync {
   /// Read one job snapshot (and payload/result when the client supports it).
   fn read_job(&self, queue: &str, id: &str) -> FdbFuture<'_, Option<FdbJobSnapshot>>;
 
+  /// Claim the next ready job from any shard using `token` as the lease
+  /// owner (upstream `getJobToProcess`: random probes plus a sparse-shard
+  /// occupancy scan).
+  fn claim_any(
+    &self,
+    queue: &str,
+    token: &str,
+    ttl: Duration,
+  ) -> FdbFuture<'_, Option<FdbClaimedJob>>;
+
   /// Claim one ready job from `shard` using `token` as the lease owner.
   fn claim(
     &self,
@@ -291,6 +301,10 @@ pub trait FdbQueueClient: fmt::Debug + Send + Sync {
     token: &str,
     ttl: Duration,
   ) -> FdbFuture<'_, Option<FdbClaimedJob>>;
+
+  /// Ensure a crawl/group metadata record exists before grouped jobs are
+  /// published. Existing groups keep their persisted configuration.
+  fn create_group(&self, queue: &str, id: &str, owner: &str) -> FdbFuture<'_, bool>;
 
   /// Extend the lease when `token` still owns the active job.
   fn renew(&self, queue: &str, id: &str, token: &str, ttl: Duration) -> FdbFuture<'_, bool>;
@@ -848,6 +862,19 @@ impl QueueService {
     let zero_data_retention = data.zero_data_retention.unwrap_or(false)
       || data.internal.zero_data_retention.unwrap_or(false);
     let owner = (!data.team_id.trim().is_empty()).then(|| data.team_id.clone());
+    if data.mode == JobMode::Kickoff
+      && let Some(crawl_id) = data.crawl_id.as_deref()
+    {
+      // The upstream crawl/batch controllers register the group before
+      // publishing the kickoff; the FDB queue uses the same record for
+      // remaining-count accounting and the crawl_finished emission.
+      let group_owner = owner.as_deref().unwrap_or(data.team_id.as_str());
+      fdb
+        .client
+        .create_group(FDB_SCRAPE_QUEUE_NAME, crawl_id, group_owner)
+        .await
+        .map_err(QueueError::FoundationDb)?;
+    }
     let inserted = fdb
       .client
       .enqueue(
@@ -1183,6 +1210,37 @@ mod tests {
       })
     }
 
+    fn claim_any(
+      &self,
+      queue: &str,
+      _token: &str,
+      _ttl: Duration,
+    ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
+      let queue = queue.to_string();
+      Box::pin(async move {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let candidate = state
+          .jobs
+          .iter()
+          .filter(|((job_queue, _), job)| *job_queue == queue && job.status == FdbJobStatus::Queued)
+          .min_by(|((_, left_id), left), ((_, right_id), right)| {
+            (left.priority, left_id.as_str()).cmp(&(right.priority, right_id.as_str()))
+          })
+          .map(|(key, _)| key.clone());
+        let Some(key) = candidate else {
+          return Ok(None);
+        };
+        let job = state.jobs.get_mut(&key).ok_or("job vanished")?;
+        job.status = FdbJobStatus::Active;
+        Ok(Some(FdbClaimedJob {
+          id: key.1.clone(),
+          lease_expires_at_ms: 0,
+          payload: job.payload.clone(),
+          group_id: None,
+        }))
+      })
+    }
+
     fn claim(
       &self,
       _queue: &str,
@@ -1191,6 +1249,10 @@ mod tests {
       _ttl: Duration,
     ) -> FdbFuture<'_, Option<FdbClaimedJob>> {
       Box::pin(async { Ok(None) })
+    }
+
+    fn create_group(&self, _queue: &str, _id: &str, _owner: &str) -> FdbFuture<'_, bool> {
+      Box::pin(async { Ok(true) })
     }
 
     fn renew(&self, _queue: &str, _id: &str, _token: &str, _ttl: Duration) -> FdbFuture<'_, bool> {

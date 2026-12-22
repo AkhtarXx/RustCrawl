@@ -3017,6 +3017,15 @@ mod tests {
       Box::pin(async { Ok(None) })
     }
 
+    fn claim_any(
+      &self,
+      _queue: &str,
+      _token: &str,
+      _ttl: Duration,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, Option<firecrawl_queue::queue::FdbClaimedJob>> {
+      Box::pin(async { Ok(None) })
+    }
+
     fn claim(
       &self,
       _queue: &str,
@@ -3025,6 +3034,15 @@ mod tests {
       _ttl: Duration,
     ) -> firecrawl_queue::queue::FdbFuture<'_, Option<firecrawl_queue::queue::FdbClaimedJob>> {
       Box::pin(async { Ok(None) })
+    }
+
+    fn create_group(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _owner: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(true) })
     }
 
     fn renew(
