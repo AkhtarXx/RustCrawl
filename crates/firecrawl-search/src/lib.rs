@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use firecrawl_telemetry::{SearchOutcome, record_search_provider_call};
 use firecrawl_types::{Config, ScrapeFailure};
 
 mod ddg;
@@ -183,6 +184,48 @@ async fn provider_dispatch(
   }
 }
 
+/// The `outcomeOf` helper of `lib/search-metrics.ts`: `null` (a provider that
+/// yielded nothing so the next one is tried) is `skipped`; a non-null answer
+/// with any non-empty array group is `served`; otherwise `empty`.
+fn provider_outcome(response: Option<&SearchResponse>) -> SearchOutcome {
+  let Some(response) = response else {
+    return SearchOutcome::Skipped;
+  };
+  let has_results = [
+    response
+      .tools
+      .as_ref()
+      .is_some_and(|items| !items.is_empty()),
+    response
+      .skills
+      .as_ref()
+      .is_some_and(|items| !items.is_empty()),
+    response.web.as_ref().is_some_and(|items| !items.is_empty()),
+    response
+      .images
+      .as_ref()
+      .is_some_and(|items| !items.is_empty()),
+    response
+      .news
+      .as_ref()
+      .is_some_and(|items| !items.is_empty()),
+  ]
+  .into_iter()
+  .any(|group| group);
+  if has_results {
+    SearchOutcome::Served
+  } else {
+    SearchOutcome::Empty
+  }
+}
+
+/// Counts one provider attempt under its registered name, like
+/// `searchWithProvider` in `search-metrics.ts`. Fixed labels only — never the
+/// query or request options.
+fn record_provider_attempt(provider: &str, response: Option<&SearchResponse>) {
+  record_search_provider_call(provider, provider_outcome(response));
+}
+
 async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind) -> SearchResponse {
   let started = Instant::now();
   let budget = Duration::from_millis(query.timeout);
@@ -209,18 +252,28 @@ async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind)
       .unwrap_or(i32::MIN);
     if searxng && priority <= 50 {
       searxng = false;
-      // SearXNG applies its deadline per page and returns the pages it
-      // gathered before a later timeout. An outer timer at the same
-      // deadline can discard that partial result as it becomes ready.
-      if let Some(response) = searxng_provider(config, &provider_query, kind).await {
-        return response;
+      // `enabled: () => Boolean(config.SEARXNG_ENDPOINT)`: a disabled provider
+      // is not attempted and therefore records no call.
+      if config.searxng_endpoint.is_some() {
+        // SearXNG applies its deadline per page and returns the pages it
+        // gathered before a later timeout. An outer timer at the same
+        // deadline can discard that partial result as it becomes ready.
+        let response = searxng_provider(config, &provider_query, kind).await;
+        record_provider_attempt("searxng", response.as_ref());
+        if let Some(response) = response {
+          return response;
+        }
       }
     } else if ddg && priority <= 0 {
       ddg = false;
-      if let Ok(Some(response)) =
-        tokio::time::timeout(remaining, duckduckgo_provider(config, &provider_query)).await
-      {
-        return response;
+      match tokio::time::timeout(remaining, duckduckgo_provider(config, &provider_query)).await {
+        Ok(response) => {
+          record_provider_attempt("duckduckgo", response.as_ref());
+          if let Some(response) = response {
+            return response;
+          }
+        }
+        Err(_) => record_search_provider_call("duckduckgo", SearchOutcome::Error),
       }
     } else if let Some(provider) = contributed.next() {
       // Web and image results carry no publication date, so a calendar range
@@ -229,11 +282,17 @@ async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind)
       if dated && matches!(kind, SearchKind::Web | SearchKind::Images) {
         continue;
       }
-      if let Ok(Some(response)) =
-        tokio::time::timeout(remaining, provider.search(kind, provider_query)).await
-        && let Some(response) = contributed_result(response, query, kind)
-      {
-        return response;
+      let name = provider.name().to_string();
+      match tokio::time::timeout(remaining, provider.search(kind, provider_query)).await {
+        Ok(response) => {
+          record_provider_attempt(&name, response.as_ref());
+          if let Some(response) = response
+            && let Some(response) = contributed_result(response, query, kind)
+          {
+            return response;
+          }
+        }
+        Err(_) => record_search_provider_call(&name, SearchOutcome::Error),
       }
     } else {
       break;

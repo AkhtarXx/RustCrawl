@@ -43,8 +43,8 @@ pub use metrics::{
   AdminMetricsCollector, CrawlStateSite, RequestOutcome, SearchOutcome, admin_metrics_text,
   classify_request_outcome, error_metric_code, get_admin_metrics_collectors, normalize_error_code,
   record_crawl_state_missing, record_http_request, record_job_duration, record_scrape_job_finished,
-  record_search_provider_call, redact_admin_key, register_admin_metrics_collector,
-  render_prometheus, route_pattern,
+  record_scrape_job_finished_other, record_search_provider_call, redact_admin_key,
+  register_admin_metrics_collector, render_prometheus, route_pattern,
 };
 pub use span::{
   SerializedTraceContext, TRACER_NAME, record_span_exception, record_span_exception_typed,

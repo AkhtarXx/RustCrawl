@@ -324,7 +324,8 @@ fn slot_retry_delay(wait: Duration, outstanding: u64) -> Duration {
 /// The ZDR context is applied either way so nothing below records for ZDR
 /// jobs" (`withZeroDataRetention` → `withTraceContextAsync` →
 /// `withSpan("worker.scrape.process", …)`, scrape-worker.ts), plus the
-/// `jobDurationSeconds` / `recordScrapeJobFinished` metrics.
+/// `jobDurationSeconds` / `recordScrapeJobFinished` metrics
+/// (`jobDurationSeconds` is recorded by `dispatch` around every job kind).
 /// Defers a paced crawl page to a later timestamp. BullMQ moves the real job
 /// back to the delayed set; the FoundationDB worker records the timestamp and
 /// sleeps while its lease heartbeat keeps the claim alive.
@@ -343,7 +344,6 @@ impl JobDelay for bullmq::Job {
     Box::pin(async move { bullmq::Job::move_to_delayed(self, timestamp_ms).await })
   }
 }
-
 pub(crate) async fn process_scrape_job(
   state: &crate::WorkerState,
   job_id: &str,
@@ -368,11 +368,11 @@ pub(crate) async fn process_scrape_job(
     KeyValue::new("worker.url", input.url.clone()),
   ];
 
-  let started = std::time::Instant::now();
   // Cloned out so `input` can move into the wrapped body while the trace
   // context reference lives in the wrapper future.
   let trace_context = input.trace_context.clone();
   let zero_data_retention = input.zero_data_retention;
+  let options = input.options.clone();
   let outcome = Box::pin(firecrawl_telemetry::with_zero_data_retention(
     zero_data_retention,
     firecrawl_telemetry::with_trace_context_async(
@@ -385,11 +385,20 @@ pub(crate) async fn process_scrape_job(
     ),
   ))
   .await;
-  if matches!(outcome, Err(bullmq::Error::Delayed)) {
-    return outcome;
+  // `job_duration_seconds` is recorded by `dispatch` for every job kind.
+  // `recordScrapeJobFinished` is called by the success path and by
+  // `handle_scrape_failure` for scrape failures; plain worker errors that
+  // never reach that helper (Redis/worker faults the original's `processJob`
+  // throws) still count as `result="other"` like the wrapper catch in
+  // scrape-worker.ts. Delayed pacing re-queues are not finished attempts.
+  if let Err(error) = &outcome
+    && !matches!(
+      error,
+      bullmq::Error::Delayed | bullmq::Error::Unrecoverable(_)
+    )
+  {
+    firecrawl_telemetry::record_scrape_job_finished_other(&options);
   }
-  let status = if outcome.is_ok() { "success" } else { "failed" };
-  firecrawl_telemetry::record_job_duration(&mode, status, started.elapsed().as_secs_f64());
   outcome
 }
 
@@ -408,6 +417,15 @@ async fn process_scrape_job_scoped(
       .get_crawl(crawl_id)
       .await
       .map_err(|err| retryable_error(format!("{err}")))?;
+    if sc.is_none() {
+      // The gate half of crawl-state-metrics.ts: a live crawl member job was
+      // admitted (here: picked up by the worker) but its stored crawl
+      // document is gone.
+      firecrawl_telemetry::record_crawl_state_missing(
+        firecrawl_telemetry::CrawlStateSite::Gate,
+        crawl_id,
+      );
+    }
     if sc.is_none() && input.crawler_options.is_some() {
       // Original throws "Crawl not found"; the catch path still does the
       // failure bookkeeping, so mirror that.
@@ -795,6 +813,12 @@ async fn enqueue_discovered_jobs(
     .await
     .map_err(|err| retryable_error(format!("{err}")))?;
   let Some(sc) = sc else {
+    // Enqueueing discovered links is a gate check too: the crawl document
+    // vanished between the page scrape and its link enqueue.
+    firecrawl_telemetry::record_crawl_state_missing(
+      firecrawl_telemetry::CrawlStateSite::Gate,
+      crawl_id,
+    );
     return Ok(());
   };
   let options_value = stored

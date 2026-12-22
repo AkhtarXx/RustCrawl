@@ -167,39 +167,98 @@ pub async fn admin_auth_mw(
   next.run(req).await
 }
 
+/// Response extension set by [`scrape_failure_response`] for a `SiteError`
+/// whose browser error code is a proxy failure — the port of
+/// `markErrorForMetrics` in `http-metrics.ts` (which tags the response so the
+/// timing middleware can label it `SCRAPE_SITE_ERROR_PROXY`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProxySiteError;
+
+/// The `route` label for a request, ported from `getMatchedRoutePattern` in
+/// `http-metrics.ts`: the matched route template, with axum's `{param}`
+/// spelling normalized to the original's Express `:param` labels. Requests
+/// that matched no route share the single `unmatched` label.
+fn http_route_label(matched: Option<&str>) -> String {
+  let Some(matched) = matched else {
+    return "unmatched".to_string();
+  };
+  matched
+    .split('/')
+    .map(|segment| {
+      segment
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .map_or_else(|| segment.to_string(), |name| format!(":{name}"))
+    })
+    .collect::<Vec<_>>()
+    .join("/")
+}
+
+/// `getErrorMetricCode`'s body inspection: the non-empty `code` field of the
+/// JSON error envelope, if the body carries one.
+fn body_error_code(body: &[u8]) -> Option<String> {
+  let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+  value
+    .get("code")
+    .and_then(serde_json::Value::as_str)
+    .filter(|code| !code.is_empty())
+    .map(str::to_string)
+}
+
+/// Error responses are generated JSON envelopes; this bound only protects the
+/// middleware from buffering an unexpectedly huge body.
+const MAX_METRIC_ERROR_BODY_BYTES: usize = 1024 * 1024;
+
 /// Request timing middleware, ported from
-/// `requestTimingMiddleware("v2")` in `routes/shared.ts`. The original only
-/// logs successful responses (error paths log themselves); the port keeps
-/// that behavior and logs the same fields.
+/// `requestTimingMiddleware("v2")` in `routes/shared.ts`. Records the
+/// `http_request_duration_seconds` histogram for every response and, for
+/// status 400+, the `http_request_errors_total` counter with the bounded
+/// `code` label from the response body (or the proxy-site-error marker). The
+/// original only logs successful responses (error paths log themselves); the
+/// port keeps that behavior and logs the same fields.
 pub async fn request_timing(req: Request, next: Next) -> Response {
   let start = Instant::now();
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   // The route pattern, never the raw path: ids would make every request its
   // own time series.
-  let route = req
-    .extensions()
-    .get::<axum::extract::MatchedPath>()
-    .map_or_else(
-      || "unmatched".to_string(),
-      |route| route.as_str().to_string(),
-    );
-  let response = next.run(req).await;
+  let route = http_route_label(
+    req
+      .extensions()
+      .get::<axum::extract::MatchedPath>()
+      .map(|route| route.as_str()),
+  );
+  let mut response = next.run(req).await;
+  let status = response.status().as_u16();
+  let mut error_code = None;
+  if status >= 400 {
+    let proxy_site_error = response.extensions().get::<ProxySiteError>().is_some();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_METRIC_ERROR_BODY_BYTES)
+      .await
+      .unwrap_or_default();
+    let body_code = body_error_code(&bytes);
+    error_code = Some(firecrawl_telemetry::error_metric_code(
+      proxy_site_error,
+      body_code.as_deref(),
+    ));
+    response = Response::from_parts(parts, axum::body::Body::from(bytes));
+  }
   firecrawl_telemetry::record_http_request(
     "v2",
     method.as_str(),
     &route,
-    response.status().as_u16(),
+    status,
     start.elapsed().as_secs_f64(),
-    None,
+    error_code.as_deref(),
   );
-  if response.status().as_u16() < 400 {
+  if status < 400 {
     let request_time_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!(
       version = "v2",
       method = %method,
       path = %path,
-      status_code = response.status().as_u16(),
+      status_code = status,
       request_time_ms,
       "v2 request completed"
     );
@@ -486,6 +545,7 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
       body.login_url = Some("https://firecrawl.dev/signin".to_string());
     }
     let mut response = render_status(status, body);
+    mark_proxy_site_error(failure, &mut response);
     if matches!(failure, ScrapeFailure::CapacityExceeded) {
       response.headers_mut().insert(
         header::RETRY_AFTER,
@@ -547,12 +607,28 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
     ..ErrorResponse::plain(String::new())
   };
   let mut response = render_status(status, body);
+  mark_proxy_site_error(failure, &mut response);
   if let Some(retry_after) = retry_after
     && let Ok(value) = retry_after.to_string().parse()
   {
     response.headers_mut().insert(header::RETRY_AFTER, value);
   }
   response
+}
+
+/// Marks a `SiteError` whose browser error code is a proxy failure so the
+/// request-timing middleware labels its error counter
+/// `SCRAPE_SITE_ERROR_PROXY`, matching `markErrorForMetrics` in
+/// `http-metrics.ts` / `isProxyErrorCode` in `scraper/scrapeURL/error.ts`.
+fn mark_proxy_site_error(failure: &ScrapeFailure, response: &mut Response) {
+  if let ScrapeFailure::Site { error_code, .. } = failure
+    && matches!(
+      error_code.as_str(),
+      "ERR_TUNNEL_CONNECTION_FAILED" | "ERR_PROXY_CONNECTION_FAILED"
+    )
+  {
+    response.extensions_mut().insert(ProxySiteError);
+  }
 }
 
 /// A `u16` status rendered with the JSON body; unknown statuses degrade to
@@ -1376,5 +1452,240 @@ mod tests {
         .and_then(|value| value.to_str().ok()),
       Some("30")
     );
+  }
+
+  #[test]
+  fn http_route_label_normalizes_axum_params_and_unmatched() {
+    assert_eq!(
+      http_route_label(Some("/v2/crawl/{jobId}")),
+      "/v2/crawl/:jobId"
+    );
+    assert_eq!(
+      http_route_label(Some("/v2/parse/upload/{uploadId}")),
+      "/v2/parse/upload/:uploadId"
+    );
+    assert_eq!(http_route_label(Some("/v2/scrape")), "/v2/scrape");
+    assert_eq!(http_route_label(None), "unmatched");
+  }
+
+  fn metric_sample(text: &str, series: &str) -> f64 {
+    let prefix = format!("{series} ");
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix(&prefix))
+      .and_then(|value| value.trim().parse::<f64>().ok())
+      .unwrap_or(0.0)
+  }
+
+  fn metric_counter(text: &str, name: &str, labels: &str) -> f64 {
+    metric_sample(text, &format!("{name}{{{labels}}}"))
+  }
+
+  async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, axum::body::Bytes) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+      .method(method)
+      .uri(uri)
+      .body(axum::body::Body::empty());
+    let Ok(request) = request else {
+      return (StatusCode::BAD_REQUEST, axum::body::Bytes::new());
+    };
+    let response = match app.clone().oneshot(request).await {
+      Ok(response) => response,
+      Err(never) => match never {},
+    };
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+      .await
+      .unwrap_or_default();
+    (status, bytes)
+  }
+
+  #[tokio::test]
+  async fn request_timing_records_success_and_rejection_metrics() {
+    use axum::middleware::from_fn;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let app = Router::new()
+      .route(
+        "/v2/__metrics_ok",
+        post(|| async { Json(serde_json::json!({"success": true, "data": {"markdown": "ok"}})) }),
+      )
+      .route(
+        "/v2/__metrics/{jobId}",
+        get(|| async {
+          (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"success": false, "code": "BAD_REQUEST", "error": "bad"})),
+          )
+        }),
+      )
+      .route(
+        "/v2/__metrics_coded/{jobId}",
+        get(|| async {
+          (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+              serde_json::json!({"success": false, "code": "SCRAPE_TIMEOUT", "error": "timed out"}),
+            ),
+          )
+        }),
+      )
+      .route(
+        "/v2/__metrics_plain",
+        post(|| async {
+          (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"success": false, "error": "Unauthorized"})),
+          )
+        }),
+      )
+      .route(
+        "/v2/__metrics_unknown_code",
+        get(|| async {
+          (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"success": false, "code": "NOT_FOUND", "error": "no"})),
+          )
+        }),
+      )
+      .route(
+        "/v2/__metrics_proxy",
+        get(|| async {
+          scrape_failure_response(&ScrapeFailure::site("ERR_PROXY_CONNECTION_FAILED"), None)
+        }),
+      )
+      .route(
+        "/v2/__metrics_site",
+        get(|| async { scrape_failure_response(&ScrapeFailure::site("ERR_TIMED_OUT"), None) }),
+      )
+      .layer(from_fn(request_timing));
+
+    // Success traffic: histogram increments for status 200, no error counter.
+    let before = firecrawl_telemetry::render_prometheus();
+    let labels_200 = "version=\"v2\",method=\"POST\",route=\"/v2/__metrics_ok\",status=\"200\"";
+    let before_count = metric_sample(
+      &before,
+      &format!("http_request_duration_seconds_count{{{labels_200}}}"),
+    );
+    let before_errors_200 = metric_counter(
+      &before,
+      "http_request_errors_total",
+      "version=\"v2\",method=\"POST\",route=\"/v2/__metrics_ok\",status=\"200\",code=\"none\"",
+    );
+    let (status, body) = send(&app, "POST", "/v2/__metrics_ok").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(parsed["data"]["markdown"], "ok");
+    let after = firecrawl_telemetry::render_prometheus();
+    let after_count = metric_sample(
+      &after,
+      &format!("http_request_duration_seconds_count{{{labels_200}}}"),
+    );
+    assert_eq!(after_count - before_count, 1.0);
+    assert_eq!(
+      metric_sample(
+        &after,
+        &format!("http_request_duration_seconds_bucket{{{labels_200},le=\"60\"}}")
+      ) - metric_sample(
+        &before,
+        &format!("http_request_duration_seconds_bucket{{{labels_200},le=\"60\"}}")
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after,
+        "http_request_errors_total",
+        "version=\"v2\",method=\"POST\",route=\"/v2/__metrics_ok\",status=\"200\",code=\"none\""
+      ),
+      before_errors_200
+    );
+
+    // Rejection traffic: bounded code label, route template normalized from
+    // axum's `{jobId}` to the original's `:jobId`, response body preserved.
+    let cases: [(&str, &str, &str, &str, u16, &str, &str); 6] = [
+      (
+        "GET",
+        "/v2/__metrics/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3",
+        "/v2/__metrics/:jobId",
+        "GET",
+        400,
+        "BAD_REQUEST",
+        "BAD_REQUEST",
+      ),
+      (
+        "GET",
+        "/v2/__metrics_coded/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3",
+        "/v2/__metrics_coded/:jobId",
+        "GET",
+        500,
+        "SCRAPE_TIMEOUT",
+        "SCRAPE_TIMEOUT",
+      ),
+      (
+        "POST",
+        "/v2/__metrics_plain",
+        "/v2/__metrics_plain",
+        "POST",
+        401,
+        "none",
+        "Unauthorized",
+      ),
+      (
+        "GET",
+        "/v2/__metrics_unknown_code",
+        "/v2/__metrics_unknown_code",
+        "GET",
+        404,
+        "other",
+        "NOT_FOUND",
+      ),
+      (
+        "GET",
+        "/v2/__metrics_proxy",
+        "/v2/__metrics_proxy",
+        "GET",
+        500,
+        "SCRAPE_SITE_ERROR_PROXY",
+        "SCRAPE_SITE_ERROR",
+      ),
+      (
+        "GET",
+        "/v2/__metrics_site",
+        "/v2/__metrics_site",
+        "GET",
+        500,
+        "SCRAPE_SITE_ERROR",
+        "SCRAPE_SITE_ERROR",
+      ),
+    ];
+    for (method, uri, route, metric_method, status, expected_code, body_marker) in cases {
+      let error_labels = format!(
+        "version=\"v2\",method=\"{metric_method}\",route=\"{route}\",status=\"{status}\",code=\"{expected_code}\""
+      );
+      let before = metric_counter(
+        &firecrawl_telemetry::render_prometheus(),
+        "http_request_errors_total",
+        &error_labels,
+      );
+      let (response_status, bytes) = send(&app, method, uri).await;
+      assert_eq!(response_status.as_u16(), status, "{uri}");
+      let body_text = String::from_utf8_lossy(&bytes);
+      assert!(body_text.contains(body_marker), "{uri}: {body_text}");
+      let after_text = firecrawl_telemetry::render_prometheus();
+      let after = metric_counter(&after_text, "http_request_errors_total", &error_labels);
+      assert_eq!(after - before, 1.0, "error counter delta for {uri}");
+      let hist_labels =
+        format!("version=\"v2\",method=\"{metric_method}\",route=\"{route}\",status=\"{status}\"");
+      assert!(
+        metric_sample(
+          &after_text,
+          &format!("http_request_duration_seconds_count{{{hist_labels}}}")
+        ) >= 1.0,
+        "histogram missing for {uri}"
+      );
+    }
   }
 }

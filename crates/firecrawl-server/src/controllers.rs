@@ -2535,15 +2535,10 @@ async fn redis_probe(url: &str) -> Result<bool, redis::RedisError> {
   Ok(value.as_deref() == Some("test"))
 }
 
-/// `metricsController` from `controllers/admin/metrics.ts`, coarsely: the
-/// BullMQ job counts of the scrape queue and this process's own HTTP and scrape
-/// metrics in Prometheus text format (the original's concurrency-limit and nuq gauges have no equivalent state in
-/// the BullMQ port).
-pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Response {
-  let counts = match state.queue.scrape_queue().get_job_counts().await {
-    Ok(counts) => counts,
-    Err(error) => return queue_error(error.into()).into_response(),
-  };
+/// The `/admin/ops/metrics` body: the scrape queue's state gauges followed by
+/// this process's own Prometheus metrics (the original's concurrency-limit and
+/// nuq gauges have no equivalent state in the BullMQ port).
+fn render_admin_metrics(counts: &firecrawl_queue::JobCounts) -> String {
   let mut text = String::from(
     "# HELP firecrawl_scrape_queue_jobs Jobs per state in the scrape queue\n\
      # TYPE firecrawl_scrape_queue_jobs gauge\n",
@@ -2561,6 +2556,19 @@ pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Res
     ));
   }
   text.push_str(&firecrawl_telemetry::admin_metrics_text());
+  text
+}
+
+/// `metricsController` from `controllers/admin/metrics.ts`, coarsely: the
+/// BullMQ job counts of the scrape queue and this process's own HTTP and scrape
+/// metrics in Prometheus text format (the original's concurrency-limit and nuq gauges have no equivalent state in
+/// the BullMQ port).
+pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Response {
+  let counts = match state.queue.scrape_queue().get_job_counts().await {
+    Ok(counts) => counts,
+    Err(error) => return queue_error(error.into()).into_response(),
+  };
+  let text = render_admin_metrics(&counts);
   ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
 }
 
@@ -2643,6 +2651,48 @@ pub async fn admin_queue_status_controller(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn admin_metrics_body_exposes_queue_gauges_and_telemetry_metrics() {
+    let counts = firecrawl_queue::JobCounts {
+      waiting: 4,
+      active: 2,
+      delayed: 5,
+      prioritized: 0,
+      completed: 3,
+      failed: 1,
+      waiting_children: 0,
+      paused: 0,
+    };
+    firecrawl_telemetry::record_http_request("v2", "GET", "/__test/admin_metrics", 200, 0.01, None);
+    firecrawl_telemetry::record_search_provider_call(
+      "__test_admin_metrics_provider",
+      firecrawl_telemetry::SearchOutcome::Served,
+    );
+    let text = render_admin_metrics(&counts);
+    for (state, value) in [
+      ("completed", 3),
+      ("failed", 1),
+      ("active", 2),
+      ("waiting", 4),
+      ("delayed", 5),
+      ("paused", 0),
+    ] {
+      assert!(
+        text.contains(&format!(
+          "firecrawl_scrape_queue_jobs{{state=\"{state}\"}} {value}\n"
+        )),
+        "missing gauge for {state}"
+      );
+    }
+    assert!(text.contains(
+      "http_request_duration_seconds_bucket{version=\"v2\",method=\"GET\",route=\"/__test/admin_metrics\",status=\"200\",le=\"+Inf\"} 1"
+    ));
+    assert!(text.contains(
+      "firecrawl_search_provider_total{provider=\"__test_admin_metrics_provider\",outcome=\"served\"} 1"
+    ));
+    assert!(text.contains("# TYPE http_request_duration_seconds histogram"));
+  }
 
   #[test]
   fn scrape_request_body_is_flat_like_the_original_schema() {

@@ -221,6 +221,25 @@ pub(crate) async fn enqueue_scrape_job(
   Ok(job_id)
 }
 
+/// The `type` label of `job_duration_seconds`, taken from the job payload's
+/// `mode` (the original reads `job.data.mode` in `nuq-worker-runner.ts`) with
+/// the BullMQ job name as the fallback when a payload omits it.
+fn job_metric_mode(job_name: &str, data: &Value) -> String {
+  let fallback = match job_name {
+    "crawl_kickoff" | "batch_scrape_kickoff" => "kickoff",
+    "sitemap" => "kickoff_sitemap",
+    "crawl" => "crawl",
+    _ if data.get("sitemapUrl").is_some() || data.get("sitemap_url").is_some() => "kickoff_sitemap",
+    _ => "single_urls",
+  };
+  data
+    .get("mode")
+    .or_else(|| data.get("jobKind"))
+    .and_then(Value::as_str)
+    .unwrap_or(fallback)
+    .to_string()
+}
+
 /// Routes a job by its BullMQ name, mirroring the original's `mode`
 /// discriminator: kickoff names go to the crawl-start logic, `sitemap` to the
 /// sitemap fetcher, and everything else —
@@ -242,7 +261,9 @@ pub(crate) fn dispatch(
   Box::pin(async move {
     let job_id = job.id().to_string();
     let data = job.data().clone();
-    match job.name() {
+    let mode = job_metric_mode(job.name(), &data);
+    let started = std::time::Instant::now();
+    let outcome = match job.name() {
       "crawl_kickoff" | "batch_scrape_kickoff" => {
         crawl_logic::process_kickoff_job(&state, &job_id, &data).await
       }
@@ -259,7 +280,16 @@ pub(crate) fn dispatch(
           Box::pin(scrape_job::process_scrape_job(&state, &job_id, &data, &job)).await
         }
       }
+    };
+    // `job_duration_seconds` wraps every queue job in nuq-worker-runner.ts
+    // with the payload's mode and a success/failed status. A paced crawl job
+    // that was moved back to the delayed set has not finished an attempt yet
+    // (the gate re-admits it later), so it records no duration.
+    if !matches!(outcome, Err(bullmq::Error::Delayed)) {
+      let status = if outcome.is_ok() { "success" } else { "failed" };
+      firecrawl_telemetry::record_job_duration(&mode, status, started.elapsed().as_secs_f64());
     }
+    outcome
   })
 }
 
@@ -549,6 +579,33 @@ mod tests {
   }
 
   #[test]
+  fn job_metric_mode_uses_payload_mode_or_job_name() {
+    assert_eq!(
+      job_metric_mode("scrape", &json!({"mode": "single_urls"})),
+      "single_urls"
+    );
+    assert_eq!(
+      job_metric_mode("scrape", &json!({"jobKind": "batch_scrape"})),
+      "batch_scrape"
+    );
+    assert_eq!(job_metric_mode("crawl_kickoff", &json!({})), "kickoff");
+    assert_eq!(
+      job_metric_mode("batch_scrape_kickoff", &json!({})),
+      "kickoff"
+    );
+    assert_eq!(job_metric_mode("sitemap", &json!({})), "kickoff_sitemap");
+    assert_eq!(job_metric_mode("crawl", &json!({})), "crawl");
+    assert_eq!(
+      job_metric_mode(
+        "scrape",
+        &json!({"sitemap_url": "https://example.com/s.xml"})
+      ),
+      "kickoff_sitemap"
+    );
+    assert_eq!(job_metric_mode("scrape", &json!({})), "single_urls");
+  }
+
+  #[test]
   fn serialized_failure_carries_the_code_prefix() {
     let failure = firecrawl_types::error::ScrapeFailure::RacedRedirect;
     let serialized = scrape_job::serialize_failure(&failure);
@@ -557,5 +614,317 @@ mod tests {
     let plain = scrape_job::serialize_plain_error("Crawl not found");
     assert!(plain.starts_with("UNKNOWN_ERROR|{"));
     assert!(plain.contains("Crawl not found"));
+  }
+
+  fn metric_sample(text: &str, series: &str) -> f64 {
+    let prefix = format!("{series} ");
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix(&prefix))
+      .and_then(|value| value.trim().parse::<f64>().ok())
+      .unwrap_or(0.0)
+  }
+
+  fn metric_counter(text: &str, name: &str, labels: &str) -> f64 {
+    metric_sample(text, &format!("{name}{{{labels}}}"))
+  }
+
+  async fn enqueue_job_and_fetch(
+    state: &WorkerState,
+    value: Value,
+  ) -> Result<Job, Box<dyn std::error::Error>> {
+    let data: firecrawl_queue::ScrapeJobData = serde_json::from_value(value)?;
+    let job_id = state.queue.add_scrape_job(data, Some(0)).await?;
+    let job = state
+      .queue
+      .scrape_queue()
+      .get_job(&job_id)
+      .await?
+      .ok_or_else(|| std::io::Error::other("enqueued job not found"))?;
+    Ok(job)
+  }
+
+  fn stored_crawl_json(origin_url: &str) -> Value {
+    json!({
+      "team_id": "team-metrics",
+      "originUrl": origin_url,
+      "crawlerOptions": {},
+      "scrapeOptions": {"formats": ["markdown"]},
+      "internalOptions": {},
+      "createdAt": 1_700_000_000_000_i64,
+      "cancelled": false,
+      "v1": true,
+    })
+  }
+
+  /// Exercises the real worker paths against an isolated Redis (and a local
+  /// HTTP fixture) while sampling `render_prometheus()` around each step:
+  /// a missing crawl document at the gate, a retryable worker error followed
+  /// by a successful retry/finish of one crawl member job, and the finalizer
+  /// observing an expired stored crawl.
+  #[tokio::test]
+  #[ignore = "requires an isolated Redis at REDIS_URL"]
+  async fn worker_metrics_follow_real_job_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("REDIS_URL")?;
+    let mut config = Config::from_env();
+    config.redis_url = Some(url.clone());
+    config.allow_local_webhooks = true;
+    config.max_concurrent_jobs = 5;
+    config.searxng_endpoint = None;
+    let queue = QueueService::connect(&config).await?;
+    let store = CrawlStore::connect(&config).await?;
+    let redis = CrawlState::connect(&config).await?;
+    let concurrency = TeamConcurrencyLimiter::new(redis.connection());
+    let state = Arc::new(WorkerState {
+      config: config.clone(),
+      queue,
+      store,
+      redis,
+      concurrency,
+    });
+    let mut raw = firecrawl_queue::connect_redis(&url).await?;
+
+    // --- Gate: missing stored crawl document -------------------------------
+    let missing_id = format!("metrics-missing-{}", uuid::Uuid::new_v4());
+    let value = build_scrape_job_value(ScrapeJobSpec {
+      kind: "single_urls",
+      url: "https://example.com/missing",
+      options: &json!({"formats": ["markdown"]}),
+      internal: &json!({}),
+      team_id: "team-metrics",
+      crawl_id: &missing_id,
+      origin: Some("api"),
+      crawler_options: Some(&json!({})),
+      is_source: false,
+    });
+    let job = enqueue_job_and_fetch(&state, value).await?;
+    let before = firecrawl_telemetry::render_prometheus();
+    let outcome = dispatch(Arc::clone(&state), job).await;
+    assert!(matches!(outcome, Err(bullmq::Error::Unrecoverable(_))));
+    let after = firecrawl_telemetry::render_prometheus();
+    assert_eq!(
+      metric_counter(
+        &after,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"gate\""
+      ) - metric_counter(
+        &before,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"gate\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ) - metric_counter(
+        &before,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"UNKNOWN_ERROR\""
+      ) - metric_counter(
+        &before,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"UNKNOWN_ERROR\""
+      ),
+      1.0
+    );
+
+    // --- Retry then finish one crawl member job ----------------------------
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+      for _ in 0..8 {
+        let Ok((mut stream, _)) = listener.accept() else {
+          break;
+        };
+        let mut request = [0_u8; 4096];
+        let _ = stream.read(&mut request);
+        let body = "<!doctype html><html><head><title>Metrics Fixture</title></head><body><main><h1>Hello</h1><p>fixture</p></main></body></html>";
+        let response = format!(
+          "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+          body.len(),
+          body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+      }
+    });
+    let fixture_url = format!("http://{address}/page");
+    let crawl_id = format!("metrics-crawl-{}", uuid::Uuid::new_v4());
+    let value = build_scrape_job_value(ScrapeJobSpec {
+      kind: "single_urls",
+      url: &fixture_url,
+      options: &json!({"formats": ["markdown"]}),
+      internal: &json!({}),
+      team_id: "team-metrics",
+      crawl_id: &crawl_id,
+      origin: Some("api"),
+      crawler_options: Some(&json!({})),
+      is_source: false,
+    });
+    let job = enqueue_job_and_fetch(&state, value).await?;
+    let retry_job = job.clone();
+
+    // Attempt 1 fails retryably: a wrong-typed crawl key makes the stored
+    // crawl read return a Redis error (`ProcessingError`).
+    let _: i64 = redis::cmd("LPUSH")
+      .arg(format!("crawl:{crawl_id}"))
+      .arg("not-a-crawl")
+      .query_async(&mut raw)
+      .await?;
+    let before_fail = firecrawl_telemetry::render_prometheus();
+    let outcome = dispatch(Arc::clone(&state), job).await;
+    assert!(matches!(outcome, Err(bullmq::Error::ProcessingError(_))));
+    let after_fail = firecrawl_telemetry::render_prometheus();
+    assert_eq!(
+      metric_counter(
+        &after_fail,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ) - metric_counter(
+        &before_fail,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after_fail,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"other\""
+      ) - metric_counter(
+        &before_fail,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"other\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after_fail,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"gate\""
+      ),
+      metric_counter(
+        &before_fail,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"gate\""
+      ),
+      "a Redis read error is not a missing crawl document"
+    );
+
+    // Attempt 2 (the retry) succeeds against the local fixture.
+    let _: i64 = redis::cmd("DEL")
+      .arg(format!("crawl:{crawl_id}"))
+      .query_async(&mut raw)
+      .await?;
+    let stored: firecrawl_queue::StoredCrawl =
+      serde_json::from_value(stored_crawl_json(&fixture_url))?;
+    state.store.save_crawl(&crawl_id, &stored).await?;
+    let before_ok = firecrawl_telemetry::render_prometheus();
+    let outcome = dispatch(Arc::clone(&state), retry_job).await;
+    assert!(outcome.is_ok(), "retry failed: {outcome:?}");
+    let after_ok = firecrawl_telemetry::render_prometheus();
+    assert_eq!(
+      metric_counter(
+        &after_ok,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"success\""
+      ) - metric_counter(
+        &before_ok,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"success\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after_ok,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"success\""
+      ) - metric_counter(
+        &before_ok,
+        "scrape_jobs_finished_total",
+        "country=\"none\",proxy=\"auto\",result=\"success\""
+      ),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(
+        &after_ok,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ),
+      metric_counter(
+        &after_fail,
+        "job_duration_seconds_count",
+        "type=\"single_urls\",status=\"failed\""
+      ),
+      "the retry did not record another failure"
+    );
+
+    // --- Finalizer: stored crawl expired while the crawl is tracked --------
+    let expired_id = format!("metrics-expired-{}", uuid::Uuid::new_v4());
+    state.store.save_crawl(&expired_id, &stored).await?;
+    state.store.track_active_crawl(&expired_id).await?;
+    let _: i64 = redis::cmd("PEXPIRE")
+      .arg(format!("crawl:{expired_id}"))
+      .arg(1)
+      .query_async(&mut raw)
+      .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let before_expiry = firecrawl_telemetry::render_prometheus();
+    let mut still_suspect = std::collections::HashSet::new();
+    crawl_logic::sweep_crawl(
+      &state,
+      &expired_id,
+      false,
+      &std::collections::HashSet::new(),
+      &mut still_suspect,
+    )
+    .await?;
+    let after_expiry = firecrawl_telemetry::render_prometheus();
+    assert_eq!(
+      metric_counter(
+        &after_expiry,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"finalizer\""
+      ) - metric_counter(
+        &before_expiry,
+        "firecrawl_crawl_state_missing_total",
+        "site=\"finalizer\""
+      ),
+      1.0
+    );
+    assert!(!state.store.active_crawls().await?.contains(&expired_id));
+
+    // Sampling the metrics body after each phase shows the expected series.
+    let text = firecrawl_telemetry::render_prometheus();
+    assert!(text.contains("firecrawl_crawl_state_missing_total{site=\"gate\"}"));
+    assert!(text.contains("firecrawl_crawl_state_missing_total{site=\"finalizer\"}"));
+    assert!(text.contains("job_duration_seconds_count{type=\"single_urls\",status=\"success\"}"));
+    assert!(
+      text.contains("scrape_jobs_finished_total{country=\"none\",proxy=\"auto\",result=\"other\"}")
+    );
+
+    drop(server);
+    let _: i64 = redis::cmd("DEL")
+      .arg(format!("crawl:{crawl_id}"))
+      .arg(format!("crawl:{expired_id}"))
+      .query_async(&mut raw)
+      .await?;
+    Ok(())
   }
 }

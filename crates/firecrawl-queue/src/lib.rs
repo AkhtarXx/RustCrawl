@@ -29,6 +29,7 @@ pub mod priority;
 pub mod queue;
 pub mod registry;
 
+pub use bullmq::types::JobCounts;
 pub use crawl_store::{CrawlJobRef, CrawlStore, StoredCrawl, connect_redis};
 pub use error::{
   BoundedQueue, QUEUE_FULL_ERROR_NAME, QueueError, QueueFullError, QueueFullWire, QueueSlot,
