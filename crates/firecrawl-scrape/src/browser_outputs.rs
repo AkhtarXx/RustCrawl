@@ -13,6 +13,31 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
+/// A file captured by a browser sidecar, the `file` field of the fire-engine
+/// browser handoff response (`SpecialtyHandoffResponse` in
+/// `specialtyHandler.ts`). Self-host consumes the inline base64 `content`;
+/// `gcs_uri` is accepted on the wire for schema compatibility but ignored.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BrowserFile {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub content: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gcs_uri: Option<String>,
+}
+
+/// Whether a response `Content-Type` names a PDF (`application/pdf`,
+/// optionally with parameters), like `isPdf` in `specialtyHandler.ts`.
+pub(crate) fn is_pdf_content_type(content_type: Option<&str>) -> bool {
+  content_type.is_some_and(|value| {
+    value
+      .split(';')
+      .next()
+      .unwrap_or_default()
+      .trim()
+      .eq_ignore_ascii_case("application/pdf")
+  })
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BrowserExtras {
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +96,7 @@ impl BrowserExtras {
       Some(IncludeFrames::Flag(enabled)) => Some(enabled),
       _ => None,
     };
-    crate::playwright::extract_content(page, frames).await
+    Box::pin(crate::playwright::extract_content(page, frames)).await
   }
 }
 

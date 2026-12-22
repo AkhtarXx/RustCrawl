@@ -21,6 +21,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use chromiumoxide::cdp::browser_protocol::dom::{
+  DescribeNodeParams, GetDocumentParams, GetFrameOwnerParams, NodeId, RemoveAttributeParams,
+  SetAttributeValueParams,
+};
 use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
 use chromiumoxide::cdp::browser_protocol::network::{
   CookieParam, EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams, Headers,
@@ -28,7 +32,8 @@ use chromiumoxide::cdp::browser_protocol::network::{
   SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-  CaptureScreenshotFormat, PrintToPdfParams, Viewport as CaptureViewport,
+  CaptureScreenshotFormat, CreateIsolatedWorldParams, FrameId, FrameTree, GetFrameTreeParams,
+  PrintToPdfParams, Viewport as CaptureViewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::keys::get_key_definition;
@@ -46,9 +51,9 @@ use url::Url;
 
 use crate::EngineScrapeResult;
 use crate::browser::{BrowserPool, PageSettings};
-use crate::browser_outputs::{BrowserExtras, Capture};
+use crate::browser_outputs::{BrowserExtras, BrowserFile, Capture};
 use crate::guard_proxy::ProxyRules;
-use crate::meta::ScrapeMeta;
+use crate::meta::{FeatureFlag, ScrapeMeta};
 
 /// Request body for the microservice's `/scrape` route, from `UrlModel` in
 /// `apps/playwright-service-ts/api.ts`.
@@ -99,6 +104,17 @@ struct PlaywrightScrapeResponse {
   /// the upstream TypeScript playwright-service.
   #[serde(default)]
   capabilities: Option<Vec<String>>,
+  /// A file captured by the browser (`SpecialtyHandoffResponse.file` in
+  /// `specialtyHandler.ts`), used for the PDF prefetch handoff.
+  #[serde(default)]
+  file: Option<BrowserFile>,
+  /// Response headers the browser saw for the captured document
+  /// (`SpecialtyHandoffResponse.responseHeaders`); carries the declared
+  /// Content-Length of an inline file handoff.
+  #[serde(rename = "responseHeaders", default)]
+  response_headers: Option<BTreeMap<String, String>>,
+  #[serde(rename = "usedMobileProxy", default)]
+  used_mobile_proxy: Option<bool>,
 }
 
 /// Capabilities a browser sidecar advertises on `/health` and `/scrape`.
@@ -450,6 +466,38 @@ async fn scrape_url_with_microservice(
   if let Some(failure) = unsupported_capability(&meta.options, capabilities, microservice_url) {
     return Err(failure);
   }
+  // A browser that captured a PDF (sidecar `file.content` or an inline PDF
+  // body) hands the bytes to the PDF engine, like the fire-engine handoff of
+  // `specialtyHandler.ts`. The PDF engine runs `complete_truncated_handoff`
+  // on the captured prefix and extracts the recovered file.
+  if let Some(bytes) = crate::pdf_handoff::browser_pdf_body(
+    parsed.file.as_ref(),
+    &parsed.content,
+    parsed.content_type.as_deref(),
+  ) {
+    let prefetch = crate::pdf_handoff::browser_prefetch(
+      meta,
+      crate::pdf_handoff::BrowserPdfPrefetch {
+        bytes,
+        url: landed_http_url(parsed.url.as_deref())
+          .unwrap_or_else(|| meta.rewritten_url_or_url())
+          .to_string(),
+        status: parsed.page_status_code,
+        proxy_used: if parsed.used_mobile_proxy == Some(true) {
+          ProxyUsed::Stealth
+        } else {
+          ProxyUsed::Basic
+        },
+        content_type: parsed.content_type.clone(),
+        response_headers: parsed.response_headers.clone().unwrap_or_default(),
+      },
+    )
+    .await?;
+    meta.stash_pdf_prefetch(crate::pdf_handoff::PdfPrefetch::new(prefetch));
+    return Err(ScrapeFailure::AddFeature {
+      feature_flags: vec![FeatureFlag::Pdf.as_str().to_string()],
+    });
+  }
   if has_actions && parsed.actions.is_none() {
     return Err(ScrapeFailure::Action {
       error_code: "BROWSER_ACTION_FAILED".to_string(),
@@ -724,14 +772,15 @@ async fn scrape_url_with_local_browser(
   .map_err(failed)?;
 
   // The service's timeout budget: `timeout` (default 15 s) for the
-  // navigation plus the `waitAfterLoad` sleep after it.
-  let drive = drive_page(
+  // navigation plus the `waitAfterLoad` sleep after it. The page-driving
+  // future is boxed so the debug/async state machine stays small.
+  let drive = Box::pin(drive_page(
     page,
     meta,
     &parsed,
     allow_local,
     Duration::from_millis(timeout_ms),
-  );
+  ));
   let outcome = tokio::time::timeout(budget.saturating_sub(started.elapsed()), drive).await;
 
   match outcome {
@@ -759,7 +808,20 @@ async fn drive_page(
     .await
     .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   let watch = DocumentWatch::start(page).await;
+  let pdf_watch = PdfResponseWatch::start(page).await;
   if let Err(error) = page.goto(target.as_str()).await {
+    // Chrome may abort a PDF navigation whose body was truncated (e.g. a
+    // Content-Length mismatch) after the response event; still hand the
+    // captured prefix to the PDF engine for truncated-handoff recovery.
+    if let Some((bytes, document)) = Box::pin(captured_pdf(
+      page,
+      &pdf_watch,
+      Some(Duration::from_millis(250)),
+    ))
+    .await
+    {
+      handoff_built_in_pdf(meta, bytes, &document).await?;
+    }
     if let Some((url, reason)) = watch.refused_url(allow_local).await {
       return Err(ScrapeFailure::Unknown {
         inner: format!("the page navigated to a forbidden address ({url}): {reason}"),
@@ -767,20 +829,43 @@ async fn drive_page(
     }
     return Err(classify_browser_error(error.to_string(), meta));
   }
+  // A PDF response the browser received (even when Chrome rendered it with
+  // its PDF viewer) is handed to the PDF engine as a prefetch.
+  if let Some((bytes, document)) = Box::pin(captured_pdf(page, &pdf_watch, None)).await {
+    handoff_built_in_pdf(meta, bytes, &document).await?;
+  }
   let Some((request_id, document)) = watch.response().await else {
     return Err(ScrapeFailure::Unknown {
       inner: "No response received".to_string(),
     });
   };
   let status_code = document.status;
-  let content_type = document.content_type;
-  let etag = document.etag;
+  let content_type = document.content_type.clone();
+  let etag = document.etag.clone();
+
+  // A PDF document response is handed to the PDF engine as a prefetch, like
+  // fire-engine's file handoff: capture the prefix bytes, the declared
+  // Content-Length and the final URL; the PDF engine recovers a truncated
+  // transfer and extracts the file.
+  if let Some(bytes) = Box::pin(browser_document_pdf(
+    page,
+    &request_id,
+    content_type.as_deref(),
+  ))
+  .await
+  {
+    handoff_built_in_pdf(meta, bytes, &document).await?;
+  }
 
   // `waitAfterLoad` semantics of the service's `scrapePage`.
   if let Some(selector) = meta.options.wait_for.selector() {
-    wait_for_selector(page, selector, timeout.min(Duration::from_secs(10)))
-      .await
-      .map_err(|_| ScrapeFailure::Timeout { processing: None })?;
+    Box::pin(wait_for_selector(
+      page,
+      selector,
+      timeout.min(Duration::from_secs(10)),
+    ))
+    .await
+    .map_err(|_| ScrapeFailure::Timeout { processing: None })?;
   }
   if meta.options.wait_for.millis() > 0 {
     tokio::time::sleep(Duration::from_millis(meta.options.wait_for.millis())).await;
@@ -790,9 +875,17 @@ async fn drive_page(
     .prepare(page)
     .await
     .map_err(|inner| ScrapeFailure::Unknown { inner })?;
-  let actions = execute_actions(page, meta.options.actions.as_deref(), timeout).await?;
-  let screenshot =
-    capture_format_screenshot(page, meta.options.format_of_type("screenshot")).await?;
+  let actions = Box::pin(execute_actions(
+    page,
+    meta.options.actions.as_deref(),
+    timeout,
+  ))
+  .await?;
+  let screenshot = Box::pin(capture_format_screenshot(
+    page,
+    meta.options.format_of_type("screenshot"),
+  ))
+  .await?;
 
   // The landed URL, like the service's `page.url()`; apps/local also
   // discards a page that navigated itself somewhere forbidden.
@@ -831,22 +924,51 @@ async fn drive_page(
   })
 }
 
-pub(crate) async fn document_body(
+pub(crate) async fn document_body_bytes(
   page: &chromiumoxide::Page,
   request_id: RequestId,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
   let body = page
     .execute(GetResponseBodyParams::new(request_id))
     .await
     .map_err(|error| format!("could not read the response body: {error}"))?
     .result;
   if !body.base64_encoded {
-    return Ok(body.body);
+    return Ok(body.body.into_bytes());
   }
-  let bytes = base64::engine::general_purpose::STANDARD
+  base64::engine::general_purpose::STANDARD
     .decode(body.body)
-    .map_err(|error| format!("could not decode the response body: {error}"))?;
+    .map_err(|error| format!("could not decode the response body: {error}"))
+}
+
+pub(crate) async fn document_body(
+  page: &chromiumoxide::Page,
+  request_id: RequestId,
+) -> Result<String, String> {
+  let bytes = document_body_bytes(page, request_id).await?;
   Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The raw body of a navigation's document when it is a PDF: either the
+/// response content type names a PDF or the bytes open with the PDF magic
+/// (for mislabeled `application/octet-stream`/header-less downloads). `None`
+/// for an ordinary page or a non-PDF download.
+pub(crate) async fn browser_document_pdf(
+  page: &chromiumoxide::Page,
+  request_id: &RequestId,
+  content_type: Option<&str>,
+) -> Option<Vec<u8>> {
+  let pdf_type = crate::browser_outputs::is_pdf_content_type(content_type);
+  let might_be_pdf = pdf_type
+    || content_type.is_none_or(|value| {
+      let lower = value.to_ascii_lowercase();
+      lower.contains("octet-stream") || lower.contains("download")
+    });
+  if !might_be_pdf {
+    return None;
+  }
+  let bytes = document_body_bytes(page, request_id.clone()).await.ok()?;
+  (pdf_type || crate::pdf::is_pdf_buffer(&bytes)).then_some(bytes)
 }
 
 /// The main document response of a navigation, what Playwright's
@@ -859,6 +981,9 @@ pub(crate) struct DocumentResponse {
   pub(crate) status: i32,
   pub(crate) content_type: Option<String>,
   pub(crate) url: String,
+  /// All response headers of the document response (for the PDF handoff's
+  /// declared Content-Length / Content-Encoding checks).
+  pub(crate) headers: BTreeMap<String, String>,
 }
 
 impl DocumentResponse {
@@ -866,12 +991,24 @@ impl DocumentResponse {
   /// Content-Type header like the service's `allHeaders()` lookup, the
   /// browser's mime type only as a fallback.
   fn from_response(response: &NetworkResponse) -> Self {
+    let headers = response
+      .headers
+      .inner()
+      .as_object()
+      .map(|object| {
+        object
+          .iter()
+          .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+          .collect()
+      })
+      .unwrap_or_default();
     Self {
       status: response.status as i32,
       etag: header_value(response.headers.inner(), "etag"),
       url: response.url.clone(),
       content_type: header_value(response.headers.inner(), "content-type")
         .or_else(|| (!response.mime_type.is_empty()).then(|| response.mime_type.clone())),
+      headers,
     }
   }
 }
@@ -965,6 +1102,106 @@ impl Drop for DocumentWatch {
       task.abort();
     }
   }
+}
+
+/// Watches the main frame for a PDF document response. Chrome can swap a PDF
+/// navigation to its built-in PDF viewer (an HTML document with the PDF in a
+/// closed shadow root), so the PDF response itself is captured from the
+/// network event instead of relying on the rendered document's content type.
+pub(crate) struct PdfResponseWatch {
+  response: watch::Receiver<Option<(RequestId, DocumentResponse)>>,
+  tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl PdfResponseWatch {
+  pub(crate) async fn start(page: &chromiumoxide::Page) -> Self {
+    let main_frame = page.mainframe().await.ok().flatten();
+    let (sender, response) = watch::channel(None);
+    let mut tasks = Vec::new();
+    if let Ok(mut events) = page.event_listener::<EventResponseReceived>().await {
+      tasks.push(tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+          if event.frame_id != main_frame {
+            continue;
+          }
+          let response = &event.response;
+          let is_pdf = crate::browser_outputs::is_pdf_content_type(
+            header_value(response.headers.inner(), "content-type").as_deref(),
+          ) || response.mime_type.eq_ignore_ascii_case("application/pdf");
+          if is_pdf {
+            sender.send_replace(Some((
+              event.request_id.clone(),
+              DocumentResponse::from_response(response),
+            )));
+            break;
+          }
+        }
+      }));
+    }
+    Self { response, tasks }
+  }
+
+  fn current(&self) -> Option<(RequestId, DocumentResponse)> {
+    self.response.borrow().clone()
+  }
+
+  async fn seen_within(&self, wait: Duration) -> Option<(RequestId, DocumentResponse)> {
+    let mut response = self.response.clone();
+    let seen = tokio::time::timeout(wait, response.wait_for(Option::is_some)).await;
+    seen.ok()?.ok()?.clone()
+  }
+}
+
+impl Drop for PdfResponseWatch {
+  fn drop(&mut self) {
+    for task in &self.tasks {
+      task.abort();
+    }
+  }
+}
+
+/// Read the body of a captured PDF response when it really is a PDF. With
+/// `wait = None` only an already-delivered response event is considered (no
+/// delay for ordinary pages); `Some(duration)` waits for the event after a
+/// failed navigation.
+pub(crate) async fn captured_pdf(
+  page: &chromiumoxide::Page,
+  watch: &PdfResponseWatch,
+  wait: Option<Duration>,
+) -> Option<(Vec<u8>, DocumentResponse)> {
+  let (request_id, document) = match wait {
+    Some(wait) => watch.seen_within(wait).await?,
+    None => watch.current()?,
+  };
+  let bytes = browser_document_pdf(page, &request_id, document.content_type.as_deref()).await?;
+  Some((bytes, document))
+}
+
+/// Deposit a PDF captured by the built-in browser for the PDF engine and ask
+/// the waterfall for the `pdf` feature.
+async fn handoff_built_in_pdf(
+  meta: &ScrapeMeta,
+  bytes: Vec<u8>,
+  document: &DocumentResponse,
+) -> Result<(), ScrapeFailure> {
+  let prefetch = crate::pdf_handoff::browser_prefetch(
+    meta,
+    crate::pdf_handoff::BrowserPdfPrefetch {
+      bytes,
+      url: landed_http_url(Some(document.url.as_str()))
+        .unwrap_or_else(|| meta.rewritten_url_or_url())
+        .to_string(),
+      status: document.status,
+      proxy_used: ProxyUsed::Basic,
+      content_type: document.content_type.clone(),
+      response_headers: document.headers.clone(),
+    },
+  )
+  .await?;
+  meta.stash_pdf_prefetch(crate::pdf_handoff::PdfPrefetch::new(prefetch));
+  Err(ScrapeFailure::AddFeature {
+    feature_flags: vec![FeatureFlag::Pdf.as_str().to_string()],
+  })
 }
 
 /// The service's 403 answer for refused targets (`content: ''`,
@@ -1129,14 +1366,31 @@ async fn seed_cookies(
     .map_err(|error| error.to_string())
 }
 
+/// Temporary attribute marking a frame owner element with its frame id while
+/// cross-origin frame content is injected; removed before extraction returns.
+const FRAME_MARKER_ATTR: &str = "data-fc-frame";
+
+/// Upper bound on frames flattened per page, matching the original `frameCount`
+/// guard in the TypeScript renderer.
+const MAX_FRAMES: usize = 64;
+
 /// Read the rendered DOM, porting how apps/local extracts it: open shadow
-/// roots flattened into their hosts, else the `documentElement.outerHTML`
-/// evaluation that is `Page::content`.
+/// roots flattened into their hosts, same-origin frames flattened through
+/// `contentDocument`, cross-origin frames flattened from the per-frame CDP
+/// serialization in [`extract_with_frames`], else the
+/// `documentElement.outerHTML` evaluation that is `Page::content`.
+///
+/// `__CROSS_FRAME_CONTENT__` maps frame ids (marked on the owner element with
+/// `data-fc-frame`) to the already serialized inner HTML of frames whose
+/// documents this JavaScript world cannot read because of the same-origin
+/// policy. `__BODY_ONLY__` serializes a child frame's `document.body` children
+/// instead of the whole document.
 const FLATTEN_SHADOW_DOM: &str = r#"(() => {
   let has = false;
   for (const el of document.querySelectorAll('*')) { if (el.shadowRoot) { has = true; break; } }
-  const frames = FRAME_MODE;
+  const frames = __FRAME_MODE__;
   if (!has && frames === null) return null;
+  const cross = __CROSS_FRAME_CONTENT__;
   let frameCount = 0;
   const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','source','track','wbr']);
   const SKIP = new Set(['script','style','noscript','template','svg']);
@@ -1148,44 +1402,194 @@ const FLATTEN_SHADOW_DOM: &str = r#"(() => {
     const t = n.localName;
     if (SKIP.has(t)) return '';
     // Serialize frame content without mounting nodes in the live document.
-    // The browser continues to enforce access to each nested document.
     if (frames !== null && (t === 'iframe' || t === 'frame')) {
       if (!frames || ++frameCount > 64) return '';
+      // Same-origin frames are readable from this world; the browser still
+      // enforces access to each nested document.
       try {
-        const body = n.contentDocument?.body;
-        if (body) return '<div data-original-tag="' + t + '">' +
-          Array.from(body.childNodes, ser).join('') + '</div>';
+        const doc = n.contentDocument;
+        if (doc && doc.body) return '<div data-original-tag="' + t + '">' +
+          Array.from(doc.body.childNodes, ser).join('') + '</div>';
       } catch {}
+      // Cross-origin frames were serialized in their own CDP execution
+      // context and are keyed by the frame id on their owner element.
+      const id = n.getAttribute('data-fc-frame');
+      if (id && Object.prototype.hasOwnProperty.call(cross, id)) {
+        return '<div data-original-tag="' + t + '">' + cross[id] + '</div>';
+      }
       return '';
     }
     let a = '';
-    for (const at of n.attributes) a += ' ' + at.name + '="' + escA(at.value) + '"';
+    for (const at of n.attributes) {
+      if (at.name === 'data-fc-frame') continue;
+      a += ' ' + at.name + '="' + escA(at.value) + '"';
+    }
     if (VOID.has(t)) return '<' + t + a + '>';
     let inner = '';
     if (n.shadowRoot) for (const c of n.shadowRoot.childNodes) inner += ser(c);
     for (const c of n.childNodes) inner += ser(c);
     return '<' + t + a + '>' + inner + '</' + t + '>';
   };
+  if (__BODY_ONLY__) {
+    if (!document.body) return '';
+    let out = '';
+    for (const c of document.body.childNodes) out += ser(c);
+    return out;
+  }
   return '<!doctype html>' + ser(document.documentElement);
 })()"#;
+
+fn flatten_script(mode: Option<bool>, cross: &BTreeMap<String, String>, body_only: bool) -> String {
+  let frame_mode = match mode {
+    Some(true) => "true",
+    Some(false) => "false",
+    None => "null",
+  };
+  let cross_json = serde_json::to_string(cross).unwrap_or_else(|_| "{}".to_string());
+  FLATTEN_SHADOW_DOM
+    .replace("__BODY_ONLY__", if body_only { "true" } else { "false" })
+    .replace("__FRAME_MODE__", frame_mode)
+    .replace("__CROSS_FRAME_CONTENT__", &cross_json)
+}
+
+/// Collect every non-root frame id in frame-tree order (parents before
+/// children, so reversing the list yields a children-before-parents order).
+fn collect_child_frames(tree: &FrameTree, is_root: bool, out: &mut Vec<FrameId>) {
+  if !is_root {
+    out.push(tree.frame.id.clone());
+  }
+  if let Some(children) = &tree.child_frames {
+    for child in children {
+      collect_child_frames(child, false, out);
+    }
+  }
+}
+
+/// Serialize a frame's body in an isolated world of that frame's own origin.
+/// The isolated world sees the frame's DOM and same-origin child documents;
+/// nested cross-origin frames come from `cross`, which already holds every
+/// descendant frame processed before this one.
+async fn serialize_frame(
+  page: &chromiumoxide::Page,
+  frame_id: &FrameId,
+  cross: &BTreeMap<String, String>,
+) -> Option<String> {
+  let world = page
+    .execute(CreateIsolatedWorldParams {
+      frame_id: frame_id.clone(),
+      world_name: Some("firecrawl-frame-extract".to_string()),
+      grant_univeral_access: Some(true),
+    })
+    .await
+    .ok()?;
+  let mut params = EvaluateParams::new(flatten_script(Some(true), cross, true));
+  params.context_id = Some(world.result.execution_context_id);
+  params.return_by_value = Some(true);
+  params.await_promise = Some(true);
+  page
+    .evaluate_expression(params)
+    .await
+    .ok()
+    .and_then(|value| value.into_value::<Option<String>>().ok().flatten())
+}
+
+/// Cross-origin frame extraction over CDP: frame owner elements are marked
+/// with their frame id, every child frame's body is serialized in its own
+/// isolated world bottom-up, and the main-frame serializer inlines those
+/// bodies where `contentDocument` is blocked by the same-origin policy.
+/// Markers are removed before returning. Returns `None` when the frame tree
+/// cannot be read so the caller can fall back to the plain same-origin
+/// serializer.
+async fn extract_with_frames(page: &chromiumoxide::Page) -> Option<String> {
+  // DOM.getDocument enables the DOM domain used by getFrameOwner /
+  // setAttributeValue / removeAttribute below.
+  page.execute(GetDocumentParams::default()).await.ok()?;
+  let tree = page
+    .execute(GetFrameTreeParams::default())
+    .await
+    .ok()?
+    .result
+    .frame_tree;
+  let mut ordered = Vec::new();
+  collect_child_frames(&tree, true, &mut ordered);
+  ordered.truncate(MAX_FRAMES);
+
+  let mut marked: Vec<NodeId> = Vec::new();
+  let mut serialized: BTreeMap<String, String> = BTreeMap::new();
+  if !ordered.is_empty() {
+    for frame_id in &ordered {
+      let Ok(owner) = page
+        .execute(GetFrameOwnerParams::new(frame_id.clone()))
+        .await
+      else {
+        continue;
+      };
+      let node_id = match owner.result.node_id.clone() {
+        Some(node_id) => Some(node_id),
+        None => page
+          .execute(DescribeNodeParams {
+            node_id: None,
+            backend_node_id: Some(owner.result.backend_node_id.clone()),
+            object_id: None,
+            depth: None,
+            pierce: None,
+          })
+          .await
+          .ok()
+          .map(|described| described.result.node.node_id),
+      };
+      let Some(node_id) = node_id else { continue };
+      let frame_key: String = frame_id.clone().into();
+      if page
+        .execute(SetAttributeValueParams::new(
+          node_id.clone(),
+          FRAME_MARKER_ATTR,
+          frame_key,
+        ))
+        .await
+        .is_ok()
+      {
+        marked.push(node_id);
+      }
+    }
+    // Children before parents: reversing pre-order guarantees every
+    // descendant is serialized before the frame that can contain it.
+    for frame_id in ordered.iter().rev() {
+      if let Some(html) = serialize_frame(page, frame_id, &serialized).await {
+        let frame_key: String = frame_id.clone().into();
+        serialized.insert(frame_key, html);
+      }
+    }
+  }
+
+  let script = flatten_script(Some(true), &serialized, false);
+  let html = match page.evaluate_expression(script).await {
+    Ok(value) => value.into_value::<Option<String>>().ok().flatten(),
+    Err(_) => None,
+  };
+  for node_id in marked {
+    let _ = page
+      .execute(RemoveAttributeParams::new(node_id, FRAME_MARKER_ATTR))
+      .await;
+  }
+  html
+}
 
 pub(crate) async fn extract_content(
   page: &chromiumoxide::Page,
   frames: Option<bool>,
 ) -> Result<String, String> {
+  if frames == Some(true)
+    && let Some(html) = Box::pin(extract_with_frames(page)).await
+  {
+    return Ok(html);
+  }
   // The flattening IIFE must run as an expression. `Page::evaluate` routes
   // function-looking scripts to `Runtime.callFunctionOn`, which rejects an
   // IIFE ("Given expression does not evaluate to a function") on current
   // Chrome — the evaluation would always error and the flattening would
   // silently never happen, leaving shadow-root content unread.
-  let script = FLATTEN_SHADOW_DOM.replace(
-    "FRAME_MODE",
-    match frames {
-      Some(true) => "true",
-      Some(false) => "false",
-      None => "null",
-    },
-  );
+  let script = flatten_script(frames, &BTreeMap::new(), false);
   let flattened = match page.evaluate_expression(script).await {
     Ok(value) => value.into_value::<Option<String>>().ok().flatten(),
     Err(_) => None,
@@ -1353,30 +1757,39 @@ pub(crate) async fn execute_actions(
           tokio::time::sleep(Duration::from_millis(*milliseconds)).await;
         }
         (None, Some(selector)) => {
-          wait_for_selector(page, selector, timeout)
+          Box::pin(wait_for_selector(page, selector, timeout))
             .await
             .map_err(action_error)?;
         }
         _ => {}
       },
       Action::Click { selector, all } => {
-        click(page, selector, *all).await.map_err(action_error)?;
+        Box::pin(click(page, selector, *all))
+          .await
+          .map_err(action_error)?;
       }
       Action::Screenshot {
         full_page,
         quality,
         viewport,
       } => {
-        let shot = capture_screenshot(page, *full_page, *quality, viewport.as_ref())
-          .await
-          .map_err(action_error)?;
+        let shot = Box::pin(capture_screenshot(
+          page,
+          *full_page,
+          *quality,
+          viewport.as_ref(),
+        ))
+        .await
+        .map_err(action_error)?;
         result.screenshots.push(shot);
       }
       Action::Write { text } => {
-        type_text(page, text).await.map_err(action_error)?;
+        Box::pin(type_text(page, text))
+          .await
+          .map_err(action_error)?;
       }
       Action::Press { key } => {
-        press_key(page, key).await.map_err(action_error)?;
+        Box::pin(press_key(page, key)).await.map_err(action_error)?;
       }
       Action::Scroll {
         direction,
@@ -1384,20 +1797,19 @@ pub(crate) async fn execute_actions(
         amount,
         max_scrolls,
       } => {
-        scroll(
+        Box::pin(scroll(
           page,
           *direction,
           selector.as_deref(),
           *amount,
           max_scrolls.unwrap_or(1),
-        )
+        ))
         .await
         .map_err(action_error)?;
       }
       Action::Scrape => {
         let url = page.url().await.ok().flatten().unwrap_or_default();
-        let html = page
-          .content()
+        let html = Box::pin(page.content())
           .await
           .map_err(|error| action_error(error.to_string()))?;
         result.scrapes.push(ScrapeActionContent { url, html });
@@ -1411,7 +1823,7 @@ pub(crate) async fn execute_actions(
         let evaluate = |script: &str| {
           let mut params = EvaluateParams::from(script);
           params.eval_as_function_fallback = Some(true);
-          page.evaluate(params)
+          Box::pin(page.evaluate(params))
         };
         let mut evaluated = evaluate(script).await;
         // A script written as a function body does not parse on its own, so
@@ -1445,8 +1857,7 @@ pub(crate) async fn execute_actions(
           paper_height: Some(paper_height),
           ..PrintToPdfParams::default()
         };
-        let bytes = page
-          .pdf(params)
+        let bytes = Box::pin(page.pdf(params))
           .await
           .map_err(|error| action_error(error.to_string()))?;
         result
@@ -1701,24 +2112,26 @@ mod tests {
     assert_eq!(document.markdown.as_deref(), Some(RAW_MARKDOWN));
   }
 
-  #[tokio::test]
+  #[test]
   #[ignore = "requires a local Chrome or Chromium"]
-  async fn built_in_browser_preserves_raw_text_through_the_scrape_pipeline() {
-    let plain = "Plain *text* with <tags> and & symbols.\nSecond line.";
-    let plain_result =
-      scrape_text_fixture(crate::meta::Engine::Playwright, "text/plain", plain).await;
-    let markdown_result = scrape_text_fixture(
-      crate::meta::Engine::Playwright,
-      "text/markdown",
-      RAW_MARKDOWN,
-    )
-    .await;
-    shutdown_browser().await;
+  fn built_in_browser_preserves_raw_text_through_the_scrape_pipeline() {
+    run_live(|| async {
+      let plain = "Plain *text* with <tags> and & symbols.\nSecond line.";
+      let plain_result =
+        scrape_text_fixture(crate::meta::Engine::Playwright, "text/plain", plain).await;
+      let markdown_result = scrape_text_fixture(
+        crate::meta::Engine::Playwright,
+        "text/markdown",
+        RAW_MARKDOWN,
+      )
+      .await;
+      shutdown_browser().await;
 
-    let plain_document = plain_result.expect("scrape plain text with built-in browser");
-    assert_eq!(plain_document.markdown.as_deref(), Some(plain));
-    let markdown_document = markdown_result.expect("scrape Markdown with built-in browser");
-    assert_eq!(markdown_document.markdown.as_deref(), Some(RAW_MARKDOWN));
+      let plain_document = plain_result.expect("scrape plain text with built-in browser");
+      assert_eq!(plain_document.markdown.as_deref(), Some(plain));
+      let markdown_document = markdown_result.expect("scrape Markdown with built-in browser");
+      assert_eq!(markdown_document.markdown.as_deref(), Some(RAW_MARKDOWN));
+    });
   }
 
   #[test]
@@ -2478,7 +2891,7 @@ mod tests {
       InternalOptions::default(),
     )
     .with_config(config);
-    scrape_url_with_local_browser(&meta, config).await
+    Box::pin(scrape_url_with_local_browser(&meta, config)).await
   }
 
   async fn html_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
@@ -2541,97 +2954,186 @@ mod tests {
     config
   }
 
-  #[tokio::test]
-  #[ignore = "requires a local Chrome or Chromium"]
-  async fn built_in_browser_flattens_same_origin_and_skips_cross_origin_frames() {
-    let config = live_config();
-    let (cross_origin_base, cross_server) =
-      html_server("<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string()).await;
-    let cross_origin_url = format!("{cross_origin_base}/frame.html");
-    let page = format!(
-      "<html><body><main><h1>Frames</h1><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe></main></body></html>"
-    );
-    let (base, same_server) = html_server(page).await;
-    let url = format!("{base}/page.html");
-    let result = live_browser_meta(
-      url,
-      ScrapeOptions {
-        include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(true)),
-        ..ScrapeOptions::default()
-      },
-      &config,
-    )
-    .await;
-    shutdown_browser().await;
-    same_server.abort();
-    cross_server.abort();
-    let result = result.expect("frame scrape");
-    assert!(result.html.contains("SAME-ORIGIN-FRAME"), "{}", result.html);
-    assert!(
-      !result.html.contains("CROSS-ORIGIN-FRAME"),
-      "{}",
-      result.html
-    );
-    assert!(result.html.contains("Frames"));
+  /// Run a live-browser test body on a thread with a large stack: in the
+  /// debug test harness the nested CDP async state machines overflow
+  /// libtest's default thread stack (STATUS_STACK_OVERFLOW).
+  fn run_live<F, Fut>(make: F)
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Sized,
+  {
+    std::thread::Builder::new()
+      .name("live-browser-test".to_string())
+      .stack_size(64 * 1024 * 1024)
+      .spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()
+          .expect("live test runtime");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          runtime.block_on(make());
+        }));
+        // Dropping a current-thread runtime in the debug test harness runs
+        // the drop glue of chromiumoxide's aborted handler task, which
+        // overflows even a large test-thread stack. The test process exits
+        // after the live suite, so leaving the runtime allocated is safe.
+        std::mem::forget(runtime);
+        if let Err(panic) = outcome {
+          std::panic::resume_unwind(panic);
+        }
+      })
+      .expect("spawn live test thread")
+      .join()
+      .expect("live test thread");
   }
 
-  #[tokio::test]
+  #[test]
   #[ignore = "requires a local Chrome or Chromium"]
-  async fn built_in_browser_captures_screenshots_and_reports_action_failures() {
-    let config = live_config();
-    let page = "<html><body><button id=\"btn\" onclick=\"document.getElementById('count').textContent='1'\">Go</button><span id=\"count\">0</span></body></html>".to_string();
-    let (base, server) = html_server(page).await;
-    let url = format!("{base}/page.html");
-    let result = live_browser_meta(
-      url.clone(),
-      ScrapeOptions {
-        formats: vec![screenshot_format()],
-        actions: Some(vec![
-          Action::Click {
-            selector: "#btn".into(),
+  fn built_in_browser_flattens_same_origin_and_cross_origin_frames() {
+    run_live(|| async {
+      let config = live_config();
+      let (cross_origin_base, cross_server) =
+        html_server("<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string()).await;
+      let cross_origin_url = format!("{cross_origin_base}/frame.html");
+      let page = format!(
+        "<html><body><main><h1>Frames</h1><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe></main></body></html>"
+      );
+      let (base, same_server) = html_server(page).await;
+      let url = format!("{base}/page.html");
+      let result = live_browser_meta(
+        url.clone(),
+        ScrapeOptions {
+          include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(true)),
+          ..ScrapeOptions::default()
+        },
+        &config,
+      )
+      .await;
+      let frames_off = live_browser_meta(
+        url.clone(),
+        ScrapeOptions {
+          include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(false)),
+          ..ScrapeOptions::default()
+        },
+        &config,
+      )
+      .await;
+      // The Rust sidecar (`BrowserService`) shares the same frame extractor.
+      let service =
+        crate::browser_service::BrowserService::new(&config, 1, false).expect("browser service");
+      let sidecar_page = service
+        .scrape(&crate::browser_service::BrowserRequest {
+          url: Some(url),
+          extras: BrowserExtras {
+            include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(true)),
+            ..BrowserExtras::default()
+          },
+          ..Default::default()
+        })
+        .await;
+      service.shutdown().await;
+      shutdown_browser().await;
+      same_server.abort();
+      cross_server.abort();
+
+      let result = result.expect("frame scrape");
+      assert!(result.html.contains("SAME-ORIGIN-FRAME"), "{}", result.html);
+      assert!(
+        result.html.contains("CROSS-ORIGIN-FRAME"),
+        "cross-origin frame content missing: {}",
+        result.html
+      );
+      assert!(result.html.contains("Frames"));
+      assert!(
+        !result.html.contains("data-fc-frame"),
+        "temporary frame marker leaked: {}",
+        result.html
+      );
+      let frames_off = frames_off.expect("frames-off scrape");
+      assert!(
+        !frames_off.html.contains("SAME-ORIGIN-FRAME"),
+        "{}",
+        frames_off.html
+      );
+      assert!(
+        !frames_off.html.contains("CROSS-ORIGIN-FRAME"),
+        "{}",
+        frames_off.html
+      );
+      assert!(frames_off.html.contains("Frames"));
+      let sidecar_page = sidecar_page.expect("sidecar frame scrape");
+      assert!(
+        sidecar_page.content.contains("SAME-ORIGIN-FRAME"),
+        "{}",
+        sidecar_page.content
+      );
+      assert!(
+        sidecar_page.content.contains("CROSS-ORIGIN-FRAME"),
+        "sidecar cross-origin frame content missing: {}",
+        sidecar_page.content
+      );
+    });
+  }
+
+  #[test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  fn built_in_browser_captures_screenshots_and_reports_action_failures() {
+    run_live(|| async {
+      let config = live_config();
+      let page = "<html><body><button id=\"btn\" onclick=\"document.getElementById('count').textContent='1'\">Go</button><span id=\"count\">0</span></body></html>".to_string();
+      let (base, server) = html_server(page).await;
+      let url = format!("{base}/page.html");
+      let result = live_browser_meta(
+        url.clone(),
+        ScrapeOptions {
+          formats: vec![screenshot_format()],
+          actions: Some(vec![
+            Action::Click {
+              selector: "#btn".into(),
+              all: false,
+            },
+            Action::ExecuteJavascript {
+              script: "document.getElementById('count').textContent".into(),
+            },
+          ]),
+          ..ScrapeOptions::default()
+        },
+        &config,
+      )
+      .await;
+      let failure = live_browser_meta(
+        url,
+        ScrapeOptions {
+          actions: Some(vec![Action::Click {
+            selector: "#does-not-exist".into(),
             all: false,
-          },
-          Action::ExecuteJavascript {
-            script: "document.getElementById('count').textContent".into(),
-          },
-        ]),
-        ..ScrapeOptions::default()
-      },
-      &config,
-    )
-    .await;
-    let failure = live_browser_meta(
-      url,
-      ScrapeOptions {
-        actions: Some(vec![Action::Click {
-          selector: "#does-not-exist".into(),
-          all: false,
-        }]),
-        ..ScrapeOptions::default()
-      },
-      &config,
-    )
-    .await;
-    shutdown_browser().await;
-    server.abort();
-    let result = result.expect("action scrape");
-    assert!(
-      result
-        .screenshot
-        .as_deref()
-        .is_some_and(|shot| shot.starts_with("data:image/png;base64,")),
-      "screenshot missing"
-    );
-    let actions = result.actions.expect("actions result");
-    assert_eq!(actions.outcomes.len(), 2);
-    assert_eq!(
-      actions.javascript_returns.first().map(|ret| &ret.value),
-      Some(&serde_json::json!("1"))
-    );
-    let failure = failure.expect_err("missing action target must fail");
-    assert!(matches!(
-      failure,
-      ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
-    ));
+          }]),
+          ..ScrapeOptions::default()
+        },
+        &config,
+      )
+      .await;
+      shutdown_browser().await;
+      server.abort();
+      let result = result.expect("action scrape");
+      assert!(
+        result
+          .screenshot
+          .as_deref()
+          .is_some_and(|shot| shot.starts_with("data:image/png;base64,")),
+        "screenshot missing"
+      );
+      let actions = result.actions.expect("actions result");
+      assert_eq!(actions.outcomes.len(), 2);
+      assert_eq!(
+        actions.javascript_returns.first().map(|ret| &ret.value),
+        Some(&serde_json::json!("1"))
+      );
+      let failure = failure.expect_err("missing action target must fail");
+      assert!(matches!(
+        failure,
+        ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
+      ));
+    });
   }
 }

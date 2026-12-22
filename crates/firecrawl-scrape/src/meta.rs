@@ -1047,6 +1047,12 @@ pub struct ScrapeMeta {
   /// The shared HTTP client, built once per scrape.
   client: GuardedClient,
   cleaned_page: Arc<Mutex<CleanedPage>>,
+  /// Browser-prefetched PDF handoff (upstream `meta.pdfPrefetch`): a browser
+  /// engine that captured a PDF response deposits it here and asks the
+  /// waterfall for the `pdf` feature; the PDF engine consumes it and runs
+  /// `complete_truncated_handoff`. Shared through the `Arc` so a browser task
+  /// holding an `Arc<ScrapeMeta>` and the retry loop see the same slot.
+  pub(crate) pdf_prefetch: Arc<Mutex<Option<crate::pdf_handoff::PdfPrefetch>>>,
 }
 
 impl ScrapeMeta {
@@ -1113,7 +1119,38 @@ impl ScrapeMeta {
       winner_engine: Arc::new(Mutex::new(None)),
       client,
       cleaned_page: Arc::default(),
+      pdf_prefetch: Arc::new(Mutex::new(None)),
     }
+  }
+
+  /// Deposit a browser-captured PDF handoff for the PDF engine, replacing any
+  /// earlier unused handoff (whose temp file is removed).
+  pub(crate) fn stash_pdf_prefetch(&self, prefetch: crate::pdf_handoff::PdfPrefetch) {
+    let mut slot = self
+      .pdf_prefetch
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = slot.replace(prefetch) {
+      drop(previous);
+    }
+  }
+
+  /// Take the browser-captured PDF handoff, if a browser engine deposited one.
+  pub(crate) fn take_pdf_prefetch(&self) -> Option<crate::pdf_handoff::PdfPrefetch> {
+    self
+      .pdf_prefetch
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .take()
+  }
+
+  /// Whether a browser-captured PDF handoff is waiting for the PDF engine.
+  pub(crate) fn has_pdf_prefetch(&self) -> bool {
+    self
+      .pdf_prefetch
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .is_some()
   }
 
   /// Attach deployment-level configuration. The Playwright microservice URL
