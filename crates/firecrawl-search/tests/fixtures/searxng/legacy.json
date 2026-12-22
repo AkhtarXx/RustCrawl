@@ -1,0 +1,10 @@
+{
+  "results": [
+    {"url": "https://example.com/a", "title": "Example A", "content": "First"},
+    {"url": "https://example.com/b", "title": "Example B", "content": "Second"},
+    {"url": "https://example.com/a", "title": "Duplicate", "content": "Duplicate"},
+    {"title": "Missing URL", "content": "No url"},
+    {"url": "https://example.com/no-title", "content": "Missing title"},
+    {"url": "file:///tmp/not-http", "title": "Invalid scheme", "content": "Bad"}
+  ]
+}

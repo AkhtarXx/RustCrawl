@@ -1,0 +1,12 @@
+{
+  "results": [
+    {"url": "https://example.com/web-1", "title": "Web One", "content": "First web result", "category": "general"},
+    {"url": "https://example.com/web-2", "title": "Web Two", "content": "Second web result"},
+    {"url": "https://example.com/web-no-content", "title": "No content"},
+    {"url": "https://example.com/web-no-title", "content": "Missing title"},
+    {"url": "https://example.com/web-1", "title": "Duplicate", "content": "Duplicate URL"},
+    {"url": "https://example.com/news-in-web", "title": "News hit", "content": "Wrong group", "category": "news"},
+    {"url": "https://example.com/image-in-web", "title": "Image hit", "content": "Wrong group", "category": "images"},
+    {"url": "not-a-url", "title": "Malformed URL", "content": "Bad"}
+  ]
+}

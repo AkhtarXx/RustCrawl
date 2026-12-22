@@ -1,0 +1,11 @@
+{
+  "results": [
+    {"url": "https://example.com/photo", "title": "Photo", "category": "images", "img_src": "https://cdn.example/photo.jpg", "width": 1200, "height": 900},
+    {"url": "https://example.com/photo-alias", "title": "Alias Photo", "category": "images", "image_url": "https://cdn.example/alias.jpg", "img_width": 800, "img_height": 600},
+    {"url": "https://example.com/photo-no-dims", "title": "No Dimensions", "category": "images", "imageUrl": "https://cdn.example/no-dims.jpg"},
+    {"url": "https://example.com/no-image", "title": "No Image", "category": "images"},
+    {"url": "https://example.com/bad-image", "title": "Bad Image", "category": "images", "img_src": "not-a-url"},
+    {"url": "https://example.com/no-title", "category": "images", "img_src": "https://cdn.example/no-title.jpg"},
+    {"title": "Missing URL", "category": "images", "img_src": "https://cdn.example/no-url.jpg"}
+  ]
+}

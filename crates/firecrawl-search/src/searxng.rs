@@ -46,6 +46,10 @@ pub(crate) struct SearxngOptions {
   pub exclude_domains: Vec<String>,
   /// Total remaining search budget in milliseconds, shared by all pages.
   pub timeout: Option<u64>,
+  /// `query.legacy` from `service/search-providers.ts`: use the legacy
+  /// `search/searxng.ts` request shape (no `safesearch` or RustXNG additive
+  /// parameters) and return the plain web result list.
+  pub legacy: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +58,7 @@ pub enum SearchKind {
   Web,
   Images,
   News,
+  Papers,
 }
 
 /// The query handed to the backend: the built query plus its options.
@@ -133,7 +138,23 @@ fn search_params(
     ),
     SearchKind::Images => (String::new(), "images".to_string()),
     SearchKind::News => (String::new(), "news".to_string()),
+    SearchKind::Papers => (String::new(), String::new()),
   };
+  if options.legacy {
+    // `search/searxng.ts`: q, language, engines, categories, pageno, format.
+    // The legacy endpoint has no safesearch or RustXNG additive parameters.
+    let mut params: Vec<(&'static str, String)> = vec![("q", query.to_string())];
+    if let Some(lang) = options.lang.as_deref() {
+      params.push(("language", lang.to_string()));
+    }
+    params.extend([
+      ("engines", engines),
+      ("categories", categories),
+      ("pageno", page.to_string()),
+      ("format", "json".to_string()),
+    ]);
+    return params;
+  }
   let mut params: Vec<(&'static str, String)> = vec![
     ("q", query.to_string()),
     ("engines", engines),
@@ -176,7 +197,7 @@ pub(crate) fn result_key(value: &str) -> Option<String> {
 
 /// For calendar filters require evidence of a publication date. Use the
 /// publisher's date in its stated offset, including both range boundaries.
-fn in_date_range(tbs: &str, published: Option<&str>) -> bool {
+pub(crate) fn in_date_range(tbs: &str, published: Option<&str>) -> bool {
   let Some(bounds) = tbs.strip_prefix("cdr:1,") else {
     return true;
   };
@@ -245,6 +266,7 @@ impl SearxngApiResult {
       {
         None
       }
+      SearchKind::Papers => None,
       _ => result_key(url),
     }
   }
@@ -299,6 +321,7 @@ fn map_results(kind: SearchKind, results: Vec<SearxngApiResult>) -> SearchRespon
       ),
       ..Default::default()
     },
+    SearchKind::Papers => SearchResponse::default(),
   }
 }
 
@@ -433,6 +456,23 @@ pub(crate) async fn searxng_search(config: &Config, query: SearxngQuery) -> Sear
     results.truncate(requested_size);
     map_results(query.options.kind, results)
   }
+}
+
+/// Legacy `searxng_search` from `search/searxng.ts`: the legacy endpoint
+/// takes only `q`, `language`, `engines`, `categories`, `pageno` and
+/// `format`, returns a plain web result list, ignores `tbs`/`safe`, and does
+/// not apply domain filters itself (the provider handles the result list).
+pub(crate) async fn searxng_search_legacy(
+  config: &Config,
+  mut query: SearxngQuery,
+) -> Vec<WebSearchResult> {
+  query.options.legacy = true;
+  query.options.kind = SearchKind::Web;
+  query.options.tbs = None;
+  query.options.safe = None;
+  query.options.include_domains.clear();
+  query.options.exclude_domains.clear();
+  searxng_search(config, query).await.web.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -617,5 +657,206 @@ mod tests {
         .first()
         .is_some_and(|r| r.position.is_none() && r.category.is_none())
     );
+  }
+
+  #[test]
+  fn legacy_request_params_match_search_searxng_ts() {
+    let mut config = config_with(Some("http://searxng.test"));
+    config.searxng_engines = Some("wikipedia".to_string());
+    config.searxng_categories = Some("general".to_string());
+    let options = SearxngOptions {
+      kind: SearchKind::Web,
+      num_results: 50,
+      tbs: Some("qdr:w".to_string()),
+      lang: Some("fr".to_string()),
+      safe: Some(true),
+      include_domains: vec!["example.com".to_string()],
+      exclude_domains: vec!["blocked.example".to_string()],
+      legacy: true,
+      ..SearxngOptions::default()
+    };
+    let params = search_params(&config, "rust", &options, 3);
+    let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+      names,
+      vec!["q", "language", "engines", "categories", "pageno", "format"]
+    );
+    let get = |name: &str| {
+      params
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(get("q"), Some("rust"));
+    assert_eq!(get("engines"), Some("wikipedia"));
+    assert_eq!(get("categories"), Some("general"));
+    assert_eq!(get("pageno"), Some("3"));
+    assert_eq!(get("format"), Some("json"));
+    assert_eq!(get("language"), Some("fr"));
+    assert_eq!(get("safesearch"), None);
+    assert_eq!(get("max_results"), None);
+    assert_eq!(get("include_domains"), None);
+    assert_eq!(get("exclude_domains"), None);
+    assert_eq!(get("time_range"), None);
+  }
+
+  async fn fixture_endpoint(
+    respond: impl Fn(usize) -> (u16, String) + Send + Sync + 'static,
+  ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind fixture");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&requests);
+    let respond = std::sync::Arc::new(respond);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+          let read = stream.read(&mut chunk).await.unwrap_or(0);
+          if read == 0 {
+            break;
+          }
+          buffer.extend_from_slice(&chunk[..read]);
+          if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+          }
+        }
+        let request = String::from_utf8_lossy(&buffer).to_string();
+        let first_line = request.lines().next().unwrap_or_default();
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let url = url::Url::parse(&format!("http://localhost{path}")).expect("request url");
+        let page: usize = url
+          .query_pairs()
+          .find_map(|(name, value)| (name == "pageno").then(|| value.parse().ok()).flatten())
+          .unwrap_or(1);
+        seen
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .push(request);
+        let (status, body) = respond(page);
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let reply = format!(
+          "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+      }
+    });
+    (endpoint, requests)
+  }
+
+  #[tokio::test]
+  async fn legacy_search_paginates_and_drops_missing_urls() {
+    let (endpoint, requests) = fixture_endpoint(|page| {
+      if page == 1 {
+        let results: Vec<_> = (0..20)
+          .map(|index| {
+            serde_json::json!({
+              "url": format!("https://example.com/{index}"),
+              "title": format!("Result {index}"),
+              "content": "Text"
+            })
+          })
+          .collect();
+        (200, serde_json::json!({"results": results}).to_string())
+      } else {
+        (
+          200,
+          serde_json::json!({"results": [
+            {"url": "https://example.com/20", "title": "Result 20", "content": "Text"},
+            {"url": "https://example.com/20", "title": "Duplicate", "content": "Text"},
+            {"title": "Missing URL", "content": "Text"}
+          ]})
+          .to_string(),
+        )
+      }
+    })
+    .await;
+    let config = config_with(Some(&endpoint));
+    let results = searxng_search_legacy(
+      &config,
+      SearxngQuery {
+        query: "rust".to_string(),
+        options: SearxngOptions {
+          num_results: 21,
+          lang: Some("de".to_string()),
+          timeout: Some(2_000),
+          ..SearxngOptions::default()
+        },
+      },
+    )
+    .await;
+    assert_eq!(results.len(), 21);
+    assert_eq!(results[20].url, "https://example.com/20");
+    let requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("language=de"), "{}", requests[0]);
+    assert!(requests[0].contains("pageno=1"), "{}", requests[0]);
+    assert!(requests[1].contains("pageno=2"), "{}", requests[1]);
+    assert!(!requests[0].contains("safesearch"), "{}", requests[0]);
+    assert!(!requests[0].contains("max_results"), "{}", requests[0]);
+  }
+
+  #[tokio::test]
+  async fn legacy_search_returns_empty_on_missing_urls_and_provider_errors() {
+    let legacy_fixture = include_str!("../tests/fixtures/searxng/legacy.json");
+    let (endpoint, _) = fixture_endpoint(move |_| (200, legacy_fixture.to_string())).await;
+    let config = config_with(Some(&endpoint));
+    let results = searxng_search_legacy(
+      &config,
+      SearxngQuery {
+        query: "rust".to_string(),
+        options: SearxngOptions {
+          num_results: 10,
+          timeout: Some(2_000),
+          ..SearxngOptions::default()
+        },
+      },
+    )
+    .await;
+    assert_eq!(
+      results
+        .iter()
+        .map(|result| result.url.as_str())
+        .collect::<Vec<_>>(),
+      vec!["https://example.com/a", "https://example.com/b"]
+    );
+
+    let (endpoint, _) = fixture_endpoint(|_| (500, "provider exploded".to_string())).await;
+    let config = config_with(Some(&endpoint));
+    let results = searxng_search_legacy(
+      &config,
+      SearxngQuery {
+        query: "rust".to_string(),
+        options: SearxngOptions {
+          num_results: 5,
+          timeout: Some(2_000),
+          ..SearxngOptions::default()
+        },
+      },
+    )
+    .await;
+    assert!(results.is_empty());
+
+    let (endpoint, _) = fixture_endpoint(|_| (200, "not json".to_string())).await;
+    let config = config_with(Some(&endpoint));
+    let results = searxng_search_legacy(
+      &config,
+      SearxngQuery {
+        query: "rust".to_string(),
+        options: SearxngOptions {
+          num_results: 5,
+          timeout: Some(2_000),
+          ..SearxngOptions::default()
+        },
+      },
+    )
+    .await;
+    assert!(results.is_empty());
   }
 }

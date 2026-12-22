@@ -7,6 +7,7 @@ pub enum Source {
   Web,
   Images,
   News,
+  Papers,
 }
 impl Source {
   fn of(source: &SearchSource) -> Self {
@@ -14,6 +15,7 @@ impl Source {
       SearchSource::Web { .. } => Self::Web,
       SearchSource::Images => Self::Images,
       SearchSource::News { .. } => Self::News,
+      SearchSource::Papers => Self::Papers,
     }
   }
 
@@ -33,6 +35,7 @@ impl Source {
         country: None,
         location: None,
       },
+      Self::Papers => SearchSource::Papers,
     }
   }
 }
@@ -98,7 +101,7 @@ fn apply(request: &SearchRequest, plan: SearchPlan) -> Option<SearchRequest> {
   if plan.query.trim().is_empty()
     || !(1..=100).contains(&plan.limit)
     || plan.sources.is_empty()
-    || plan.sources.len() > 3
+    || plan.sources.len() > 4
   {
     return None;
   }
@@ -159,6 +162,33 @@ mod tests {
       .is_none()
     );
     assert_eq!(apply_hook(&input, |p| p), Some(input));
+    Ok(())
+  }
+
+  #[test]
+  fn reorders_sources_and_preserves_each_types_options() -> Result<(), Box<dyn std::error::Error>> {
+    let input: SearchRequest = serde_json::from_str(
+      r#"{"query":"old","sources":[{"type":"web","tbs":"qdr:w","filter":"strict","lang":"de","country":"gb","location":"Berlin"},{"type":"news"}],"timeout":2000}"#,
+    )?;
+    let next = apply_hook(&input, |mut p| {
+      p.sources = vec![Source::News, Source::Papers, Source::Web];
+      p
+    })
+    .ok_or("no plan")?;
+    assert_eq!(
+      next.sources,
+      vec![
+        SearchSource::News {
+          tbs: None,
+          lang: None,
+          country: None,
+          location: None,
+        },
+        SearchSource::Papers,
+        input.sources[0].clone(),
+      ]
+    );
+    assert_eq!(next.timeout, input.timeout);
     Ok(())
   }
 }
