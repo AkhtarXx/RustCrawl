@@ -724,6 +724,287 @@ pub fn detect_recursive_schema(schema: Option<&Value>) -> bool {
   has_refs || has_defs
 }
 
+// --- client-side structured-output validation --------------------------------
+
+/// The JSON Schema type of a value, as strict structured outputs name it.
+fn value_type_name(value: &Value) -> &'static str {
+  match value {
+    Value::Null => "null",
+    Value::Bool(_) => "boolean",
+    Value::Number(number) => {
+      if number.is_i64() || number.is_u64() {
+        "integer"
+      } else {
+        "number"
+      }
+    }
+    Value::String(_) => "string",
+    Value::Array(_) => "array",
+    Value::Object(_) => "object",
+  }
+}
+
+fn number_is_integer(number: &serde_json::Number) -> bool {
+  number.is_i64()
+    || number.is_u64()
+    || number
+      .as_f64()
+      .is_some_and(|value| value.is_finite() && value.fract() == 0.0)
+}
+
+fn matches_type(value: &Value, expected: &str) -> bool {
+  match expected.to_ascii_lowercase().as_str() {
+    "string" => value.is_string(),
+    "number" => value.is_number(),
+    "integer" => value.as_number().is_some_and(number_is_integer),
+    "boolean" => value.is_boolean(),
+    "object" => value.is_object(),
+    "array" => value.is_array(),
+    "null" => value.is_null(),
+    _ => true,
+  }
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+  let pointer = reference.strip_prefix("#/")?;
+  let mut current = root;
+  for segment in pointer.split('/') {
+    let segment = segment.replace("~1", "/").replace("~0", "~");
+    match current {
+      Value::Object(map) => current = map.get(&segment)?,
+      Value::Array(items) => current = items.get(segment.parse::<usize>().ok()?)?,
+      _ => return None,
+    }
+  }
+  Some(current)
+}
+
+/// Validates a parsed model response against the (normalized) JSON Schema
+/// the original passed to `generateObject`. This is the client-side
+/// validation the AI SDK performed through `jsonSchema(normalizedJsonSchema)`
+/// and that the initial port skipped (it only parsed the JSON text).
+///
+/// Supports the strict structured-output subset: `type` (single or array),
+/// `nullable`, `properties`, `required`, `additionalProperties`, `items`,
+/// `anyOf` / `oneOf`, `enum`, `const` and local `$ref`s into `$defs` /
+/// `definitions`. Unknown keywords are ignored, matching the tolerant Zod
+/// JSON-schema conversion.
+pub fn validate_json_schema(schema: &Value, value: &Value) -> Result<(), String> {
+  validate_json_schema_at(schema, schema, value, "", 0)
+}
+
+fn validate_json_schema_at(
+  root: &Value,
+  schema: &Value,
+  value: &Value,
+  path: &str,
+  depth: usize,
+) -> Result<(), String> {
+  if depth > 64 {
+    return Ok(());
+  }
+  let Value::Object(node) = schema else {
+    return Ok(());
+  };
+  let at = if path.is_empty() {
+    "root".to_string()
+  } else {
+    path.to_string()
+  };
+
+  if let Some(Value::String(reference)) = node.get("$ref") {
+    if let Some(target) = resolve_local_ref(root, reference) {
+      validate_json_schema_at(root, target, value, path, depth.saturating_add(1))?;
+    }
+    return Ok(());
+  }
+
+  if node.get("nullable").and_then(Value::as_bool) == Some(true) && value.is_null() {
+    return Ok(());
+  }
+
+  if let Some(constant) = node.get("const")
+    && value != constant
+  {
+    return Err(format!(
+      "at \"{at}\": expected constant {}, got {}",
+      describe(constant),
+      describe(value)
+    ));
+  }
+  if let Some(Value::Array(options)) = node.get("enum")
+    && !options.contains(value)
+  {
+    return Err(format!(
+      "at \"{at}\": value {} is not one of the allowed enum values",
+      describe(value)
+    ));
+  }
+
+  if let Some(any_of) = node.get("anyOf") {
+    let Value::Array(branches) = any_of else {
+      return Err(format!("at \"{at}\": anyOf must be an array"));
+    };
+    let mut last_error = String::new();
+    let mut matched = false;
+    for (index, branch) in branches.iter().enumerate() {
+      match validate_json_schema_at(
+        root,
+        branch,
+        value,
+        &child_path(path, &format!("anyOf.{index}")),
+        depth.saturating_add(1),
+      ) {
+        Ok(()) => {
+          matched = true;
+          break;
+        }
+        Err(error) => last_error = error,
+      }
+    }
+    if !matched {
+      return Err(if last_error.is_empty() {
+        format!("at \"{at}\": value did not match any anyOf branch")
+      } else {
+        format!("at \"{at}\": value did not match any anyOf branch ({last_error})")
+      });
+    }
+  }
+
+  if let Some(one_of) = node.get("oneOf") {
+    let Value::Array(branches) = one_of else {
+      return Err(format!("at \"{at}\": oneOf must be an array"));
+    };
+    let matches = branches
+      .iter()
+      .enumerate()
+      .filter(|(index, branch)| {
+        validate_json_schema_at(
+          root,
+          branch,
+          value,
+          &child_path(path, &format!("oneOf.{index}")),
+          depth.saturating_add(1),
+        )
+        .is_ok()
+      })
+      .count();
+    if matches != 1 {
+      return Err(format!(
+        "at \"{at}\": value matched {matches} oneOf branches, expected exactly 1"
+      ));
+    }
+  }
+
+  if let Some(expected) = node.get("type") {
+    let types: Vec<&str> = match expected {
+      Value::String(name) => vec![name.as_str()],
+      Value::Array(entries) => entries.iter().filter_map(Value::as_str).collect(),
+      _ => Vec::new(),
+    };
+    if !types.is_empty() && !types.iter().any(|name| matches_type(value, name)) {
+      return Err(format!(
+        "at \"{at}\": expected type {}, got {}",
+        describe(expected),
+        value_type_name(value)
+      ));
+    }
+  }
+
+  match value {
+    Value::Object(map) => {
+      if let Some(Value::Array(required)) = node.get("required") {
+        for field in required {
+          if let Some(field) = field.as_str()
+            && !map.contains_key(field)
+          {
+            return Err(format!(
+              "at \"{at}\": missing required property \"{field}\""
+            ));
+          }
+        }
+      }
+      let properties = node.get("properties").and_then(Value::as_object);
+      if let Some(properties) = properties {
+        for (key, field_schema) in properties {
+          if let Some(field_value) = map.get(key)
+            && let Err(error) = validate_json_schema_at(
+              root,
+              field_schema,
+              field_value,
+              &child_path(path, &format!("properties.{key}")),
+              depth.saturating_add(1),
+            )
+          {
+            return Err(error);
+          }
+        }
+      }
+      match node.get("additionalProperties") {
+        Some(Value::Bool(false)) => {
+          for key in map.keys() {
+            let known = properties.is_some_and(|properties| properties.contains_key(key));
+            if !known {
+              return Err(format!(
+                "at \"{at}\": unexpected property \"{key}\" (additionalProperties is false)"
+              ));
+            }
+          }
+        }
+        Some(extra @ Value::Object(_)) => {
+          for (key, field_value) in map {
+            let known = properties.is_some_and(|properties| properties.contains_key(key));
+            if !known
+              && let Err(error) = validate_json_schema_at(
+                root,
+                extra,
+                field_value,
+                &child_path(path, &format!("properties.{key}")),
+                depth.saturating_add(1),
+              )
+            {
+              return Err(error);
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    Value::Array(items) => match node.get("items") {
+      Some(Value::Object(_)) => {
+        if let Some(item_schema) = node.get("items") {
+          for (index, item) in items.iter().enumerate() {
+            validate_json_schema_at(
+              root,
+              item_schema,
+              item,
+              &child_path(path, &format!("items[{index}]")),
+              depth.saturating_add(1),
+            )?;
+          }
+        }
+      }
+      Some(Value::Array(tuple_schemas)) => {
+        for (index, item) in items.iter().enumerate() {
+          if let Some(item_schema) = tuple_schemas.get(index) {
+            validate_json_schema_at(
+              root,
+              item_schema,
+              item,
+              &child_path(path, &format!("items[{index}]")),
+              depth.saturating_add(1),
+            )?;
+          }
+        }
+      }
+      _ => {}
+    },
+    _ => {}
+  }
+
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1436,5 +1717,297 @@ mod tests {
       "properties": {},
       "$defs": { "x": { "type": "string" } },
     }))));
+  }
+
+  // --- requested fixture coverage: nested optional, nullable, union, unsupported
+
+  #[test]
+  fn nested_optional_fields_are_normalized_and_validated() {
+    let input = json!({
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": {
+          "type": "object",
+          "properties": {
+            "city": { "type": "string" },
+            "zip": { "type": "string" },
+          },
+          "required": ["city"],
+        },
+      },
+      "required": ["name"],
+    });
+    // Strict conversion makes every nested property required and closes every object.
+    let normalized = normalize_schema(&input);
+    assert_eq!(
+      normalized,
+      json!({
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "address": {
+            "type": "object",
+            "properties": {
+              "city": { "type": "string" },
+              "zip": { "type": "string" },
+            },
+            "required": ["city", "zip"],
+            "additionalProperties": false,
+          },
+        },
+        "required": ["name", "address"],
+        "additionalProperties": false,
+      })
+    );
+    assert_eq!(find_strict_schema_violation(Some(&normalized)), None);
+
+    // Client validation enforces the strict normalized schema.
+    assert!(
+      validate_json_schema(
+        &normalized,
+        &json!({"name": "Ada", "address": {"city": "London", "zip": "N1"}})
+      )
+      .is_ok()
+    );
+    let missing_nested_optional = validate_json_schema(
+      &normalized,
+      &json!({"name": "Ada", "address": {"city": "London"}}),
+    )
+    .expect_err("missing nested optional must fail strict validation");
+    assert!(
+      missing_nested_optional.contains("properties.address")
+        && missing_nested_optional.contains("zip"),
+      "unexpected: {missing_nested_optional}"
+    );
+    let extra_nested = validate_json_schema(
+      &normalized,
+      &json!({"name": "Ada", "address": {"city": "London", "zip": "N1", "country": "UK"}}),
+    )
+    .expect_err("extra nested property must fail strict validation");
+    assert!(
+      extra_nested.contains("unexpected property \"country\""),
+      "unexpected: {extra_nested}"
+    );
+  }
+
+  #[test]
+  fn nullable_and_null_unions_are_preserved_and_validated() {
+    // normalizeSchemaKeywords lowercases and keeps type arrays intact.
+    let schema = json!({
+      "type": "Object",
+      "properties": {
+        "title": { "type": ["String", "Null"] },
+        "openApi": { "type": "String", "nullable": true },
+        "address": {
+          "type": ["object", "null"],
+          "properties": { "city": { "type": "string" } }
+        }
+      },
+      "required": ["title"],
+    });
+    let keywords = normalize_schema_keywords(&schema);
+    assert_eq!(
+      keywords.pointer("/properties/title/type"),
+      Some(&json!(["string", "null"]))
+    );
+    let normalized = normalize_schema(&keywords);
+    assert_eq!(
+      normalized.pointer("/properties/address/required"),
+      Some(&json!(["city"]))
+    );
+    assert_eq!(
+      normalized.pointer("/properties/address/additionalProperties"),
+      Some(&json!(false))
+    );
+    assert_eq!(find_strict_schema_violation(Some(&normalized)), None);
+
+    assert!(
+      validate_json_schema(
+        &normalized,
+        &json!({"title": null, "openApi": "x", "address": null})
+      )
+      .is_ok()
+    );
+    assert!(
+      validate_json_schema(
+        &normalized,
+        &json!({"title": "Listing", "openApi": "x", "address": {"city": "Paris"}})
+      )
+      .is_ok()
+    );
+    let wrong = validate_json_schema(
+      &normalized,
+      &json!({"title": 3, "openApi": "x", "address": null}),
+    )
+    .expect_err("number is not a nullable string");
+    assert!(
+      wrong.contains("expected type [\"string\",\"null\"]"),
+      "unexpected: {wrong}"
+    );
+    // Nullable root arrays are accepted by strict mode and validate items.
+    let root_array = json!({
+      "type": ["array", "null"],
+      "items": { "type": "string" },
+    });
+    assert_eq!(find_strict_schema_violation(Some(&root_array)), None);
+    assert!(validate_json_schema(&root_array, &json!(null)).is_ok());
+    assert!(validate_json_schema(&root_array, &json!(["a", "b"])).is_ok());
+    assert!(validate_json_schema(&root_array, &json!(["a", 2])).is_err());
+  }
+
+  #[test]
+  fn unions_are_converted_to_any_of_and_validated_with_paths() {
+    let schema = json!({
+      "type": "object",
+      "properties": {
+        "slot": { "oneOf": [{ "type": "String" }, { "type": "Number" }] },
+        "price": { "anyOf": [{ "type": "number" }, { "type": "null" }] },
+      },
+    });
+    let keywords = normalize_schema_keywords(&schema);
+    assert_eq!(
+      keywords.pointer("/properties/slot"),
+      Some(&json!({"anyOf": [{"type": "string"}, {"type": "number"}]}))
+    );
+    assert_eq!(find_strict_schema_violation(Some(&keywords)), None);
+    assert!(validate_json_schema(&keywords, &json!({"slot": "a", "price": null})).is_ok());
+    assert!(validate_json_schema(&keywords, &json!({"slot": 2, "price": 1.5})).is_ok());
+    let invalid = validate_json_schema(&keywords, &json!({"slot": true, "price": 1}))
+      .expect_err("boolean is not in the string|number union");
+    assert!(invalid.contains("anyOf"), "unexpected: {invalid}");
+
+    // A root union is rejected outright by strict mode.
+    assert_eq!(
+      find_strict_schema_violation(Some(&json!({
+        "anyOf": [{ "type": "object", "properties": {} }, { "type": "null" }],
+      }))),
+      Some(
+        "Invalid JSON schema: the root must be an object or array schema, not \"anyOf\"."
+          .to_string()
+      )
+    );
+    // A union branch violation is reported with its anyOf path.
+    assert_eq!(
+      find_strict_schema_violation(Some(&json!({
+        "type": "object",
+        "properties": {
+          "slot": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "object", "properties": { "n": { "type": "array" } } },
+            ],
+          },
+        },
+      }))),
+      Some(
+        "Invalid JSON schema at \"properties.slot.anyOf.1.properties.n\": arrays must define \"items\"."
+          .to_string()
+      )
+    );
+  }
+
+  #[test]
+  fn unsupported_schema_constructs_are_refused_with_the_upstream_message() {
+    // allOf / not / if-then-else / dependencies / typed dictionaries / tuple items.
+    assert_eq!(
+      find_strict_schema_violation(Some(&json!({
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "data": { "type": "object", "properties": {}, "allOf": [{ "type": "object" }] },
+        },
+      }))),
+      Some(
+        "Invalid JSON schema at \"properties.data\": \"allOf\" is not supported for JSON extraction."
+          .to_string()
+      )
+    );
+    assert_eq!(
+      find_strict_schema_violation(Some(&json!({
+        "type": "object",
+        "properties": {
+          "prices": { "type": "object", "additionalProperties": { "type": "number" } },
+        },
+      }))),
+      Some(
+        "Invalid JSON schema at \"properties.prices\": objects must list their \"properties\"; a dictionary described only by \"additionalProperties\" is not supported for JSON extraction."
+          .to_string()
+      )
+    );
+    assert_eq!(
+      find_strict_schema_violation(Some(&json!({
+        "type": "object",
+        "properties": {
+          "row": { "type": "array", "items": [{ "type": "string" }] },
+        },
+      }))),
+      Some(
+        "Invalid JSON schema at \"properties.row\": \"items\" must be a single schema object, got [{\"type\":\"string\"}]."
+          .to_string()
+      )
+    );
+    // Validator ignores unknown/annotation keywords just like the SDK conversion.
+    assert!(
+      validate_json_schema(
+        &json!({
+          "type": "object",
+          "properties": { "a": { "type": "string", "description": "x", "format": "date" } },
+          "required": ["a"],
+          "additionalProperties": false,
+        }),
+        &json!({"a": "2026-01-01"})
+      )
+      .is_ok()
+    );
+  }
+
+  #[test]
+  fn validator_resolves_local_refs_and_checks_numbers() {
+    let schema = json!({
+      "type": "object",
+      "properties": {
+        "node": { "$ref": "#/$defs/node" },
+        "count": { "type": "integer" },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+      },
+      "required": ["node", "count", "status"],
+      "$defs": {
+        "node": {
+          "type": "object",
+          "properties": { "label": { "type": "string" } },
+          "required": ["label"],
+          "additionalProperties": false,
+        },
+      },
+    });
+    assert!(
+      validate_json_schema(
+        &schema,
+        &json!({"node": {"label": "x"}, "count": 2, "status": "open"})
+      )
+      .is_ok()
+    );
+    assert!(
+      validate_json_schema(
+        &schema,
+        &json!({"node": {"label": "x"}, "count": 2.5, "status": "open"})
+      )
+      .is_err()
+    );
+    assert!(
+      validate_json_schema(
+        &schema,
+        &json!({"node": {"label": 1}, "count": 2, "status": "open"})
+      )
+      .is_err()
+    );
+    assert!(
+      validate_json_schema(
+        &schema,
+        &json!({"node": {"label": "x"}, "count": 2, "status": "unknown"})
+      )
+      .is_err()
+    );
   }
 }

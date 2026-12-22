@@ -69,6 +69,18 @@ pub async fn generate_crawler_options_from_prompt(
       markdown: String::new(),
       mode: CompletionMode::Object,
       reasoning_effort: None,
+      metadata: [
+        ("module".to_string(), serde_json::json!("crawl")),
+        (
+          "method".to_string(),
+          serde_json::json!("generateCrawlerOptionsFromPrompt"),
+        ),
+      ]
+      .into_iter()
+      .collect(),
+      timeout: None,
+      abort_signal: None,
+      retry_delays: None,
     };
     match generate_completions(config, request).await {
       Ok(output) => match output.extract {

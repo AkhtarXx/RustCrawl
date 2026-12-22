@@ -37,26 +37,45 @@ pub mod client;
 pub mod cost;
 pub mod extract;
 pub mod injection;
+mod model_prices;
 pub mod options;
 pub mod query;
 pub mod schema;
 pub mod summary;
+#[cfg(test)]
+mod test_support;
 
-pub use client::{
-  ChatMessage, GenerateOptions, Generation, LlmClient, LlmError, LlmProvider, ResponseFormat,
+pub use abstention::{
+  DEFAULT_JSON_OPTIONAL_ABSTENTION_SHADOW_SAMPLE_RATIO, JsonOptionalAbstentionMode,
+  OptionalScalarShadowEligibilityInput, OptionalScalarShadowTelemetry,
+  PreparedOptionalScalarSchema, build_optional_scalar_shadow_telemetry,
+  get_json_optional_abstention_mode, get_json_optional_abstention_shadow_sample_ratio,
+  is_optional_scalar_abstention_shadow_eligible,
+  is_optional_scalar_abstention_shadow_eligible_from_env, parse_json_optional_abstention_mode,
+  parse_json_optional_abstention_shadow_sample_ratio, prepare_optional_scalar_abstention_schema,
+  strip_synthetic_optional_scalar_nulls,
 };
-pub use cost::{ModelLimits, ModelPrice, calculate_cost, get_model_limits, max_input_tokens};
+pub use client::{
+  AbortHandle, AbortSignal, ChatMessage, GenerateOptions, Generation, LlmClient, LlmError,
+  LlmProvider, ResponseFormat, abort_channel,
+};
+pub use cost::{
+  CostCall, CostLimitExceededError, CostTracking, MeteringEvent, MeteringOutcome, ModelLimits,
+  ModelPrice, TokenUsage, calculate_cost, get_model_limits, lookup_model_cost_per_million,
+  max_input_tokens, model_price_by_name,
+};
 pub use extract::{
-  CompletionMode, CompletionOutput, CompletionRequest, MAX_JSON_EXTRACTION_MARKDOWN_CHARS,
-  OUTPUT_LIMIT_MESSAGE, clean_content, extract_json, generate_completions,
-  generate_schema_from_prompt, is_truncated_json,
+  CompletionMode, CompletionOutput, CompletionRequest, ExtractOutcome, LlmExecutionOptions,
+  MAX_JSON_EXTRACTION_MARKDOWN_CHARS, OUTPUT_LIMIT_MESSAGE, clean_content, extract_json,
+  extract_json_detailed, extract_json_with_options, generate_completions,
+  generate_completions_tracked, generate_schema_from_prompt, is_truncated_json,
 };
 pub use injection::{check_for_prompt_injection, perform_prompt_injection_guard};
 pub use options::generate_crawler_options_from_prompt;
-pub use query::answer_question;
+pub use query::{QueryExecutionOptions, answer_question, answer_question_with_options};
 pub use schema::{
   OPENAI_SCHEMA_ERROR_MESSAGE, find_strict_schema_violation, normalize_schema_for_openai,
-  normalize_schema_keywords, to_root_schema, validate_schema_for_openai,
+  normalize_schema_keywords, to_root_schema, validate_json_schema, validate_schema_for_openai,
 };
 pub use summary::summarize;
 

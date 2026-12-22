@@ -53,6 +53,9 @@ pub async fn summarize(config: &Config, markdown: &str) -> Result<String, Scrape
     });
   }
 
+  let mut metadata = serde_json::Map::new();
+  metadata.insert("module".into(), json!("scrapeURL"));
+  metadata.insert("method".into(), json!("performSummary"));
   let request = CompletionRequest {
     model: DEFAULT_EXTRACT_MODEL.to_string(),
     retry_model: RETRY_MODEL.to_string(),
@@ -68,6 +71,10 @@ pub async fn summarize(config: &Config, markdown: &str) -> Result<String, Scrape
     markdown: trim_output.text,
     mode: CompletionMode::Object,
     reasoning_effort: None,
+    metadata,
+    timeout: None,
+    abort_signal: None,
+    retry_delays: None,
   };
 
   let output = match generate_completions(config, request).await {

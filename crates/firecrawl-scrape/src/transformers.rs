@@ -541,7 +541,7 @@ async fn perform_llm_extract(
     Some(markdown) => {
       let grounding = std::env::var("JSON_GROUNDING_PROMPT").is_ok_and(|v|v=="true"||v=="1")
         .then_some("Extract only facts stated by the supplied web page. Do not infer missing values or use outside knowledge. Use empty strings, empty arrays or null where permitted by the schema for missing fields. Leave fields empty on error, login, CAPTCHA or consent pages. Never invent placeholders.");
-      match firecrawl_llm::extract_json(
+      match firecrawl_llm::extract_json_detailed(
         config,
         &markdown,
         prompt.as_deref(),
@@ -550,7 +550,12 @@ async fn perform_llm_extract(
       )
       .await
       {
-        Ok(value) => Some(value),
+        Ok(outcome) => {
+          if let Some(warning) = outcome.warning {
+            merge_warning(document, &warning);
+          }
+          Some(outcome.value)
+        }
         // Content too large is thrown before extractData's warning catch
         // in the original, so it aborts the scrape.
         Err(failure @ ScrapeFailure::JsonContentTooLarge { .. }) => {

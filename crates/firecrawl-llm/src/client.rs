@@ -8,15 +8,33 @@
 //! OpenAI-compatible `/v1/chat/completions` endpoint, which supports the
 //! `response_format` field — otherwise OpenAI at `OPENAI_BASE_URL` or the
 //! default `https://api.openai.com/v1`. `MODEL_NAME` overrides whichever
-//! model name a feature asks for. The o3-mini special case of
-//! `coreLlmProviders` (client.chat vs client) is a construction detail of
-//! the SDK and does not change the wire request, so it is not ported.
+//! model name a feature asks for. The provider's `enabled()` check is
+//! enforced like `getModel` does: OpenAI needs a trimmed `OPENAI_API_KEY` or
+//! `OPENAI_BASE_URL`, Ollama needs a trimmed `OLLAMA_BASE_URL`.
+//!
+//! Wire translation mirrors what `@ai-sdk/openai` sent:
+//! - request: `model`, `messages`, optional `temperature`,
+//!   `reasoning_effort`, and `response_format` (`json_object` for
+//!   `output: "no-schema"`, strict `json_schema` named `response_format` for
+//!   `generateObject` with a schema);
+//! - response: `choices[0].message.content` / `message.refusal`, token usage
+//!   (`prompt_tokens` / `completion_tokens`, optional) and `finish_reason`;
+//! - retries: the AI SDK's two transient retries (429 / 5xx / network
+//!   errors) with exponential backoff, a configurable request timeout, and
+//!   abort-signal cancellation;
+//! - metering: every provider attempt is reported to [`CostTracking`] as a
+//!   [`MeteringEvent`] (success, retry, cancellation, missing usage,
+//!   failure) so usage survives retries and partial jobs.
 
 use std::time::Duration;
 
 use firecrawl_types::Config;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+use crate::cost::{
+  CostLimitExceededError, CostTracking, MeteringEvent, MeteringOutcome, TokenUsage, calculate_cost,
+};
 
 /// The default OpenAI base URL, as `@ai-sdk/openai` falls back to.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -78,6 +96,47 @@ pub enum ResponseFormat {
   JsonSchema { schema: Value },
 }
 
+/// A minimal abort signal equivalent to the `AbortSignal` the AI SDK calls
+/// received. Created as a handle/signal pair with [`abort_channel`].
+#[derive(Debug, Clone)]
+pub struct AbortSignal {
+  rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// The sender half of an [`AbortSignal`].
+#[derive(Debug, Clone)]
+pub struct AbortHandle {
+  tx: tokio::sync::watch::Sender<bool>,
+}
+
+/// Creates a linked [`AbortHandle`] and [`AbortSignal`].
+pub fn abort_channel() -> (AbortHandle, AbortSignal) {
+  let (tx, rx) = tokio::sync::watch::channel(false);
+  (AbortHandle { tx }, AbortSignal { rx })
+}
+
+impl AbortHandle {
+  /// Aborts every clone of the linked signal.
+  pub fn abort(&self) {
+    let _ = self.tx.send(true);
+  }
+}
+
+impl AbortSignal {
+  /// Whether the signal has been aborted.
+  pub fn is_aborted(&self) -> bool {
+    *self.rx.borrow()
+  }
+
+  /// Resolves once the signal is aborted (immediately if already aborted).
+  pub async fn cancelled(&mut self) {
+    if self.is_aborted() {
+      return;
+    }
+    let _ = self.rx.wait_for(|aborted| *aborted).await;
+  }
+}
+
 /// Options for [`LlmClient::generate`].
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
@@ -88,37 +147,37 @@ pub struct GenerateOptions {
   /// and clean-content calls.
   pub reasoning_effort: Option<String>,
   pub response_format: Option<ResponseFormat>,
+  /// Per-call timeout. Defaults to the client's request timeout (300s).
+  pub timeout: Option<Duration>,
+  /// Optional abort signal, like the `abortSignal` passed to the AI SDK.
+  pub abort_signal: Option<AbortSignal>,
 }
 
 impl GenerateOptions {
-  /// A plain text completion (`generateText`).
-  pub fn text(model: impl Into<String>) -> Self {
+  fn base(model: String, response_format: Option<ResponseFormat>) -> Self {
     Self {
-      model: model.into(),
+      model,
       temperature: None,
       reasoning_effort: None,
-      response_format: None,
+      response_format,
+      timeout: None,
+      abort_signal: None,
     }
+  }
+
+  /// A plain text completion (`generateText`).
+  pub fn text(model: impl Into<String>) -> Self {
+    Self::base(model.into(), None)
   }
 
   /// JSON mode (`generateObject` without a schema).
   pub fn json_object(model: impl Into<String>) -> Self {
-    Self {
-      model: model.into(),
-      temperature: None,
-      reasoning_effort: None,
-      response_format: Some(ResponseFormat::JsonObject),
-    }
+    Self::base(model.into(), Some(ResponseFormat::JsonObject))
   }
 
   /// Strict structured outputs (`generateObject` with a schema).
   pub fn json_schema(model: impl Into<String>, schema: Value) -> Self {
-    Self {
-      model: model.into(),
-      temperature: None,
-      reasoning_effort: None,
-      response_format: Some(ResponseFormat::JsonSchema { schema }),
-    }
+    Self::base(model.into(), Some(ResponseFormat::JsonSchema { schema }))
   }
 
   /// Sets the sampling temperature.
@@ -132,15 +191,40 @@ impl GenerateOptions {
     self.reasoning_effort = Some(effort.into());
     self
   }
+
+  /// Sets the per-call timeout.
+  pub fn timeout(mut self, timeout: Duration) -> Self {
+    self.timeout = Some(timeout);
+    self
+  }
+
+  /// Attaches an abort signal.
+  pub fn abort_signal(mut self, signal: AbortSignal) -> Self {
+    self.abort_signal = Some(signal);
+    self
+  }
 }
 
 /// A finished generation: the text, the token usage and the model used.
 #[derive(Debug, Clone)]
 pub struct Generation {
   pub text: String,
+  /// Prompt tokens; 0 when the provider omitted usage.
   pub input_tokens: u64,
+  /// Completion tokens; 0 when the provider omitted usage.
   pub output_tokens: u64,
   pub model: String,
+  /// `None` when the provider omitted the `usage` object entirely.
+  pub usage: Option<TokenUsage>,
+  /// OpenAI `finish_reason` (`"stop"`, `"length"`, ...).
+  pub finish_reason: Option<String>,
+}
+
+impl Generation {
+  /// Whether the provider omitted usage for this completion.
+  pub fn usage_missing(&self) -> bool {
+    self.usage.is_none()
+  }
 }
 
 /// Any failure of an LLM call. `message()` is the string the original's
@@ -157,6 +241,12 @@ pub enum LlmError {
   /// The request could not be made at all.
   #[error("LLM request failed: {0}")]
   Request(String),
+  /// The request timed out.
+  #[error("LLM request timed out: {0}")]
+  Timeout(String),
+  /// The request was cancelled through its abort signal.
+  #[error("LLM request was cancelled: {0}")]
+  Cancelled(String),
   /// The response was not a usable chat completion.
   #[error("LLM response could not be decoded: {0}")]
   Decode(String),
@@ -164,6 +254,13 @@ pub enum LlmError {
   /// (`OUTPUT_LIMIT_MESSAGE` in `llmExtract.ts`).
   #[error("{0}")]
   OutputLimit(String),
+  /// The provider is not configured (`LlmNotConfiguredError` in
+  /// `lib/generic-ai.ts`).
+  #[error("LLM provider \"{0}\" is not configured.")]
+  NotConfigured(String),
+  /// `CostTracking::addCall` exceeded the configured limit.
+  #[error("{0}")]
+  CostLimit(#[from] CostLimitExceededError),
 }
 
 impl LlmError {
@@ -173,8 +270,14 @@ impl LlmError {
       Self::Api { message, .. } => message.clone(),
       Self::Refusal(message)
       | Self::Request(message)
+      | Self::Timeout(message)
+      | Self::Cancelled(message)
       | Self::Decode(message)
       | Self::OutputLimit(message) => message.clone(),
+      Self::NotConfigured(provider) => {
+        format!("LLM provider \"{provider}\" is not configured.")
+      }
+      Self::CostLimit(error) => error.to_string(),
     }
   }
 
@@ -211,6 +314,8 @@ pub struct LlmClient {
   api_key: Option<String>,
   model_name: Option<String>,
   provider: LlmProvider,
+  request_timeout: Duration,
+  retry_delays: Vec<Duration>,
 }
 
 impl LlmClient {
@@ -220,7 +325,6 @@ impl LlmClient {
   pub fn new(config: &Config) -> Result<Self, LlmError> {
     let http = reqwest::Client::builder()
       .connect_timeout(CONNECT_TIMEOUT)
-      .timeout(REQUEST_TIMEOUT)
       .build()
       .map_err(|error| LlmError::Request(error.to_string()))?;
 
@@ -234,10 +338,16 @@ impl LlmClient {
       }
       (base, None, LlmProvider::Ollama)
     } else {
-      let base = trimmed_or_none(config.openai_base_url.as_deref())
+      let key = trimmed_or_none(config.openai_api_key.as_deref()).map(str::to_string);
+      let configured_base = trimmed_or_none(config.openai_base_url.as_deref());
+      // coreLlmProviders' openai `enabled()`: API key or base URL, trimmed.
+      if key.is_none() && configured_base.is_none() {
+        return Err(LlmError::NotConfigured("openai".to_string()));
+      }
+      let base = configured_base
         .map(|value| value.trim_end_matches('/').to_string())
         .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string());
-      (base, config.openai_api_key.clone(), LlmProvider::OpenAi)
+      (base, key, LlmProvider::OpenAi)
     };
 
     Ok(Self {
@@ -246,7 +356,21 @@ impl LlmClient {
       api_key,
       model_name: trimmed_or_none(config.model_name.as_deref()).map(str::to_string),
       provider,
+      request_timeout: REQUEST_TIMEOUT,
+      retry_delays: RETRY_DELAYS.to_vec(),
     })
+  }
+
+  /// Overrides the request timeout (default 300s).
+  pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+    self.request_timeout = timeout;
+    self
+  }
+
+  /// Overrides the transient retry delays (default 2s, 4s).
+  pub fn with_retry_delays(mut self, delays: impl IntoIterator<Item = Duration>) -> Self {
+    self.retry_delays = delays.into_iter().collect();
+    self
   }
 
   /// The provider this client talks to.
@@ -275,12 +399,58 @@ impl LlmClient {
     messages: &[ChatMessage],
     options: &GenerateOptions,
   ) -> Result<Generation, LlmError> {
+    let (result, _events) = self
+      .generate_attempts(messages, options, "generate", &Map::new())
+      .await;
+    result
+  }
+
+  /// One chat completion whose provider attempts are metered into
+  /// `tracking`. `details` is recorded as the call's `gcDetails` (e.g.
+  /// `generateObject`, `generateObject fallback`, `repairConfig`), and
+  /// `metadata` is merged into each call's metadata.
+  pub async fn generate_with_tracking(
+    &self,
+    messages: &[ChatMessage],
+    options: &GenerateOptions,
+    tracking: &mut CostTracking,
+    details: &str,
+    metadata: &Map<String, Value>,
+  ) -> Result<Generation, LlmError> {
+    let (result, events) = self
+      .generate_attempts(messages, options, details, metadata)
+      .await;
+    let mut limit_error: Option<CostLimitExceededError> = None;
+    for event in events {
+      if let Err(error) = tracking.record_event(event)
+        && limit_error.is_none()
+      {
+        limit_error = Some(error);
+      }
+    }
+    if let Some(error) = limit_error {
+      return Err(LlmError::CostLimit(error));
+    }
+    result
+  }
+
+  async fn generate_attempts(
+    &self,
+    messages: &[ChatMessage],
+    options: &GenerateOptions,
+    details: &str,
+    metadata: &Map<String, Value>,
+  ) -> (Result<Generation, LlmError>, Vec<MeteringEvent>) {
+    let mut events = Vec::new();
     let mut payload = json!({
       "model": options.model,
       "messages": messages,
     });
     let Some(body) = payload.as_object_mut() else {
-      return Err(LlmError::Request("could not build the request body".into()));
+      return (
+        Err(LlmError::Request("could not build the request body".into())),
+        events,
+      );
     };
     if let Some(temperature) = options.temperature {
       body.insert("temperature".into(), json!(temperature));
@@ -309,59 +479,282 @@ impl LlmClient {
     }
 
     let endpoint = format!("{}/chat/completions", self.base_url);
-    let mut retries = RETRY_DELAYS.into_iter();
-    let response = loop {
-      let mut request = self.http.post(&endpoint);
-      if let Some(api_key) = &self.api_key {
-        request = request.bearer_auth(api_key);
+    let timeout = options.timeout.unwrap_or(self.request_timeout);
+    let mut retries = self.retry_delays.iter().copied();
+
+    loop {
+      if options
+        .abort_signal
+        .as_ref()
+        .is_some_and(AbortSignal::is_aborted)
+      {
+        events.push(
+          MeteringEvent::new(&options.model, MeteringOutcome::Cancelled)
+            .with_details("cancelled")
+            .with_metadata(metadata.clone()),
+        );
+        return (
+          Err(LlmError::Cancelled("request was aborted".into())),
+          events,
+        );
       }
-      let sent = request.json(&payload).send().await;
-      // A timed-out call already used up minutes; asking again would not help.
-      let transient = match &sent {
-        Ok(response) => {
-          let status = response.status();
-          status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+
+      let send_future = async {
+        let mut request = self.http.post(&endpoint);
+        if let Some(api_key) = &self.api_key {
+          request = request.bearer_auth(api_key);
         }
-        Err(error) => !error.is_timeout(),
+        let response = request.json(&payload).send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Ok::<_, reqwest::Error>((status, text))
       };
-      if transient && let Some(delay) = retries.next() {
-        tracing::warn!(?delay, "LLM request failed, retrying");
-        tokio::time::sleep(delay).await;
-        continue;
+
+      enum Attempt {
+        Response(reqwest::StatusCode, String),
+        RequestError(reqwest::Error),
+        TimedOut,
+        Cancelled,
       }
-      break sent.map_err(|error| {
-        let causes = firecrawl_types::net::error_causes(&error);
-        LlmError::Request(format!("{error}: {causes}"))
-      })?;
-    };
 
-    let status = response.status();
-    if !status.is_success() {
-      let message = response.text().await.unwrap_or_default();
-      return Err(LlmError::Api {
-        status: status.as_u16(),
-        message,
-      });
-    }
+      let attempt = if let Some(signal) = options.abort_signal.clone() {
+        let mut signal = signal;
+        tokio::select! {
+          biased;
+          _ = signal.cancelled() => Attempt::Cancelled,
+          result = tokio::time::timeout(timeout, send_future) => match result {
+            Ok(Ok((status, text))) => Attempt::Response(status, text),
+            Ok(Err(error)) => Attempt::RequestError(error),
+            Err(_) => Attempt::TimedOut,
+          }
+        }
+      } else {
+        match tokio::time::timeout(timeout, send_future).await {
+          Ok(Ok((status, text))) => Attempt::Response(status, text),
+          Ok(Err(error)) => Attempt::RequestError(error),
+          Err(_) => Attempt::TimedOut,
+        }
+      };
 
-    let completion: ChatCompletionResponse = response
-      .json()
-      .await
-      .map_err(|error| LlmError::Decode(error.to_string()))?;
-    let choice = completion
-      .choices
-      .first()
-      .ok_or_else(|| LlmError::Decode("the completion had no choices".into()))?;
-    if let Some(refusal) = &choice.message.refusal {
-      return Err(LlmError::Refusal(refusal.clone()));
+      match attempt {
+        Attempt::Cancelled => {
+          events.push(
+            MeteringEvent::new(&options.model, MeteringOutcome::Cancelled)
+              .with_details("cancelled")
+              .with_metadata(metadata.clone()),
+          );
+          return (
+            Err(LlmError::Cancelled("request was aborted".into())),
+            events,
+          );
+        }
+        Attempt::TimedOut => {
+          events.push(
+            MeteringEvent::new(&options.model, MeteringOutcome::Cancelled)
+              .with_details("timeout")
+              .with_metadata(metadata.clone()),
+          );
+          return (
+            Err(LlmError::Timeout(format!(
+              "no response within {} ms",
+              timeout.as_millis()
+            ))),
+            events,
+          );
+        }
+        Attempt::RequestError(error) => {
+          if error.is_timeout() {
+            events.push(
+              MeteringEvent::new(&options.model, MeteringOutcome::Cancelled)
+                .with_details("timeout")
+                .with_metadata(metadata.clone()),
+            );
+            let causes = firecrawl_types::net::error_causes(&error);
+            return (Err(LlmError::Timeout(format!("{error}: {causes}"))), events);
+          }
+          if let Some(delay) = retries.next() {
+            events.push(
+              MeteringEvent::new(&options.model, MeteringOutcome::Retry)
+                .with_details("client retry")
+                .with_metadata(metadata.clone()),
+            );
+            if !self
+              .wait_retry(
+                delay,
+                options.abort_signal.as_ref(),
+                &mut events,
+                options,
+                metadata,
+              )
+              .await
+            {
+              return (
+                Err(LlmError::Cancelled("request was aborted".into())),
+                events,
+              );
+            }
+            continue;
+          }
+          events.push(
+            MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+              .with_details("request failed")
+              .with_metadata(metadata.clone()),
+          );
+          let causes = firecrawl_types::net::error_causes(&error);
+          return (Err(LlmError::Request(format!("{error}: {causes}"))), events);
+        }
+        Attempt::Response(status, text) => {
+          if !status.is_success() {
+            let transient =
+              status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if transient && let Some(delay) = retries.next() {
+              events.push(
+                MeteringEvent::new(&options.model, MeteringOutcome::Retry)
+                  .with_status(status.as_u16())
+                  .with_details("client retry")
+                  .with_metadata(metadata.clone()),
+              );
+              if !self
+                .wait_retry(
+                  delay,
+                  options.abort_signal.as_ref(),
+                  &mut events,
+                  options,
+                  metadata,
+                )
+                .await
+              {
+                return (
+                  Err(LlmError::Cancelled("request was aborted".into())),
+                  events,
+                );
+              }
+              continue;
+            }
+            events.push(
+              MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+                .with_status(status.as_u16())
+                .with_details("api error")
+                .with_metadata(metadata.clone()),
+            );
+            return (
+              Err(LlmError::Api {
+                status: status.as_u16(),
+                message: text,
+              }),
+              events,
+            );
+          }
+
+          let completion: ChatCompletionResponse = match serde_json::from_str(&text) {
+            Ok(completion) => completion,
+            Err(error) => {
+              events.push(
+                MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+                  .with_status(status.as_u16())
+                  .with_details("decode failed")
+                  .with_metadata(metadata.clone()),
+              );
+              return (Err(LlmError::Decode(error.to_string())), events);
+            }
+          };
+          let Some(choice) = completion.choices.first() else {
+            events.push(
+              MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+                .with_status(status.as_u16())
+                .with_details("decode failed")
+                .with_metadata(metadata.clone()),
+            );
+            return (
+              Err(LlmError::Decode("the completion had no choices".into())),
+              events,
+            );
+          };
+          if let Some(refusal) = &choice.message.refusal {
+            events.push(
+              MeteringEvent::new(&options.model, MeteringOutcome::Failed)
+                .with_status(status.as_u16())
+                .with_details("refusal")
+                .with_metadata(metadata.clone()),
+            );
+            return (Err(LlmError::Refusal(refusal.clone())), events);
+          }
+          let usage = completion.usage.and_then(|usage| {
+            if usage.prompt_tokens.is_none() && usage.completion_tokens.is_none() {
+              None
+            } else {
+              Some(TokenUsage::new(
+                usage.prompt_tokens.unwrap_or_default(),
+                usage.completion_tokens.unwrap_or_default(),
+              ))
+            }
+          });
+          let generation = Generation {
+            text: choice.message.content.clone().unwrap_or_default(),
+            input_tokens: usage.map(|u| u.input).unwrap_or_default(),
+            output_tokens: usage.map(|u| u.output).unwrap_or_default(),
+            model: options.model.clone(),
+            usage,
+            finish_reason: choice.finish_reason.clone(),
+          };
+          let mut event_metadata = metadata.clone();
+          event_metadata.insert("gcDetails".into(), Value::String(details.to_string()));
+          event_metadata.insert("gcModel".into(), Value::String(options.model.clone()));
+          let (outcome, cost) = match usage {
+            Some(tokens) => (
+              MeteringOutcome::Success,
+              calculate_cost(&options.model, tokens.input, tokens.output),
+            ),
+            None => (MeteringOutcome::MissingUsage, 0.0),
+          };
+          let mut event = MeteringEvent::new(&options.model, outcome)
+            .with_cost(cost)
+            .with_status(status.as_u16())
+            .with_details(details)
+            .with_metadata(event_metadata);
+          if let Some(tokens) = usage {
+            event = event.with_tokens(tokens);
+          }
+          events.push(event);
+          return (Ok(generation), events);
+        }
+      }
     }
-    let usage = completion.usage.unwrap_or_default();
-    Ok(Generation {
-      text: choice.message.content.clone().unwrap_or_default(),
-      input_tokens: usage.prompt_tokens.unwrap_or_default(),
-      output_tokens: usage.completion_tokens.unwrap_or_default(),
-      model: options.model.clone(),
-    })
+  }
+
+  /// Sleeps through a retry delay, waking early (and recording a
+  /// cancellation) when the abort signal fires. Returns `false` when
+  /// cancelled.
+  async fn wait_retry(
+    &self,
+    delay: Duration,
+    abort_signal: Option<&AbortSignal>,
+    events: &mut Vec<MeteringEvent>,
+    options: &GenerateOptions,
+    metadata: &Map<String, Value>,
+  ) -> bool {
+    tracing::warn!(?delay, "LLM request failed, retrying");
+    if delay.is_zero() {
+      return !abort_signal.is_some_and(AbortSignal::is_aborted);
+    }
+    if let Some(signal) = abort_signal {
+      let mut signal = signal.clone();
+      tokio::select! {
+        biased;
+        _ = signal.cancelled() => {
+          events.push(
+            MeteringEvent::new(&options.model, MeteringOutcome::Cancelled)
+              .with_details("cancelled")
+              .with_metadata(metadata.clone()),
+          );
+          false
+        }
+        _ = tokio::time::sleep(delay) => true,
+      }
+    } else {
+      tokio::time::sleep(delay).await;
+      true
+    }
   }
 }
 
@@ -395,6 +788,8 @@ struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
   message: ChatResponseMessage,
+  #[serde(default)]
+  finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,6 +811,8 @@ struct ChatUsage {
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
+  use crate::test_support::{MockResponse, MockServer};
+  use serde_json::json;
 
   /// A Config whose LLM-relevant fields are fully controlled; everything
   /// else is the `from_env` default. Constructing directly keeps the tests
@@ -486,6 +883,20 @@ pub(crate) mod tests {
     }
   }
 
+  fn completion_json(content: &str, usage: Value, finish_reason: &str) -> String {
+    json!({
+      "id": "chatcmpl-test",
+      "object": "chat.completion",
+      "choices": [{
+        "index": 0,
+        "message": { "role": "assistant", "content": content },
+        "finish_reason": finish_reason,
+      }],
+      "usage": usage,
+    })
+    .to_string()
+  }
+
   #[test]
   fn openai_is_the_default_provider() {
     let config = test_config(Some("sk-test"), None, None, None);
@@ -493,6 +904,31 @@ pub(crate) mod tests {
     assert_eq!(client.provider(), LlmProvider::OpenAi);
     assert_eq!(client.base_url(), "https://api.openai.com/v1");
     assert_eq!(client.resolve_model("gpt-4o-mini"), "gpt-4o-mini");
+  }
+
+  #[test]
+  fn unconfigured_provider_is_rejected_like_get_model() {
+    for config in [
+      test_config(None, None, None, None),
+      test_config(Some("   "), Some("  "), None, None),
+      test_config(Some(""), Some(""), None, Some("   ")),
+    ] {
+      match LlmClient::new(&config) {
+        Err(LlmError::NotConfigured(provider)) => {
+          assert_eq!(provider, "openai");
+          assert_eq!(
+            LlmError::NotConfigured(provider).message(),
+            "LLM provider \"openai\" is not configured."
+          );
+        }
+        other => panic!("expected NotConfigured, got {other:?}"),
+      }
+    }
+    // OPENAI_BASE_URL alone enables openai (coreLlmProviders' enabled()).
+    let config = test_config(None, Some("http://localhost:8080/v1"), None, None);
+    let client = LlmClient::new(&config).expect("base URL enables openai");
+    assert_eq!(client.provider(), LlmProvider::OpenAi);
+    assert_eq!(client.base_url(), "http://localhost:8080/v1");
   }
 
   #[test]
@@ -582,5 +1018,397 @@ pub(crate) mod tests {
     assert_eq!(truncate_chars("abcdef", 3), "abc");
     assert_eq!(truncate_chars("abc", 10), "abc");
     assert_eq!(truncate_chars("áéíóú", 2), "áé");
+  }
+
+  fn client_for(server: &MockServer, retries: usize) -> LlmClient {
+    let config = test_config(
+      Some("sk-test-key"),
+      Some(&format!("{}/v1", server.base_url())),
+      None,
+      None,
+    );
+    LlmClient::new(&config)
+      .expect("client construction failed")
+      .with_retry_delays((0..retries).map(|_| Duration::ZERO))
+      .with_request_timeout(Duration::from_secs(5))
+  }
+
+  #[tokio::test]
+  async fn translates_request_and_response_over_http() {
+    let server = MockServer::start(vec![MockResponse::json(
+      200,
+      completion_json(
+        "{\"ok\":true}",
+        json!({"prompt_tokens": 11, "completion_tokens": 7}),
+        "stop",
+      ),
+    )])
+    .await;
+    let client = client_for(&server, 0);
+    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}}});
+    let options = GenerateOptions::json_schema("gpt-4o-mini", schema.clone())
+      .temperature(0.25)
+      .reasoning_effort("minimal");
+    let messages = [ChatMessage::system("sys"), ChatMessage::user("hello")];
+    let generation = client
+      .generate(&messages, &options)
+      .await
+      .expect("stubbed success");
+    assert_eq!(generation.text, "{\"ok\":true}");
+    assert_eq!(generation.input_tokens, 11);
+    assert_eq!(generation.output_tokens, 7);
+    assert_eq!(generation.usage, Some(TokenUsage::new(11, 7)));
+    assert!(!generation.usage_missing());
+    assert_eq!(generation.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(generation.model, "gpt-4o-mini");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(
+      request.header("authorization").as_deref(),
+      Some("Bearer sk-test-key")
+    );
+    let body: Value = serde_json::from_str(&request.body).expect("json request body");
+    assert_eq!(body.get("model"), Some(&json!("gpt-4o-mini")));
+    assert_eq!(body.get("temperature"), Some(&json!(0.25)));
+    assert_eq!(body.get("reasoning_effort"), Some(&json!("minimal")));
+    assert_eq!(
+      body.pointer("/response_format/type"),
+      Some(&json!("json_schema"))
+    );
+    assert_eq!(
+      body.pointer("/response_format/json_schema/name"),
+      Some(&json!("response_format"))
+    );
+    assert_eq!(
+      body.pointer("/response_format/json_schema/strict"),
+      Some(&json!(true))
+    );
+    assert_eq!(
+      body.pointer("/response_format/json_schema/schema"),
+      Some(&schema)
+    );
+    assert_eq!(
+      body.get("messages"),
+      Some(&json!([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"}
+      ]))
+    );
+  }
+
+  #[tokio::test]
+  async fn json_object_mode_sends_the_plain_json_response_format() {
+    let server = MockServer::start(vec![MockResponse::json(
+      200,
+      completion_json(
+        "{\"a\":1}",
+        json!({"prompt_tokens": 1, "completion_tokens": 2}),
+        "stop",
+      ),
+    )])
+    .await;
+    let client = client_for(&server, 0);
+    client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::json_object("gpt-4o-mini"),
+      )
+      .await
+      .expect("success");
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(
+      body.get("response_format"),
+      Some(&json!({"type": "json_object"}))
+    );
+  }
+
+  #[tokio::test]
+  async fn malformed_completion_is_a_decode_error() {
+    let server = MockServer::start(vec![
+      MockResponse::json(200, "not json at all".to_string()),
+      MockResponse::json(200, json!({"choices": []}).to_string()),
+    ])
+    .await;
+    let client = client_for(&server, 0);
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect_err("malformed body");
+    assert!(matches!(error, LlmError::Decode(_)));
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect_err("no choices");
+    assert!(matches!(error, LlmError::Decode(_)));
+  }
+
+  #[tokio::test]
+  async fn refusal_completion_becomes_a_refusal_error() {
+    let server = MockServer::start(vec![MockResponse::json(
+      200,
+      json!({
+        "choices": [{
+          "message": {"role": "assistant", "content": null, "refusal": "I cannot help"},
+          "finish_reason": "stop"
+        }]
+      })
+      .to_string(),
+    )])
+    .await;
+    let client = client_for(&server, 0);
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect_err("refusal");
+    assert!(error.is_refusal());
+    assert!(matches!(error, LlmError::Refusal(_)));
+  }
+
+  #[tokio::test]
+  async fn missing_usage_is_kept_distinct_from_zero_usage() {
+    let server = MockServer::start(vec![
+      MockResponse::json(
+        200,
+        json!({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+          .to_string(),
+      ),
+      MockResponse::json(
+        200,
+        completion_json(
+          "ok",
+          json!({"prompt_tokens": 0, "completion_tokens": 0}),
+          "stop",
+        ),
+      ),
+    ])
+    .await;
+    let client = client_for(&server, 0);
+    let generation = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect("first");
+    assert!(generation.usage_missing());
+    assert_eq!(generation.input_tokens, 0);
+    let generation = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+      )
+      .await
+      .expect("second");
+    assert!(!generation.usage_missing());
+    assert_eq!(generation.usage, Some(TokenUsage::new(0, 0)));
+  }
+
+  #[tokio::test]
+  async fn rate_limit_is_retried_then_succeeds_and_metered() {
+    let server = MockServer::start(vec![
+      MockResponse::json(
+        429,
+        "{\"error\":{\"message\":\"rate limit reached\"}}".to_string(),
+      ),
+      MockResponse::json(
+        200,
+        completion_json(
+          "done",
+          json!({"prompt_tokens": 3, "completion_tokens": 4}),
+          "stop",
+        ),
+      ),
+    ])
+    .await;
+    let client = client_for(&server, 2);
+    let mut tracking = CostTracking::default();
+    let metadata = Map::new();
+    let generation = client
+      .generate_with_tracking(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+        &mut tracking,
+        "generateObject",
+        &metadata,
+      )
+      .await
+      .expect("retry succeeds");
+    assert_eq!(generation.text, "done");
+    assert_eq!(server.requests().len(), 2);
+    let outcomes: Vec<MeteringOutcome> = tracking.events().iter().map(|e| e.outcome).collect();
+    assert_eq!(
+      outcomes,
+      vec![MeteringOutcome::Retry, MeteringOutcome::Success]
+    );
+    assert_eq!(tracking.events()[0].status, Some(429));
+    assert!(tracking.events()[0].usage_missing());
+    assert_eq!(tracking.calls.len(), 1);
+    assert_eq!(
+      tracking.calls[0].metadata.get("gcDetails"),
+      Some(&json!("generateObject"))
+    );
+    assert_eq!(
+      tracking.calls[0].metadata.get("gcModel"),
+      Some(&json!("gpt-4o-mini"))
+    );
+  }
+
+  #[tokio::test]
+  async fn persistent_rate_limit_returns_api_error_after_retries() {
+    let server = MockServer::start(vec![
+      MockResponse::json(429, "Quota exceeded".to_string()),
+      MockResponse::json(429, "Quota exceeded".to_string()),
+    ])
+    .await;
+    let client = client_for(&server, 1);
+    let mut tracking = CostTracking::default();
+    let error = client
+      .generate_with_tracking(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+        &mut tracking,
+        "generateObject",
+        &Map::new(),
+      )
+      .await
+      .expect_err("still rate limited");
+    assert!(matches!(error, LlmError::Api { status: 429, .. }));
+    assert!(error.is_quota_error());
+    assert_eq!(server.requests().len(), 2);
+    let outcomes: Vec<MeteringOutcome> = tracking.events().iter().map(|e| e.outcome).collect();
+    assert_eq!(
+      outcomes,
+      vec![MeteringOutcome::Retry, MeteringOutcome::Failed]
+    );
+    assert!(tracking.calls.is_empty());
+  }
+
+  #[tokio::test]
+  async fn timeout_cancels_the_request_and_records_a_cancelled_event() {
+    let server = MockServer::start(vec![MockResponse::delayed(
+      200,
+      completion_json(
+        "late",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+        "stop",
+      ),
+      Duration::from_millis(300),
+    )])
+    .await;
+    let client = client_for(&server, 2);
+    let mut tracking = CostTracking::default();
+    let options = GenerateOptions::text("gpt-4o-mini").timeout(Duration::from_millis(40));
+    let error = client
+      .generate_with_tracking(
+        &[ChatMessage::user("x")],
+        &options,
+        &mut tracking,
+        "generateObject",
+        &Map::new(),
+      )
+      .await
+      .expect_err("times out");
+    assert!(matches!(error, LlmError::Timeout(_)));
+    // A timed-out call is not retried (matches the existing client policy).
+    assert_eq!(server.requests().len(), 1);
+    let outcomes: Vec<MeteringOutcome> = tracking.events().iter().map(|e| e.outcome).collect();
+    assert_eq!(outcomes, vec![MeteringOutcome::Cancelled]);
+    assert_eq!(tracking.events()[0].details.as_deref(), Some("timeout"));
+    assert!(tracking.calls.is_empty());
+  }
+
+  #[tokio::test]
+  async fn abort_signal_cancels_in_flight_request() {
+    let server = MockServer::start(vec![MockResponse::delayed(
+      200,
+      completion_json(
+        "late",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+        "stop",
+      ),
+      Duration::from_millis(300),
+    )])
+    .await;
+    let client = client_for(&server, 0);
+    let (handle, signal) = abort_channel();
+    let options = GenerateOptions::text("gpt-4o-mini").abort_signal(signal);
+    let mut tracking = CostTracking::default();
+    let abort_task = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      handle.abort();
+    });
+    let error = client
+      .generate_with_tracking(
+        &[ChatMessage::user("x")],
+        &options,
+        &mut tracking,
+        "generateObject",
+        &Map::new(),
+      )
+      .await
+      .expect_err("aborted");
+    abort_task.await.expect("abort task");
+    assert!(matches!(error, LlmError::Cancelled(_)));
+    let outcomes: Vec<MeteringOutcome> = tracking.events().iter().map(|e| e.outcome).collect();
+    assert_eq!(outcomes, vec![MeteringOutcome::Cancelled]);
+    assert_eq!(tracking.events()[0].details.as_deref(), Some("cancelled"));
+  }
+
+  #[tokio::test]
+  async fn already_aborted_signal_does_not_send_a_request() {
+    let server = MockServer::start(vec![]).await;
+    let client = client_for(&server, 0);
+    let (handle, signal) = abort_channel();
+    handle.abort();
+    let error = client
+      .generate(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini").abort_signal(signal),
+      )
+      .await
+      .expect_err("aborted before send");
+    assert!(matches!(error, LlmError::Cancelled(_)));
+    assert_eq!(server.requests().len(), 0);
+  }
+
+  #[tokio::test]
+  async fn metering_records_missing_usage_as_zero_cost_call() {
+    let server = MockServer::start(vec![MockResponse::json(
+      200,
+      json!({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+        .to_string(),
+    )])
+    .await;
+    let client = client_for(&server, 0);
+    let mut tracking = CostTracking::default();
+    client
+      .generate_with_tracking(
+        &[ChatMessage::user("x")],
+        &GenerateOptions::text("gpt-4o-mini"),
+        &mut tracking,
+        "generateObject",
+        &Map::new(),
+      )
+      .await
+      .expect("success");
+    assert_eq!(tracking.events.len(), 1);
+    assert_eq!(tracking.events[0].outcome, MeteringOutcome::MissingUsage);
+    assert!(tracking.events[0].usage_missing());
+    assert_eq!(tracking.calls.len(), 1);
+    assert_eq!(tracking.calls[0].tokens, None);
+    assert_eq!(tracking.calls[0].cost, 0.0);
   }
 }
