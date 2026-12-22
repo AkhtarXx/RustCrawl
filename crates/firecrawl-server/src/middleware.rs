@@ -1703,4 +1703,255 @@ mod tests {
       );
     }
   }
+
+  async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    body: serde_json::Value,
+  ) -> (StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+      .method("POST")
+      .uri(uri)
+      .header(axum::http::header::CONTENT_TYPE, "application/json")
+      .body(axum::body::Body::from(body.to_string()));
+    let Ok(request) = request else {
+      return (StatusCode::BAD_REQUEST, serde_json::Value::Null);
+    };
+    let response = match app.clone().oneshot(request).await {
+      Ok(response) => response,
+      Err(never) => match never {},
+    };
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+      .await
+      .unwrap_or_default();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+  }
+
+  fn detail_paths(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    body["details"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .map(|issue| issue["path"].clone())
+      .collect()
+  }
+
+  /// Mounts the actual validation entrypoints used by the controllers behind
+  /// `AppJson` + `ApiError`, exercising the public router/error-handler path
+  /// without needing a Redis-backed `AppState`.
+  fn validation_entry_app() -> axum::Router {
+    use axum::routing::post;
+    async fn scrape(AppJson(body): AppJson<serde_json::Value>) -> Result<StatusCode, ApiError> {
+      crate::controllers::validate_scrape_wire(&body)?;
+      Ok(StatusCode::OK)
+    }
+    async fn crawl(AppJson(body): AppJson<serde_json::Value>) -> Result<StatusCode, ApiError> {
+      crate::controllers::validate_crawl_wire(&body)?;
+      Ok(StatusCode::OK)
+    }
+    async fn batch(AppJson(body): AppJson<serde_json::Value>) -> Result<StatusCode, ApiError> {
+      crate::controllers::validate_batch_scrape_wire(&body)?;
+      Ok(StatusCode::OK)
+    }
+    async fn map(AppJson(body): AppJson<serde_json::Value>) -> Result<StatusCode, ApiError> {
+      crate::controllers::validate_map_wire(&body)?;
+      Ok(StatusCode::OK)
+    }
+    async fn search(AppJson(mut body): AppJson<serde_json::Value>) -> Result<StatusCode, ApiError> {
+      crate::search::validate_search_wire(&mut body)?;
+      Ok(StatusCode::OK)
+    }
+    axum::Router::new()
+      .route("/v2/scrape", post(scrape))
+      .route("/v2/crawl", post(crawl))
+      .route("/v2/batch/scrape", post(batch))
+      .route("/v2/map", post(map))
+      .route("/v2/search", post(search))
+  }
+
+  #[tokio::test]
+  async fn validation_entrypoints_aggregate_nested_paths_with_status_and_order() {
+    let app = validation_entry_app();
+    let cases = [
+      (
+        "/v2/crawl",
+        serde_json::json!({
+          "url": "ftp://example.com",
+          "limit": "many",
+          "scrapeOptions": {
+            "formats": [
+              { "type": "screenshot", "quality": 0 },
+              "markdown",
+              "markdown"
+            ],
+            "timeout": 500,
+            "viewport": { "width": 300 }
+          },
+          "mystery": true
+        }),
+        vec![
+          serde_json::json!(["limit"]),
+          serde_json::json!(["url"]),
+          serde_json::json!(["scrapeOptions", "formats", 0, "quality"]),
+          serde_json::json!(["scrapeOptions", "formats"]),
+          serde_json::json!(["scrapeOptions", "timeout"]),
+          serde_json::json!(["scrapeOptions", "viewport", "height"]),
+          serde_json::json!([]),
+        ],
+      ),
+      (
+        "/v2/batch/scrape",
+        serde_json::json!({
+          "urls": ["ftp://bad.example", 5],
+          "appendToId": "nope",
+          "formats": [{ "type": "screenshot", "quality": 0 }],
+          "timeout": 10,
+          "mystery": true
+        }),
+        vec![
+          serde_json::json!(["formats", 0, "quality"]),
+          serde_json::json!(["timeout"]),
+          serde_json::json!([]),
+          serde_json::json!(["urls", 0]),
+          serde_json::json!(["urls", 1]),
+          serde_json::json!(["appendToId"]),
+        ],
+      ),
+      (
+        "/v2/map",
+        serde_json::json!({
+          "url": "https://example.com",
+          "limit": 0,
+          "location": { "country": "UK" },
+          "headers": { "X-Test": 5 },
+          "mystery": true
+        }),
+        vec![
+          serde_json::json!(["limit"]),
+          serde_json::json!(["location", "country"]),
+          serde_json::json!(["headers", "X-Test"]),
+          serde_json::json!([]),
+        ],
+      ),
+      (
+        "/v2/search",
+        serde_json::json!({
+          "query": 5,
+          "limit": 101,
+          "objective": "agent metadata is stripped",
+          "clientModel": "agent metadata is stripped",
+          "sources": ["web", { "type": "news", "tbs": "x" }, "bogus"],
+          "scrapeOptions": {
+            "formats": [{ "type": "screenshot", "quality": 0 }],
+            "timeout": 10,
+            "mystery": true
+          },
+          "mystery": true
+        }),
+        vec![
+          serde_json::json!(["query"]),
+          serde_json::json!(["limit"]),
+          serde_json::json!(["sources", 1]),
+          serde_json::json!(["sources", 2]),
+          serde_json::json!(["scrapeOptions", "formats", 0, "quality"]),
+          serde_json::json!(["scrapeOptions", "timeout"]),
+          serde_json::json!(["scrapeOptions"]),
+          serde_json::json!([]),
+        ],
+      ),
+    ];
+    for (uri, body, expected_paths) in cases {
+      let (status, first) = post_json(&app, uri, body.clone()).await;
+      assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {first}");
+      assert_eq!(first["success"], serde_json::json!(false), "{uri}");
+      assert_eq!(first["code"], serde_json::json!("BAD_REQUEST"), "{uri}");
+      assert_eq!(
+        first["error"],
+        serde_json::json!(
+          "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+        ),
+        "{uri}"
+      );
+      assert_eq!(detail_paths(&first), expected_paths, "{uri}: {first}");
+      assert!(
+        first["details"]
+          .as_array()
+          .is_some_and(
+            |issues| issues.iter().all(|issue| issue.get("code").is_some()
+              && issue.get("message").is_some()
+              && issue.get("path").is_some())
+          ),
+        "{uri}: {first}"
+      );
+      let (second_status, second) = post_json(&app, uri, body).await;
+      assert_eq!(second_status, StatusCode::BAD_REQUEST);
+      assert_eq!(first, second, "{uri}: ordering must be deterministic");
+    }
+
+    // No unrecognized key: the generic "Bad Request" message is used.
+    let (status, body) = post_json(
+      &app,
+      "/v2/map",
+      serde_json::json!({ "url": "https://example.com", "limit": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], serde_json::json!("Bad Request"));
+    assert_eq!(detail_paths(&body), vec![serde_json::json!(["limit"])]);
+
+    // Path-pattern regex syntax issues join the same aggregation with paths.
+    let (status, body) = post_json(
+      &app,
+      "/v2/crawl",
+      serde_json::json!({
+        "url": "https://example.com",
+        "includePaths": ["(?=bad)"]
+      }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      detail_paths(&body),
+      vec![serde_json::json!(["includePaths"])]
+    );
+    assert!(
+      body["details"][0]["message"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("Invalid includePaths pattern"))
+    );
+    assert_eq!(
+      body["error"], body["details"][0]["message"],
+      "a leading custom issue message becomes the error"
+    );
+
+    // Valid bodies reach the 200 path on every entrypoint.
+    for (uri, body) in [
+      (
+        "/v2/scrape",
+        serde_json::json!({ "url": "https://example.com", "formats": ["markdown"] }),
+      ),
+      (
+        "/v2/crawl",
+        serde_json::json!({ "url": "https://example.com", "scrapeOptions": { "formats": ["markdown"] } }),
+      ),
+      (
+        "/v2/batch/scrape",
+        serde_json::json!({ "urls": ["https://example.com"], "formats": ["markdown"] }),
+      ),
+      (
+        "/v2/map",
+        serde_json::json!({ "url": "https://example.com", "location": { "country": "XK" } }),
+      ),
+      (
+        "/v2/search",
+        serde_json::json!({ "query": "rust", "sources": ["web"], "limit": 5 }),
+      ),
+    ] {
+      let (status, response) = post_json(&app, uri, body).await;
+      assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+    }
+  }
 }

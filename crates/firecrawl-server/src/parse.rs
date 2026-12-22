@@ -2160,6 +2160,7 @@ pub async fn parse_controller(
     success: True,
     warning: None,
     data: document,
+    tools: None,
     scrape_id: None,
   }))
 }

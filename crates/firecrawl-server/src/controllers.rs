@@ -397,6 +397,80 @@ pub(crate) fn validate_scrape_wire(body: &Value) -> Result<(), ApiError> {
   }
 }
 
+/// `addPathRegexIssues`: the engine-regex syntax issues for the raw
+/// `includePaths`/`excludePaths` string arrays. Shape and cap issues are
+/// already reported by the wire validators.
+fn path_regex_issues(body: &Value) -> Vec<firecrawl_types::options::ValidationIssue> {
+  let Some(obj) = body.as_object() else {
+    return Vec::new();
+  };
+  let strings = |key: &str| -> Option<Vec<String>> {
+    let Some(value) = obj.get(key) else {
+      return Some(Vec::new());
+    };
+    if value.is_null() {
+      return Some(Vec::new());
+    }
+    let items = value.as_array()?;
+    items
+      .iter()
+      .map(|item| item.as_str().map(str::to_string))
+      .collect()
+  };
+  let (Some(include), Some(exclude)) = (strings("includePaths"), strings("excludePaths")) else {
+    return Vec::new();
+  };
+  firecrawl_crawler::options::validate_path_patterns(&include, &exclude)
+    .into_iter()
+    .filter(|message| message.starts_with("Invalid "))
+    .map(|message| {
+      let path = if message.starts_with("Invalid excludePaths") {
+        vec![serde_json::json!("excludePaths")]
+      } else if message.starts_with("Invalid includePaths") {
+        vec![serde_json::json!("includePaths")]
+      } else {
+        Vec::new()
+      };
+      firecrawl_types::options::ValidationIssue::custom(path, message)
+    })
+    .collect()
+}
+
+fn validation_result(
+  issues: Vec<firecrawl_types::options::ValidationIssue>,
+) -> Result<(), ApiError> {
+  if issues.is_empty() {
+    Ok(())
+  } else {
+    Err(ApiError::Validation { issues })
+  }
+}
+
+/// Runs the pinned `crawlRequestSchema` wire validation (including the nested
+/// `scrapeOptions` and path-pattern regexes), aggregating every issue.
+pub(crate) fn validate_crawl_wire(body: &Value) -> Result<(), ApiError> {
+  let mut issues = firecrawl_types::options::validate_crawl_request_wire(body);
+  if issues.is_empty() {
+    issues = path_regex_issues(body);
+  }
+  validation_result(issues)
+}
+
+/// Runs the pinned `batchScrapeRequestSchema` wire validation.
+pub(crate) fn validate_batch_scrape_wire(body: &Value) -> Result<(), ApiError> {
+  validation_result(firecrawl_types::options::validate_batch_scrape_request_wire(body))
+}
+
+/// Runs the pinned `mapRequestSchema` wire validation (including the full
+/// location country table and path-pattern regexes).
+pub(crate) fn validate_map_wire(body: &Value) -> Result<(), ApiError> {
+  let mut issues = firecrawl_types::options::validate_map_request_wire(body);
+  if issues.is_empty() {
+    issues = path_regex_issues(body);
+  }
+  validation_result(issues)
+}
+
 /// Validates scrape options with the zod refinements, answering 400 with the
 /// refinement message like the original's ZodError handling.
 pub(crate) fn validate_scrape_options(options: &ScrapeOptions) -> Result<(), ApiError> {
@@ -611,6 +685,7 @@ pub async fn scrape_controller(
     success: True,
     warning: None,
     data: document,
+    tools: None,
     scrape_id,
   }))
 }
@@ -765,6 +840,7 @@ pub async fn crawl_controller(
   AppJson(raw): AppJson<Value>,
 ) -> Result<Json<CrawlResponse>, ApiError> {
   check_country(&state, &ip, &raw)?;
+  validate_crawl_wire(&raw)?;
   // The original keeps the pre-schema raw body: it decides which fields a
   // prompt-generated option may overlay.
   let pre_normalized_body = raw.clone();
@@ -1704,6 +1780,7 @@ pub async fn batch_scrape_controller(
   AppJson(body): AppJson<Value>,
 ) -> Result<Json<BatchScrapeResponse>, ApiError> {
   check_country(&state, &ip, &body)?;
+  validate_batch_scrape_wire(&body)?;
   let mut request: BatchScrapeRequest = parse_strict(body, &[BATCH_KEYS, ScrapeOptions::KEYS])?;
   validate_scrape_options(&request.options)?;
   validate_webhook(request.webhook.as_ref())?;
@@ -1910,7 +1987,7 @@ pub struct MapRequest {
   #[serde(default = "default_map_limit")]
   pub limit: f64,
   #[serde(default)]
-  pub timeout: Option<u64>,
+  pub timeout: Option<f64>,
   #[serde(default)]
   pub use_mock: Option<String>,
   #[serde(default = "default_true")]
@@ -2152,6 +2229,7 @@ pub async fn map_controller(
   State(state): State<Arc<AppState>>,
   AppJson(raw): AppJson<Value>,
 ) -> Result<Json<MapResponse>, ApiError> {
+  validate_map_wire(&raw)?;
   let request: MapRequest = parse_strict(raw.clone(), &[MAP_KEYS])?;
   validate_path_filters(&request.include_paths, &request.exclude_paths)?;
 
@@ -2162,7 +2240,7 @@ pub async fn map_controller(
       message: "Bad Request".to_string(),
     });
   }
-  if matches!(request.timeout, Some(0)) {
+  if request.timeout.is_some_and(|timeout| timeout <= 0.0) {
     return Err(ApiError::BadRequest {
       message: "timeout must be a positive number of milliseconds".to_string(),
     });
@@ -2218,7 +2296,8 @@ pub async fn map_controller(
   };
   let links = match request.timeout {
     Some(timeout_ms) => {
-      match tokio::time::timeout(Duration::from_millis(timeout_ms), fetch).await {
+      let timeout = Duration::from_micros((timeout_ms.max(0.0) * 1000.0) as u64);
+      match tokio::time::timeout(timeout, fetch).await {
         Ok(links) => links,
         Err(_) => {
           return Err(ApiError::Scrape {
@@ -2747,6 +2826,11 @@ mod tests {
         && request.ignore_query_parameters
         && request.filter_by_path
         && request.sitemap == SitemapMode::Include
+        && request.timeout.is_none()
+    ));
+    assert!(matches!(
+      serde_json::from_str::<MapRequest>(r#"{ "url": "https://example.com", "timeout": 0.5 }"#),
+      Ok(request) if request.timeout == Some(0.5)
     ));
   }
 

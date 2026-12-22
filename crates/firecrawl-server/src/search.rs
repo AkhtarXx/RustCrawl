@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use firecrawl_scrape::internal::InternalOptions;
 use firecrawl_search::SearchRequest;
 use firecrawl_types::ScrapeOptions;
+use firecrawl_types::options::ValidationIssue;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -30,14 +30,14 @@ pub async fn search_controller(
   AppJson(mut body): AppJson<Value>,
 ) -> Result<Response, ApiError> {
   check_country(&state, &ip, &body)?;
-  // Agent metadata some clients send; the original drops it before parsing.
-  if let Some(fields) = body.as_object_mut() {
-    fields.remove("objective");
-    fields.remove("clientModel");
-  }
+  validate_search_wire(&mut body)?;
   let mut request: SearchRequest = match serde_json::from_value(body) {
     Ok(request) => request,
-    Err(error) => return Ok(invalid_body(&error.to_string())),
+    Err(error) => {
+      return Err(ApiError::Validation {
+        issues: vec![ValidationIssue::custom(vec![], error.to_string())],
+      });
+    }
   };
   if let Some(options) = request.scrape_options.as_mut() {
     validate_scrape_options(options)?;
@@ -62,16 +62,21 @@ pub async fn search_controller(
   Ok(Json(json!({ "success": true, "data": data, "id": id })).into_response())
 }
 
-fn invalid_body(reason: &str) -> Response {
-  (
-    StatusCode::BAD_REQUEST,
-    Json(json!({
-      "success": false,
-      "error": "Invalid request body",
-      "details": [{ "message": reason }],
-    })),
-  )
-    .into_response()
+/// Drops the agent metadata fields the original strips before parsing, then
+/// runs the pinned `searchRequestSchema` wire validation and aggregates every
+/// issue with its field path (`validation-error-handler.ts` shape).
+pub(crate) fn validate_search_wire(body: &mut Value) -> Result<(), ApiError> {
+  // Agent metadata some clients send; the original drops it before parsing.
+  if let Some(fields) = body.as_object_mut() {
+    fields.remove("objective");
+    fields.remove("clientModel");
+  }
+  let issues = firecrawl_types::options::validate_search_request_wire(body);
+  if issues.is_empty() {
+    Ok(())
+  } else {
+    Err(ApiError::Validation { issues })
+  }
 }
 
 /// `getItemsToScrape` + `scrapeSearchResults` + `mergeScrapedContent`: scrapes
