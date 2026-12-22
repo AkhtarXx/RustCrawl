@@ -46,6 +46,19 @@ pub enum Error {
   PayloadTooLarge,
 }
 
+impl Error {
+  /// Whether this error is the core's duplicate-job rejection. Used by the
+  /// worker adapter to map duplicates onto the `false` enqueue contract.
+  pub fn is_duplicate_job(&self) -> bool {
+    match self {
+      Error::Transaction(FdbBindingError::CustomError(error)) => error
+        .downcast_ref::<CoreError<FdbError>>()
+        .is_some_and(|error| matches!(error, CoreError::DuplicateJob(_))),
+      _ => false,
+    }
+  }
+}
+
 /// Terminal result for a standalone job in a queue that stores results inline.
 #[derive(Debug)]
 pub enum Outcome<'a> {
