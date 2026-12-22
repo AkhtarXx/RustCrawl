@@ -26,7 +26,7 @@ impl SearchProvider for Provider {
   }
   fn search(&self, _source: SearchKind, query: SearchQuery) -> ProviderFuture<'_> {
     Box::pin(async move {
-      assert_eq!(query.query, "fixture");
+      assert_eq!(query.query, "fixture site:allowed.example");
       self
         .calls
         .lock()
