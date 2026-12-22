@@ -26,6 +26,7 @@
 //! }
 //! ```
 
+pub mod bridge;
 pub mod core_parts;
 pub mod defaults;
 pub mod engines;
@@ -41,6 +42,9 @@ pub mod search_providers;
 pub mod service;
 pub mod workers;
 
+pub use bridge::{
+  ServiceScrapeHooks, engine_scope_for_service, scoped_scrape, unexpected_scrape_response,
+};
 pub use core_parts::{core_extension, core_parts, core_workers};
 pub use defaults::{
   default_modules, direct_webhooks, logs_messages, memory_uploads, no_blocklist, no_limits,

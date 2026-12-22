@@ -298,6 +298,17 @@ fn hooks_slot() -> &'static RwLock<Option<Arc<dyn ScrapeHooks>>> {
   HOOKS.get_or_init(|| RwLock::new(None))
 }
 
+tokio::task_local! {
+  static SCOPED_HOOKS: Arc<dyn ScrapeHooks>;
+}
+
+/// Runs `future` with `hooks` as the active scrape hook implementation,
+/// overriding the process-wide registry for that task. Concurrent requests
+/// with different services stay isolated.
+pub async fn scope_hooks<F: Future>(hooks: Arc<dyn ScrapeHooks>, future: F) -> F::Output {
+  SCOPED_HOOKS.scope(hooks, future).await
+}
+
 /// Installs the process-wide hook implementation, replacing any previous one.
 pub fn install(hooks: Box<dyn ScrapeHooks>) -> Result<(), Box<dyn ScrapeHooks>> {
   replace(Arc::from(hooks));
@@ -321,6 +332,9 @@ pub fn clear() {
 }
 
 pub(crate) fn get() -> Option<Arc<dyn ScrapeHooks>> {
+  if let Ok(hooks) = SCOPED_HOOKS.try_with(Arc::clone) {
+    return Some(hooks);
+  }
   match hooks_slot().read() {
     Ok(slot) => slot.clone(),
     Err(poisoned) => poisoned.into_inner().clone(),

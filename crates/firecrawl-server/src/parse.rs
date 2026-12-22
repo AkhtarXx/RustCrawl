@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use axum::extract::multipart::{Multipart, MultipartError};
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Json;
+use axum::response::{IntoResponse, Json, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -51,10 +51,15 @@ use uuid::Uuid;
 
 use crate::country::{ClientIp, check_country};
 use crate::middleware::{ApiError, AppJson, constant_time_eq, error_contact, main_redis};
+use crate::request_context::{RequestContext, scope};
 use crate::responses::{
   ParseFormat, ParseFormatsData, ParseFormatsResponse, ParseUploadStoredResponse,
   ParseUploadUrlData, ParseUploadUrlResponse, ScrapeResponse,
 };
+use crate::service::http::{finalize_response, open_request};
+use crate::service::modules::{BillingOperation, ChargeEvent};
+use crate::service::request::{RequestKind, TranslatedRequest, translate_request};
+use crate::service::service::Service;
 use crate::state::{AppState, TEAM_ID};
 
 /// `PARSE_UPLOAD_MAX_BYTES` from `controllers/v2/parse-upload.ts`.
@@ -2124,8 +2129,9 @@ fn get_parse_force_engine(
 pub async fn parse_controller(
   State(state): State<std::sync::Arc<AppState>>,
   ip: ClientIp,
+  headers: HeaderMap,
   upload: ParseUpload,
-) -> Result<Json<ScrapeResponse>, ApiError> {
+) -> Result<Response, ApiError> {
   let ParseUpload {
     file,
     options,
@@ -2133,10 +2139,61 @@ pub async fn parse_controller(
   } = upload;
 
   let job_id = Uuid::now_v7().to_string();
-  let outcome = match check_country(&state, &ip, &options) {
-    Ok(()) => run_parse(state.clone(), file, options, job_id).await,
-    Err(refused) => Err(refused),
+  if let Err(refused) = check_country(&state, &ip, &options) {
+    if let Some(stored) = cleanup {
+      cleanup_staged_upload(state.config.clone(), stored).await;
+    }
+    return Err(refused);
+  }
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let caller = crate::controllers::current_caller();
+  let request_headers = crate::controllers::header_map(&headers);
+  let opened = match open_request(
+    &service,
+    RequestKind::Parse,
+    caller,
+    options,
+    Some("/v2/parse"),
+    Some("POST"),
+    request_headers,
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => {
+      if let Some(stored) = cleanup {
+        cleanup_staged_upload(state.config.clone(), stored).await;
+      }
+      return Ok(response);
+    }
   };
+  let ctx = opened.ctx.clone();
+  let translated = match translate_request(RequestKind::Parse, &opened.body, &service.requests) {
+    Ok(translated) => translated,
+    Err(error) => {
+      if let Some(stored) = cleanup {
+        cleanup_staged_upload(state.config.clone(), stored).await;
+      }
+      return Err(ApiError::BadRequest {
+        message: error.to_string(),
+      });
+    }
+  };
+  let options = match translated {
+    TranslatedRequest::Generic(data) => data.body,
+    _ => opened.body.clone(),
+  };
+  let outcome = run_parse(
+    state.clone(),
+    file,
+    options,
+    job_id.clone(),
+    service.clone(),
+    ctx.clone(),
+  )
+  .await;
 
   // The original cleans the staged upload up when the response finishes —
   // on the error paths too.
@@ -2144,7 +2201,18 @@ pub async fn parse_controller(
     cleanup_staged_upload(state.config.clone(), stored).await;
   }
 
-  let (mut document, request) = outcome?;
+  let (mut document, request) = match outcome {
+    Ok(value) => value,
+    Err(ApiError::Scrape { failure, job_id }) => {
+      if let Some(response) =
+        crate::service::bridge::unexpected_scrape_response(&service, &failure, job_id.clone())
+      {
+        return Ok(response);
+      }
+      return Err(ApiError::Scrape { failure, job_id });
+    }
+    Err(other) => return Err(other),
+  };
 
   // rawHtml is dropped unless the request asked for it.
   if !request.options.has_format("rawHtml") {
@@ -2155,13 +2223,45 @@ pub async fn parse_controller(
   // concurrency outcome: `concurrencyLimited: false`, no queue duration.
   document.metadata.concurrency_limited = Some(false);
   document.metadata.concurrency_queue_duration_ms = None;
-
-  Ok(Json(ScrapeResponse {
+  let _ = service
+    .modules
+    .billing
+    .charge(&ChargeEvent {
+      kind: BillingOperation::Parse,
+      ctx: ctx.clone(),
+      request_id: ctx.request_id.clone(),
+      job_id: Some(job_id.clone()),
+      results: Some(1),
+      urls: Some(1),
+      cost_tracking: None,
+    })
+    .await;
+  let document_json = serde_json::to_value(&document).unwrap_or(Value::Null);
+  let response = ScrapeResponse {
     success: True,
     warning: None,
     data: document,
     scrape_id: None,
-  }))
+  };
+  let payload = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
+    message: error.to_string(),
+  })?;
+  let payload = finalize_response(
+    &service,
+    RequestKind::Parse,
+    payload,
+    Some(&ctx),
+    ctx.request_id.as_deref().unwrap_or(&job_id),
+    vec![document_json],
+  )
+  .await
+  .map_err(|error| {
+    tracing::error!(%error, "request.responding hook failed");
+    ApiError::Internal {
+      message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+    }
+  })?;
+  Ok(Json(payload).into_response())
 }
 
 async fn run_parse(
@@ -2169,6 +2269,8 @@ async fn run_parse(
   file: UploadedFile,
   options: Value,
   job_id: String,
+  service: std::sync::Arc<Service>,
+  ctx: RequestContext,
 ) -> Result<(Document, ParseRequest), ApiError> {
   let request: ParseRequest =
     serde_json::from_value(options).map_err(|error| ApiError::BadRequest {
@@ -2194,26 +2296,34 @@ async fn run_parse(
   // carry — no cache engine exists in self-host.
   let synthetic_url = get_synthetic_url(&file);
   let internal = InternalOptions {
-    team_id: TEAM_ID.to_string(),
+    team_id: ctx.team_id.clone(),
     unnormalized_source_url: Some(file.filename.clone()),
     force_engine: vec![engine],
     is_parse: true,
     uploaded_file: Some(file),
+    lockdown: ctx.lockdown.unwrap_or(false),
+    check_robots: ctx.check_robots_on_scrape,
+    robots_user_agent: ctx.robots_user_agent.clone(),
     ..InternalOptions::default()
   };
 
-  let document = firecrawl_scrape::scrape(
-    job_id.clone(),
-    synthetic_url,
-    request.options.clone(),
-    internal,
+  let scrape = crate::service::bridge::scoped_scrape(
+    &service,
     &state.config,
-  )
-  .await
-  .map_err(|failure| ApiError::Scrape {
-    failure,
-    job_id: Some(job_id),
-  })?;
+    firecrawl_scrape::scrape(
+      job_id.clone(),
+      synthetic_url,
+      request.options.clone(),
+      internal,
+      &state.config,
+    ),
+  );
+  let document = scope(ctx, scrape)
+    .await
+    .map_err(|failure| ApiError::Scrape {
+      failure,
+      job_id: Some(job_id),
+    })?;
 
   Ok((document, request))
 }

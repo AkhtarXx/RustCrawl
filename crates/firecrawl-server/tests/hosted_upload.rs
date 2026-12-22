@@ -153,6 +153,7 @@ async fn build_test_app(config: Config) -> Result<axum::Router, Box<dyn std::err
     queue,
     store,
     country_db: None,
+    service: None,
   }))
 }
 
@@ -367,6 +368,7 @@ async fn fixture_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
     queue,
     store,
     country_db: None,
+    service: None,
   });
   let (code, response) = post(
     app.clone(),

@@ -32,6 +32,7 @@ async fn http_and_admin_metrics_cover_real_routes_and_the_metrics_endpoint()
     queue,
     store,
     country_db: None,
+    service: None,
   });
 
   // Rejection traffic on a static route: malformed JSON answers 400 with the

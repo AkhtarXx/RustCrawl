@@ -78,7 +78,8 @@ const MAX_HTML_SIZE_FOR_MARKDOWN_CHECK: usize = 300 * 1024;
 const DEFAULT_SCRAPE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// What an engine produced, ported from `EngineScrapeResult`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct EngineScrapeResult {
   pub url: String,
   pub html: String,
@@ -95,7 +96,8 @@ pub struct EngineScrapeResult {
   pub pdf_metadata: Option<PdfMetadataSummary>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PdfMetadataSummary {
   pub num_pages: Option<i32>,
   pub total_pages: Option<i32>,
@@ -212,7 +214,7 @@ async fn run_engine(
   entry: &ResolvedFallbackEntry,
   attempt: &engine_registry::AttemptContext,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
-  if let Some(contributed) = engine_registry::get(&entry.engine) {
+  if let Some(contributed) = meta.contributed_engine(&entry.engine) {
     let result = contributed.scrape.as_ref()(meta.as_ref(), attempt).await?;
     check_success_factors_for(
       &meta,
@@ -267,7 +269,7 @@ async fn run_engine(
 }
 
 fn resolved_max_reasonable_time(entry: &ResolvedFallbackEntry, meta: &ScrapeMeta) -> u64 {
-  if let Some(contributed) = engine_registry::get(&entry.engine) {
+  if let Some(contributed) = meta.contributed_engine(&entry.engine) {
     return contributed.max_reasonable_time.as_ref()(meta);
   }
   entry

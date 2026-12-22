@@ -28,10 +28,15 @@ use axum::routing::{MethodFilter, MethodRouter, get};
 use firecrawl_types::admission::Admission;
 
 use crate::controllers as c;
-use crate::middleware::{admin_auth_mw, auth_mw, request_timing};
+use crate::middleware::{admin_auth_mw, request_timing};
 use crate::parse;
 use crate::responses::ErrorResponse;
 use crate::service::Service;
+use crate::service::hooks::HookPoint;
+use crate::service::http::reject_request;
+use crate::service::modules::{AuthRequest, AuthResult};
+use crate::service::request::request_kind_for_path;
+use crate::service::request_context::{current, scope};
 use crate::service::routes::{RouteMethod, ShadowSet};
 use crate::state::AppState;
 
@@ -63,8 +68,9 @@ pub fn build_router(state: AppState) -> Router {
 /// routes not shadowed by a contributed route, contributed routes and HTTP
 /// handlers, contributed middleware, the request-context middleware, the
 /// fallback, the 405 describer and CORS.
-pub fn build_router_with_service(state: AppState, service: &Service) -> Router {
+pub fn build_router_with_service(mut state: AppState, service: &Service) -> Router {
   let shadow = service.routes().shadow_set();
+  state.service = Some(Arc::new(service.clone()));
   let state = Arc::new(state);
   let core = core_router(state.clone(), &shadow);
   let contributed = Arc::new(
@@ -86,6 +92,84 @@ pub fn build_router_with_service(state: AppState, service: &Service) -> Router {
     .layer(from_fn(describe_wrong_method))
     .layer(from_fn(cors))
     .with_state(state)
+}
+
+/// Core v2 auth middleware: the configured API-key check followed by the
+/// service's `auth` module. An admitted caller replaces the request context's
+/// caller (team id/owner) for the rest of the request, so core controllers and
+/// hooks observe the authenticated identity; a denial emits `request.rejected`
+/// through the service.
+async fn v2_auth_mw(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+  let started = std::time::Instant::now();
+  if let Err(error) = crate::middleware::check_auth(&state.config, req.headers()) {
+    tracing::warn!(
+      method = %req.method(),
+      path = req.uri().path(),
+      "Auth denied"
+    );
+    return error.into_response();
+  }
+  let Some(service) = state.service() else {
+    return next.run(req).await;
+  };
+  let path = req.uri().path().to_string();
+  let method = req.method().as_str().to_string();
+  let kind = request_kind_for_path(&path)
+    .map(|kind| kind.as_str())
+    .unwrap_or("other");
+  let auth_request =
+    AuthRequest::from_headers(kind, &method, &path, req.uri().query(), req.headers());
+  match service.modules.auth.authenticate(&auth_request).await {
+    AuthResult::Allowed { caller, headers } => {
+      let outer = current().unwrap_or_default();
+      let ctx = outer.with_caller(&caller);
+      let team_id = ctx.team_id.clone();
+      req.extensions_mut().insert(caller);
+      let mut response = scope(ctx, next.run(req)).await;
+      let status_code = response.status().as_u16();
+      service.hooks.observe(
+        HookPoint::RequestCompleted,
+        serde_json::json!({
+          "kind": kind,
+          "route": &path,
+          "method": &method,
+          "statusCode": status_code,
+          "durationSeconds": started.elapsed().as_secs_f64(),
+          "teamId": team_id,
+        }),
+      );
+      for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+          axum::http::HeaderName::from_bytes(name.as_bytes()),
+          axum::http::HeaderValue::from_str(&value),
+        ) {
+          response.headers_mut().insert(name, value);
+        }
+      }
+      response
+    }
+    AuthResult::Denied { refusal, team_id } => {
+      let response = reject_request(
+        &service,
+        kind,
+        &refusal,
+        team_id.as_deref(),
+        current().as_ref(),
+      );
+      service.hooks.observe(
+        HookPoint::RequestCompleted,
+        serde_json::json!({
+          "kind": kind,
+          "route": &path,
+          "method": &method,
+          "statusCode": response.status().as_u16(),
+          "durationSeconds": started.elapsed().as_secs_f64(),
+          "teamId": team_id,
+        }),
+      );
+      response
+    }
+  }
 }
 
 /// Enforces the core API/admin auth layer on contributed routes that live
@@ -244,7 +328,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
     .route_layer(from_fn(move |request: Request, next: Next| {
       admitted(Arc::clone(&admission), wait, request, next)
     }))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+    .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let scrape = add_route(Router::new(), "/v2/batch/scrape", |m| {
     if shadow.contains("/v2/batch/scrape", RouteMethod::Post) {
@@ -253,7 +337,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       (m.on(MethodFilter::POST, c::batch_scrape_controller), true)
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let crawl = Router::new();
   let crawl = add_route(crawl, "/v2/crawl", |m| {
@@ -273,7 +357,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       )
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let map = add_route(Router::new(), "/v2/map", |m| {
     if shadow.contains("/v2/map", RouteMethod::Post) {
@@ -282,7 +366,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       (m.on(MethodFilter::POST, c::map_controller), true)
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let crawl_status = Router::new();
   let crawl_status = add_route(crawl_status, "/v2/crawl/ongoing", |m| {
@@ -347,7 +431,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       )
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let scrape_status = add_route(Router::new(), "/v2/scrape/{jobId}", |m| {
     if shadow.contains("/v2/scrape/{jobId}", RouteMethod::Get) {
@@ -356,7 +440,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       (m.on(MethodFilter::GET, c::scrape_status_controller), true)
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   let account = add_route(Router::new(), "/v2/team/queue-status", |m| {
     if shadow.contains("/v2/team/queue-status", RouteMethod::Get) {
@@ -368,7 +452,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       )
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   // `v2Router.post("/parse", authMiddleware(RateLimiterMode.Scrape, {
   // allowKeyless: true }), ..., parsePayloadMiddleware, ...)`: multipart
@@ -380,7 +464,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       (m.on(MethodFilter::POST, parse::parse_controller), true)
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw))
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw))
   .layer(axum::extract::DefaultBodyLimit::max(PARSE_BODY_LIMIT));
 
   // `v2Router.get("/parse/formats", authMiddleware(RateLimiterMode.Account))`.
@@ -394,7 +478,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       )
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw));
 
   // `v2Router.post("/parse/upload-url", authMiddleware(RateLimiterMode.Scrape,
   // { allowKeyless: true }))` — a JSON init request, so the 10 MB JSON cap
@@ -409,7 +493,7 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
       )
     }
   })
-  .route_layer(from_fn_with_state(state.clone(), auth_mw))
+  .route_layer(from_fn_with_state(state.clone(), v2_auth_mw))
   .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT));
 
   // `v2Router.put("/parse/upload/:uploadId", parseLocalUploadStorageGuard,

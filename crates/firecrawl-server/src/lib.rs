@@ -85,6 +85,7 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
       country_db,
       queue,
       store,
+      service: Some(Arc::clone(&service)),
     },
     &service,
   );

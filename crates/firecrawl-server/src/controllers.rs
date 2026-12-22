@@ -40,12 +40,16 @@ use uuid::Uuid;
 
 use crate::country::{ClientIp, check_country};
 use crate::middleware::{ApiError, AppJson, error_contact, parse_strict, valid_job_id};
+use crate::request_context::{Caller, current, scope};
 use crate::responses::{
   BatchScrapeResponse, ConcurrencyCheckResponse, CrawlCancelResponse, CrawlErrorEntry,
   CrawlErrorsResponse, CrawlResponse, CrawlStatusFailure, CrawlStatusResponse, MapDocument,
   MapResponse, OngoingCrawl, OngoingCrawlsResponse, QueueStatusResponse, ScrapeResponse,
   ScrapeStatusResponse,
 };
+use crate::service::http::{finalize_response, open_request};
+use crate::service::modules::{BillingOperation, ChargeEvent};
+use crate::service::request::{RequestKind, TranslatedRequest, translate_request};
 use crate::state::{AppState, TEAM_ID};
 
 /// The crawl TTL of `lib/crawl-redis.ts` (24h, everywhere).
@@ -545,23 +549,107 @@ pub struct ScrapeRequest {
   pub options: ScrapeOptions,
 }
 
+pub(crate) fn header_map(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
+  headers
+    .iter()
+    .filter_map(|(name, value)| {
+      value
+        .to_str()
+        .ok()
+        .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
+    })
+    .collect()
+}
+
+pub(crate) fn current_caller() -> Caller {
+  Caller {
+    team_id: current()
+      .map(|ctx| ctx.team_id)
+      .filter(|team_id| !team_id.is_empty())
+      .unwrap_or_else(|| TEAM_ID.to_string()),
+  }
+}
+
+/// Removes extension-contributed fields from a request body before the core
+/// strict wire validation runs; the service request registry validates and
+/// preserves them separately.
+fn strip_contributed_fields(
+  mut body: Value,
+  top_level: &[String],
+  scrape_options: &[String],
+) -> Value {
+  if let Some(object) = body.as_object_mut() {
+    for field in top_level {
+      object.remove(field);
+    }
+    if let Some(Value::Object(options)) = object.get_mut("scrapeOptions") {
+      for field in scrape_options {
+        options.remove(field);
+      }
+    }
+  }
+  body
+}
+
 /// `scrapeController`: run the scrape in-process (the original's
 /// `processJobInternal` skip-queue path) and answer with the ScrapeResponse
-/// envelope.
+/// envelope. The request is admitted through the service's modules and hooks,
+/// translated by its request registry, and executed with its contributed
+/// engines and scrape lifecycle hooks installed.
 pub async fn scrape_controller(
   State(state): State<Arc<AppState>>,
   ip: ClientIp,
+  headers: HeaderMap,
   AppJson(body): AppJson<Value>,
-) -> Result<Json<ScrapeResponse>, ApiError> {
+) -> Result<Response, ApiError> {
   check_country(&state, &ip, &body)?;
-  validate_scrape_wire(&body)?;
-  let mut request: ScrapeRequest = parse_strict(
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let caller = current_caller();
+  let request_headers = header_map(&headers);
+  let opened = match open_request(
+    &service,
+    RequestKind::Scrape,
+    caller,
     body,
+    Some("/v2/scrape"),
+    Some("POST"),
+    request_headers,
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => return Ok(response),
+  };
+  let ctx = opened.ctx.clone();
+
+  let contributed = service.requests.top_level_fields(RequestKind::Scrape);
+  let contributed_options = service.requests.scrape_options_fields();
+  let core_body = strip_contributed_fields(opened.body.clone(), &contributed, &contributed_options);
+  validate_scrape_wire(&core_body)?;
+  let mut request: ScrapeRequest = parse_strict(
+    core_body,
     &[
       &["url", "origin", "integration", "zeroDataRetention"],
       ScrapeOptions::KEYS,
     ],
   )?;
+  let translated = translate_request(RequestKind::Scrape, &opened.body, &service.requests)
+    .map_err(|error| ApiError::BadRequest {
+      message: error.to_string(),
+    })?;
+  let TranslatedRequest::Scrape(data) = translated else {
+    return Err(ApiError::BadRequest {
+      message: "request translation did not produce scrape data".to_string(),
+    });
+  };
+  request.url = data.url;
+  request.options = data.options;
+  request.origin = data.origin.unwrap_or_else(default_origin);
+  request.integration = data.integration.map(Value::String);
+  request.zero_data_retention = Some(data.zero_data_retention);
+
   let url = admit_url(&request.url, state.config.allow_local_webhooks)
     .map_err(|message| ApiError::BadRequest { message })?;
   request.options.lift_check_prompt_injection();
@@ -571,22 +659,33 @@ pub async fn scrape_controller(
 
   let job_id = Uuid::now_v7().to_string();
   let internal = InternalOptions {
-    team_id: TEAM_ID.to_string(),
+    team_id: ctx.team_id.clone(),
     unnormalized_source_url: Some(request.url.clone()),
+    lockdown: ctx.lockdown.unwrap_or(false),
+    check_robots: ctx.check_robots_on_scrape,
+    robots_user_agent: ctx.robots_user_agent.clone(),
     ..InternalOptions::default()
   };
 
-  let document = match firecrawl_scrape::scrape(
-    job_id.clone(),
-    url,
-    request.options.clone(),
-    internal,
+  let scrape = crate::service::bridge::scoped_scrape(
+    &service,
     &state.config,
-  )
-  .await
-  {
+    firecrawl_scrape::scrape(
+      job_id.clone(),
+      url,
+      request.options.clone(),
+      internal,
+      &state.config,
+    ),
+  );
+  let document = match scope(ctx.clone(), scrape).await {
     Ok(document) => document,
     Err(failure) => {
+      if let Some(response) =
+        crate::service::bridge::unexpected_scrape_response(&service, &failure, Some(job_id.clone()))
+      {
+        return Ok(response);
+      }
       return Err(ApiError::Scrape {
         failure,
         job_id: Some(job_id),
@@ -602,17 +701,49 @@ pub async fn scrape_controller(
 
   // Self-host never queues a direct scrape behind a concurrency limit.
   document.metadata.concurrency_limited = Some(false);
-  state.store.record_most_recent_success(TEAM_ID).await;
+  state.store.record_most_recent_success(&ctx.team_id).await;
+  let _ = service
+    .modules
+    .billing
+    .charge(&ChargeEvent {
+      kind: BillingOperation::Scrape,
+      ctx: ctx.clone(),
+      request_id: ctx.request_id.clone(),
+      job_id: Some(job_id.clone()),
+      results: Some(1),
+      urls: Some(1),
+      cost_tracking: None,
+    })
+    .await;
 
   // `scrape_id` is only included for website-originated scrapes.
   let scrape_id = request.origin.contains("website").then(|| job_id.clone());
-
-  Ok(Json(ScrapeResponse {
+  let document_json = serde_json::to_value(&document).unwrap_or(Value::Null);
+  let response = ScrapeResponse {
     success: True,
     warning: None,
     data: document,
     scrape_id,
-  }))
+  };
+  let payload = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
+    message: error.to_string(),
+  })?;
+  let payload = finalize_response(
+    &service,
+    RequestKind::Scrape,
+    payload,
+    Some(&ctx),
+    ctx.request_id.as_deref().unwrap_or(&job_id),
+    vec![document_json],
+  )
+  .await
+  .map_err(|error| {
+    tracing::error!(%error, "request.responding hook failed");
+    ApiError::Internal {
+      message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+    }
+  })?;
+  Ok(Json(payload).into_response())
 }
 
 // ---------------------------------------------------------------------------

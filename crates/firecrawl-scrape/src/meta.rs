@@ -3,7 +3,7 @@
 //! `apps/api/src/scraper/scrapeURL/engines/{index,metadata}.ts` and the
 //! `Meta` type of `apps/api/src/scraper/scrapeURL/index.ts`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -110,6 +110,13 @@ impl FeatureFlag {
         | Self::DismissOverlays
         | Self::IncludeFrames
     )
+  }
+
+  /// Looks up a feature flag by its wire name.
+  pub fn from_name(name: &str) -> Option<Self> {
+    Self::ALL_FLAGS
+      .into_iter()
+      .find(|flag| flag.as_str() == name)
   }
 
   /// Every flag, for wire-name parsing.
@@ -507,7 +514,14 @@ fn select_descriptors(
   candidates: &[EngineDescriptor],
   forced: bool,
   bypass_threshold_for_forced: bool,
+  feature_priorities: &BTreeMap<String, u32>,
 ) -> Vec<(EngineDescriptor, BTreeSet<FeatureFlag>)> {
+  let priority_of = |flag: FeatureFlag| {
+    feature_priorities
+      .get(flag.as_str())
+      .copied()
+      .unwrap_or_else(|| flag.priority())
+  };
   let has_capable_page_engine = |flag: FeatureFlag| {
     candidates
       .iter()
@@ -527,7 +541,7 @@ fn select_descriptors(
     .iter()
     .copied()
     .filter(|flag| is_scored_flag(*flag))
-    .map(FeatureFlag::priority)
+    .map(priority_of)
     .fold(0_u32, u32::saturating_add);
   let threshold = priority_sum / 2;
 
@@ -538,7 +552,7 @@ fn select_descriptors(
       .copied()
       .filter(|flag| engine.supports(*flag))
       .filter(|flag| is_scored_flag(*flag))
-      .map(FeatureFlag::priority)
+      .map(priority_of)
       .fold(0_u32, u32::saturating_add);
     let unsupported: BTreeSet<FeatureFlag> = feature_flags
       .iter()
@@ -636,15 +650,21 @@ pub fn select_fallback_list(
       descriptors.push(descriptor);
     }
   }
-  select_descriptors(feature_flags, &descriptors, forced, forced)
-    .into_iter()
-    .filter_map(|(descriptor, unsupported)| {
-      Engine::from_name(&descriptor.name).map(|engine| FallbackEntry {
-        engine,
-        unsupported_features: unsupported,
-      })
+  select_descriptors(
+    feature_flags,
+    &descriptors,
+    forced,
+    forced,
+    &BTreeMap::new(),
+  )
+  .into_iter()
+  .filter_map(|(descriptor, unsupported)| {
+    Engine::from_name(&descriptor.name).map(|engine| FallbackEntry {
+      engine,
+      unsupported_features: unsupported,
     })
-    .collect()
+  })
+  .collect()
 }
 
 /// `getEngineMaxReasonableTime` for the built-in engines.
@@ -701,7 +721,7 @@ pub fn registered_descriptors(meta: &ScrapeMeta, config: &Config) -> Vec<(Engine
       )
     })
     .collect();
-  for contributed in crate::engine_registry::registered() {
+  for contributed in meta.contributed_engines() {
     let descriptor = EngineDescriptor {
       name: contributed.name.clone(),
       quality: contributed.quality,
@@ -950,7 +970,13 @@ pub fn build_fallback_list(
     };
 
   let was_forced = !forced_engine_names(meta).is_empty();
-  let selected = select_descriptors(&meta.feature_flags, &candidates, was_forced, false);
+  let selected = select_descriptors(
+    &meta.feature_flags,
+    &candidates,
+    was_forced,
+    false,
+    &meta.feature_priorities(),
+  );
   Ok(
     selected
       .into_iter()
@@ -969,7 +995,8 @@ impl ScrapeMeta {
   /// contributed engine, mirroring `engines/metadata.ts` + the service
   /// registry.
   pub fn engine_metadata(&self, config: &Config) -> Vec<EngineMetadata> {
-    let contributed_names: BTreeSet<String> = crate::engine_registry::registered()
+    let contributed_names: BTreeSet<String> = self
+      .contributed_engines()
       .into_iter()
       .map(|engine| engine.name.clone())
       .collect();
@@ -1047,6 +1074,9 @@ pub struct ScrapeMeta {
   /// The shared HTTP client, built once per scrape.
   client: GuardedClient,
   cleaned_page: Arc<Mutex<CleanedPage>>,
+  /// Request-scoped engine snapshot captured when the meta was built (set by
+  /// a service bridge). `None` uses the process-wide contributed registry.
+  engine_scope: Option<Arc<crate::engine_registry::EngineScope>>,
 }
 
 impl ScrapeMeta {
@@ -1113,6 +1143,37 @@ impl ScrapeMeta {
       winner_engine: Arc::new(Mutex::new(None)),
       client,
       cleaned_page: Arc::default(),
+      engine_scope: crate::engine_registry::current_scope(),
+    }
+  }
+
+  /// Contributed engines visible to this scrape: the request-scoped service
+  /// snapshot when one was captured, otherwise the process-wide registry.
+  pub(crate) fn contributed_engines(&self) -> Vec<Arc<crate::engine_registry::ContributedEngine>> {
+    match &self.engine_scope {
+      Some(scope) => scope.registered(),
+      None => crate::engine_registry::registered(),
+    }
+  }
+
+  /// Looks up a contributed engine visible to this scrape.
+  pub(crate) fn contributed_engine(
+    &self,
+    name: &str,
+  ) -> Option<Arc<crate::engine_registry::ContributedEngine>> {
+    match &self.engine_scope {
+      Some(scope) => scope.get(name),
+      None => crate::engine_registry::get(name),
+    }
+  }
+
+  /// Feature priorities in effect for this scrape.
+  pub(crate) fn feature_priorities(&self) -> BTreeMap<String, u32> {
+    match &self.engine_scope {
+      Some(scope) => scope.feature_priorities.clone(),
+      None => crate::engine_registry::current_scope()
+        .map(|scope| scope.feature_priorities.clone())
+        .unwrap_or_default(),
     }
   }
 
