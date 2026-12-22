@@ -307,7 +307,11 @@ impl WebhookSender {
     data: &Value,
     error: Option<&str>,
   ) -> WebhookSendResult {
-    let request = match self.http.request(reqwest::Method::POST, &self.config.url) {
+    let request = match self
+      .http
+      .request(reqwest::Method::POST, &self.config.url)
+      .await
+    {
       Ok(request) => request,
       Err(reason) => {
         tracing::warn!(reason, "Aborting webhook call to an insecure target");

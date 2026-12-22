@@ -154,7 +154,7 @@ pub async fn fetch_robots_txt(
     "Attempting to fetch robots.txt"
   );
 
-  let mut request = match client.get(&robots_txt_url) {
+  let mut request = match client.get(&robots_txt_url).await {
     Ok(request) => request.timeout(ROBOTS_TXT_TIMEOUT),
     Err(reason) => {
       tracing::warn!(robots_txt_url = %robots_txt_url, reason, "Refused to fetch robots.txt");

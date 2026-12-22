@@ -118,6 +118,7 @@ async fn start_download(meta: &ScrapeMeta) -> Result<reqwest::Response, ScrapeFa
   let mut request = meta
     .http_client()
     .get(meta.rewritten_url_or_url())
+    .await
     .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   for (name, value) in meta.options.headers.iter().flatten() {
     request = request.header(name, value);

@@ -152,6 +152,7 @@ async fn fetch_article(
   }
   let response = http
     .request(reqwest::Method::POST, endpoint.as_str())
+    .await
     .map_err(engine_error)?
     .bearer_auth(token)
     .json(&json!({
@@ -209,6 +210,7 @@ async fn access_token(
   }
   let response = http
     .request(reqwest::Method::POST, endpoint)
+    .await
     .map_err(engine_error)?
     .json(&json!({
       "username": config.wikipedia_enterprise_username,
@@ -235,7 +237,8 @@ async fn access_token(
 async fn resolve_redirect(http: &GuardedClient, endpoint: &str, name: &str) -> String {
   let lookup = async {
     let response = http
-      .get(endpoint)?
+      .get(endpoint)
+      .await?
       .query(&[
         ("action", "query"),
         ("titles", name),

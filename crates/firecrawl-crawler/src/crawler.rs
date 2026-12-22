@@ -359,7 +359,7 @@ pub async fn resolve_redirects(config: &Config, url: &str) -> String {
   let client = GuardedClient::new(config, MAX_REDIRECTS, false, |builder| {
     builder.user_agent(DEFAULT_USER_AGENT)
   });
-  let Ok(request) = client.get(url) else {
+  let Ok(request) = client.get(url).await else {
     return url.to_string();
   };
   match request.timeout(RESOLVE_REDIRECTS_TIMEOUT).send().await {
@@ -806,6 +806,7 @@ impl Crawler {
     let mut request = self
       .client
       .get(url)
+      .await
       .map_err(|inner| ScrapeFailure::Unknown { inner })?
       .timeout(timeout);
     if let Some(headers) = scrape_options.headers.as_ref() {
