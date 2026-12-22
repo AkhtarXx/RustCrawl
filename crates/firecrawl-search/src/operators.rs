@@ -99,7 +99,11 @@ fn domain_to_ascii(host: &str) -> String {
 /// split host from path, punycode the host.
 fn normalize_site(value: &str) -> String {
   let without_protocol = strip_protocol(value);
-  let without_leading_dots = strip_leading_dots(&without_protocol);
+  let without_suffix = without_protocol
+    .split(['?', '#'])
+    .next()
+    .unwrap_or_default();
+  let without_leading_dots = strip_leading_dots(without_suffix);
   let trimmed = without_leading_dots.trim_end_matches('/');
   match trimmed.split_once('/') {
     Some((host, rest)) => format!("{}/{rest}", domain_to_ascii(host)),
@@ -431,6 +435,15 @@ pub fn matches_query_operators(
   title: Option<&str>,
   plan: &OperatorPlan,
 ) -> bool {
+  matches_query_operators_with_path(url, title, plan, true)
+}
+
+pub(crate) fn matches_query_operators_with_path(
+  url: Option<&str>,
+  title: Option<&str>,
+  plan: &OperatorPlan,
+  match_site_path: bool,
+) -> bool {
   let operators = &plan.operators;
   let filters_sites = !operators.sites.is_empty() || !operators.excluded_sites.is_empty();
   if !filters_sites && !plan.relaxed {
@@ -450,10 +463,14 @@ pub fn matches_query_operators(
     return false;
   }
   if !operators.sites.is_empty()
-    && !operators
-      .sites
-      .iter()
-      .any(|site| matches_site(&parsed, site))
+    && !operators.sites.iter().any(|site| {
+      let site = if match_site_path {
+        site.as_str()
+      } else {
+        site.split('/').next().unwrap_or_default()
+      };
+      matches_site(&parsed, site)
+    })
   {
     return false;
   }

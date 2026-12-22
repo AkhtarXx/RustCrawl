@@ -20,6 +20,7 @@ serde_json.workspace = true
 # `time` is for the DDG backend's pause between SERP pages.
 tokio = { workspace = true, features = ["macros", "time"] }
 tracing.workspace = true
+thiserror.workspace = true
 url.workspace = true
 
 [dev-dependencies]

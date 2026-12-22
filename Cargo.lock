@@ -1347,6 +1347,7 @@ dependencies = [
 name = "firecrawl-scrape"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "bytes",
  "chromiumoxide",
@@ -1358,6 +1359,7 @@ dependencies = [
  "htmd",
  "image",
  "kuchikiki",
+ "lopdf",
  "pdf-inspector",
  "psl",
  "pulldown-cmark",
@@ -1384,6 +1386,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",

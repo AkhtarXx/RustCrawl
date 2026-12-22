@@ -150,11 +150,27 @@ pub fn redis_connection_options(config: &Config) -> RedisConnectionOptions {
   RedisConnectionOptions::new().url(url)
 }
 
+fn check_foundationdb_config(
+  backend: Option<&str>,
+  cluster_file: Option<&str>,
+) -> Result<(), QueueError> {
+  let requests_fdb = backend.is_some_and(|value| value.trim().eq_ignore_ascii_case("fdb"));
+  let has_cluster = cluster_file.is_some_and(|value| !value.trim().is_empty());
+  if requests_fdb || has_cluster {
+    return Err(QueueError::FoundationDbUnavailable);
+  }
+  Ok(())
+}
+
 impl QueueService {
   /// Connects the four BullMQ queues against `config.redis_url`. Ported
   /// from the lazy getters of `services/queue-service.ts`, which share one
   /// Redis connection with `maxRetriesPerRequest: null`.
   pub async fn connect(config: &Config) -> Result<Self, QueueError> {
+    check_foundationdb_config(
+      std::env::var("NUQ_BACKEND").ok().as_deref(),
+      std::env::var("FDB_CLUSTER_FILE").ok().as_deref(),
+    )?;
     let connection = redis_connection_options(config);
     let make_options = |retention: u64| {
       QueueOptions::new()
@@ -343,6 +359,18 @@ mod tests {
     assert_eq!(options.attempts, Some(1));
     assert!(options.remove_on_complete.is_some());
     assert!(options.remove_on_fail.is_some());
+  }
+
+  #[test]
+  fn rejects_foundationdb_settings_before_opening_redis() {
+    assert!(check_foundationdb_config(None, None).is_ok());
+    assert!(check_foundationdb_config(Some("postgres"), Some("")).is_ok());
+    for (backend, path) in [(Some("fdb"), None), (None, Some("/run/fdb.cluster"))] {
+      assert!(matches!(
+        check_foundationdb_config(backend, path),
+        Err(QueueError::FoundationDbUnavailable)
+      ));
+    }
   }
 
   #[test]

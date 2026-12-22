@@ -27,6 +27,7 @@ use firecrawl_types::{Config, ScrapeFailure};
 mod ddg;
 pub mod operators;
 pub mod plan;
+pub mod providers;
 pub mod query;
 pub mod request;
 pub mod response;
@@ -44,7 +45,8 @@ pub use request::{SearchCategory, SearchRequest, SearchSource};
 pub use response::{ImageSearchResult, NewsSearchResult, SearchResponse, WebSearchResult};
 
 use ddg::{DdgOptions, ddg_search};
-use searxng::{SearchKind, SearxngOptions, SearxngQuery, result_key, searxng_search};
+pub use searxng::SearchKind;
+use searxng::{SearxngOptions, SearxngQuery, result_key, searxng_search};
 
 /// Runs one v2 search request through the provider chain.
 ///
@@ -86,7 +88,7 @@ pub async fn search(
 /// `SearchQuery` from `service/search-providers.ts` that the self-hosted
 /// path uses.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SearchQuery {
+pub struct SearchQuery {
   pub query: String,
   pub num_results: u32,
   pub tbs: Option<String>,
@@ -112,68 +114,42 @@ async fn provider_dispatch(
   query: SearchQuery,
   sources: &[SearchSource],
 ) -> SearchResponse {
-  // Independent result groups share the same wall-clock budget and execute
-  // concurrently. DuckDuckGo only supplies web results.
   let web = async {
-    if sources
+    if !sources
       .iter()
       .any(|source| matches!(source, SearchSource::Web { .. }))
     {
-      let started = Instant::now();
-      if let Some(response) = searxng_provider(config, &query, SearchKind::Web).await {
-        return response.web;
-      }
-      // DDG web hits lack a trustworthy publication timestamp. An empty
-      // filtered group must not silently turn into undated fallback hits.
-      if query
-        .tbs
-        .as_deref()
-        .is_some_and(|v| v.starts_with("cdr:1,"))
-      {
-        return Some(Vec::new());
-      }
-      let remaining = Duration::from_millis(query.timeout).saturating_sub(started.elapsed());
-      if !remaining.is_zero() {
-        let mut fallback_query = query.clone();
-        fallback_query.timeout = u64::try_from(remaining.as_millis())
-          .unwrap_or(u64::MAX)
-          .max(1);
-        if let Ok(Some(response)) =
-          tokio::time::timeout(remaining, duckduckgo_provider(config, &fallback_query)).await
-        {
-          return response.web;
-        }
-      }
+      return None;
     }
-    None
+    dispatch_source(config, &query, SearchKind::Web).await.web
   };
   let images = async {
-    if sources
+    if !sources
       .iter()
       .any(|source| matches!(source, SearchSource::Images))
     {
-      return Some(
-        searxng_provider(config, &query, SearchKind::Images)
-          .await
-          .and_then(|response| response.images)
-          .unwrap_or_default(),
-      );
+      return None;
     }
-    None
+    Some(
+      dispatch_source(config, &query, SearchKind::Images)
+        .await
+        .images
+        .unwrap_or_default(),
+    )
   };
   let news = async {
-    if sources
+    if !sources
       .iter()
       .any(|source| matches!(source, SearchSource::News { .. }))
     {
-      return Some(
-        searxng_provider(config, &query, SearchKind::News)
-          .await
-          .and_then(|response| response.news)
-          .unwrap_or_default(),
-      );
+      return None;
     }
-    None
+    Some(
+      dispatch_source(config, &query, SearchKind::News)
+        .await
+        .news
+        .unwrap_or_default(),
+    )
   };
   let (web, images, news) = tokio::join!(web, images, news);
   SearchResponse {
@@ -182,6 +158,100 @@ async fn provider_dispatch(
     news,
     ..Default::default()
   }
+}
+
+async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind) -> SearchResponse {
+  let started = Instant::now();
+  let budget = Duration::from_millis(query.timeout);
+  let mut contributed = providers::contributed().peekable();
+  let dated = query
+    .tbs
+    .as_deref()
+    .is_some_and(|value| value.starts_with("cdr:1,"));
+  let mut searxng = true;
+  let mut ddg = matches!(kind, SearchKind::Web) && !dated;
+
+  loop {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+      break;
+    }
+    let mut provider_query = query.clone();
+    provider_query.timeout = u64::try_from(remaining.as_millis())
+      .unwrap_or(u64::MAX)
+      .max(1);
+    let priority = contributed.peek().map(|entry| entry.0).unwrap_or(i32::MIN);
+    if searxng && priority <= 50 {
+      searxng = false;
+      if let Ok(Some(response)) =
+        tokio::time::timeout(remaining, searxng_provider(config, &provider_query, kind)).await
+      {
+        return response;
+      }
+    } else if ddg && priority <= 0 {
+      ddg = false;
+      if let Ok(Some(response)) =
+        tokio::time::timeout(remaining, duckduckgo_provider(config, &provider_query)).await
+      {
+        return response;
+      }
+    } else if let Some((_, provider)) = contributed.next() {
+      // The generic extension result schema cannot prove date filtering.
+      // Keep authoritative calendar filtering on the built-in path.
+      if dated || !provider.enabled(kind) {
+        continue;
+      }
+      if let Ok(Some(response)) =
+        tokio::time::timeout(remaining, provider.search(kind, provider_query)).await
+        && let Some(response) = contributed_result(response, query, kind)
+      {
+        return response;
+      }
+    } else {
+      break;
+    }
+  }
+  if dated && matches!(kind, SearchKind::Web) {
+    SearchResponse::with_web(Vec::new())
+  } else {
+    SearchResponse::default()
+  }
+}
+
+fn contributed_result(
+  response: SearchResponse,
+  query: &SearchQuery,
+  kind: SearchKind,
+) -> Option<SearchResponse> {
+  let permitted =
+    |url: Option<&str>| matches_domains(url, &query.include_domains, &query.exclude_domains);
+  let mut out = SearchResponse::default();
+  match kind {
+    SearchKind::Web => {
+      let web = filter_web_by_domains(response.web?, query);
+      if web.is_empty() {
+        return None;
+      }
+      out.web = Some(web);
+    }
+    SearchKind::Images => {
+      let mut images = response.images?;
+      images.retain(|image| permitted(image.url.as_deref().or(image.image_url.as_deref())));
+      if images.is_empty() {
+        return None;
+      }
+      out.images = Some(images);
+    }
+    SearchKind::News => {
+      let mut news = response.news?;
+      news.retain(|item| permitted(item.url.as_deref()));
+      if news.is_empty() {
+        return None;
+      }
+      out.news = Some(news);
+    }
+  }
+  Some(out)
 }
 
 /// The searxng provider of `search/providers.ts`: `filterWebByDomains`
@@ -393,11 +463,27 @@ fn keep_operator_matches<T: OperatorMatch>(
   plan: &OperatorPlan,
 ) -> Option<Vec<T>> {
   let results = results?;
-  let kept: Vec<T> = results
-    .iter()
-    .filter(|result| matches_query_operators(result.operator_url(), result.operator_title(), plan))
-    .cloned()
-    .collect();
+  let filter = |match_path| {
+    results
+      .iter()
+      .filter(|result| {
+        operators::matches_query_operators_with_path(
+          result.operator_url(),
+          result.operator_title(),
+          plan,
+          match_path,
+        )
+      })
+      .cloned()
+      .collect::<Vec<_>>()
+  };
+  let mut kept = filter(true);
+  if kept.is_empty()
+    && !results.is_empty()
+    && plan.operators.sites.iter().any(|site| site.contains('/'))
+  {
+    kept = filter(false);
+  }
   if kept.len() == results.len() {
     return Some(results);
   }
@@ -728,6 +814,33 @@ mod tests {
       Some("github".to_string())
     );
     Ok(())
+  }
+
+  #[test]
+  fn site_path_fallback_excludes_other_hosts_and_strict_negative_paths() {
+    let plan = plan_operator_query(
+      "rust site:docs.example/reference?old#intro -site:docs.example/private inurl:guide",
+    );
+    let results = vec![
+      web_result("https://outside.example/guide"),
+      web_result("https://docs.example/private/guide"),
+      web_result("https://docs.example/article"),
+      web_result("https://docs.example/guide"),
+    ];
+    let fallback = keep_operator_matches(Some(results.clone()), &plan).unwrap_or_default();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(
+      fallback.first().map(|hit| hit.url.as_str()),
+      Some("https://docs.example/guide")
+    );
+    let mut with_exact = results;
+    with_exact.push(web_result("https://docs.example/reference/guide"));
+    let strict = keep_operator_matches(Some(with_exact), &plan).unwrap_or_default();
+    assert_eq!(strict.len(), 1);
+    assert_eq!(
+      strict.first().map(|hit| hit.url.as_str()),
+      Some("https://docs.example/reference/guide")
+    );
   }
 
   #[tokio::test]

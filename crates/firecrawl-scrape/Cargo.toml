@@ -9,6 +9,8 @@ version.workspace = true
 
 [dependencies]
 pdf-inspector.workspace = true
+aho-corasick = "1.1"
+lopdf = { version = "0.45", default-features = false }
 firecrawl-core.workspace = true
 firecrawl-llm = { path = "../firecrawl-llm" }
 firecrawl-types.workspace = true

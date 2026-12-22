@@ -60,7 +60,13 @@ pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
   .await
   {
     Ok(Ok(markdown)) => markdown,
-    Ok(Err(error)) => return Err(ScrapeFailure::Unknown { inner: error }),
+    Ok(Err(error)) => {
+      return Err(conversion_error(
+        error,
+        content_type.as_deref(),
+        meta.feature_flags.contains(&FeatureFlag::Document),
+      ));
+    }
     Err(join_error) => {
       return Err(ScrapeFailure::Unknown {
         inner: format!("document conversion task failed: {join_error}"),
@@ -78,6 +84,21 @@ pub async fn scrape_document(meta: &ScrapeMeta) -> Result<EngineScrapeResult, Sc
     proxy_used: ProxyUsed::Basic,
     ..EngineScrapeResult::default()
   })
+}
+
+fn conversion_error(
+  error: String,
+  content_type: Option<&str>,
+  known_document: bool,
+) -> ScrapeFailure {
+  if known_document && error.starts_with("unsupported input:") {
+    ScrapeFailure::unsupported_file(&format!(
+      "unrecognized document format (content type: {})",
+      content_type.unwrap_or("none"),
+    ))
+  } else {
+    ScrapeFailure::Unknown { inner: error }
+  }
 }
 
 /// `documentExtensionFromUrlPath(new URL(response.url).pathname)`.
@@ -103,6 +124,23 @@ fn content_type_to_report(header: Option<&str>, extension: Option<&'static str>)
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn only_unrecognized_known_documents_are_reported_as_unsupported() {
+    let kind = Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    assert!(matches!(
+      conversion_error("unsupported input: signature".into(), kind, true),
+      ScrapeFailure::UnsupportedFile { reason, .. } if reason.contains("unrecognized document format")
+    ));
+    assert!(matches!(
+      conversion_error("unsupported input: signature".into(), kind, false),
+      ScrapeFailure::Unknown { .. }
+    ));
+    assert!(matches!(
+      conversion_error("malformed ZIP directory".into(), kind, true),
+      ScrapeFailure::Unknown { .. }
+    ));
+  }
 
   #[test]
   fn extension_falls_back_to_the_url_path() {

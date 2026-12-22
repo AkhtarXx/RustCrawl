@@ -961,13 +961,11 @@ async fn scrape_uploaded_pdf(
   }
 
   let temp = pdf::TempPdf(write_uploaded_file_to_temp(&file.filename, &file.data, ".pdf").await?);
-  let (markdown, pdf_metadata) = pdf::extract_pdf_path(meta, &temp.0, max_pages, mode).await?;
+  let (markdown, pdf_metadata, source_text) =
+    pdf::extract_pdf_path(meta, &temp.0, max_pages, mode).await?;
   Ok(EngineScrapeResult {
     url: meta.url.clone(),
-    html: markdown
-      .as_deref()
-      .map(md_html::markdown_to_html)
-      .unwrap_or_default(),
+    html: pdf::pdf_html(markdown.as_deref(), source_text),
     markdown,
     status_code: 200,
     content_type: Some("application/pdf".to_string()),

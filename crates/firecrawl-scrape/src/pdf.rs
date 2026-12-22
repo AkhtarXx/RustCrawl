@@ -184,7 +184,8 @@ async fn extract_downloaded_pdf(
     return Err(not_pdf_failure(meta));
   }
 
-  let (markdown, pdf_metadata) = extract_pdf_path(meta, &temp.path, max_pages, mode).await?;
+  let (markdown, pdf_metadata, source_text) =
+    extract_pdf_path(meta, &temp.path, max_pages, mode).await?;
   let raw_base64 = if meta.options.has_format("rawBase64") {
     let bytes = tokio::fs::read(&temp.path)
       .await
@@ -198,11 +199,10 @@ async fn extract_downloaded_pdf(
   Ok(EngineScrapeResult {
     raw_base64,
     url: temp.url.clone(),
-    html: match markdown.as_deref() {
-      Some(markdown_text) if meta.options.has_format("html") => {
-        crate::md_html::markdown_to_html(markdown_text)
-      }
-      _ => String::new(),
+    html: if meta.options.has_format("html") {
+      pdf_html(markdown.as_deref(), source_text)
+    } else {
+      String::new()
     },
     markdown,
     status_code: temp.status_code,
@@ -221,7 +221,7 @@ pub(crate) async fn extract_pdf_path(
   path: &str,
   max_pages: Option<u32>,
   mode: PdfMode,
-) -> Result<(Option<String>, PdfMetadataSummary), ScrapeFailure> {
+) -> Result<(Option<String>, PdfMetadataSummary, bool), ScrapeFailure> {
   let mut total_page_count: Option<i32> = None;
   let mut effective_page_count = 0;
   let mut title: Option<String> = None;
@@ -272,6 +272,7 @@ pub(crate) async fn extract_pdf_path(
   // The native extraction runs on the bounded blocking
   // pool so a large PDF cannot stall the async runtime.
   let mut markdown: Option<String> = None;
+  let mut extracted_source_text = false;
   let mut pages_needing_ocr = Vec::new();
   let source_text = meta.pdf_source_text;
   let process_path = path.to_string();
@@ -284,18 +285,22 @@ pub(crate) async fn extract_pdf_path(
   match tokio::task::spawn_blocking(move || {
     let _permit = permit;
     let mut result = firecrawl_core::parsers::pdf::process_pdf_file(&process_path, max_pages)?;
-    if source_text
-      && result.pdf_type == "TextBased"
-      && result.pages_needing_ocr.is_empty()
-      && let Some(text) = source_order_text(&process_path, max_pages)
-    {
+    let text =
+      if source_text && result.pdf_type == "TextBased" && result.pages_needing_ocr.is_empty() {
+        source_order_text(&process_path, max_pages)
+      } else {
+        None
+      };
+    let extracted = text.is_some();
+    if let Some(text) = text {
       result.markdown = Some(text);
     }
-    Ok::<_, String>(result)
+    Ok::<_, String>((result, extracted))
   })
   .await
   {
-    Ok(Ok(processed)) => {
+    Ok(Ok((processed, extracted))) => {
+      extracted_source_text = extracted;
       effective_page_count = reconcile_page_count(effective_page_count, Some(processed.page_count));
       if total_page_count.is_none() {
         total_page_count = Some(processed.page_count);
@@ -370,7 +375,16 @@ pub(crate) async fn extract_pdf_path(
       total_pages: total_page_count,
       title,
     },
+    extracted_source_text,
   ))
+}
+
+pub(crate) fn pdf_html(markdown: Option<&str>, source_text: bool) -> String {
+  match markdown {
+    Some(text) if source_text => crate::md_html::escape_html(text),
+    Some(text) => crate::md_html::markdown_to_html(text),
+    None => String::new(),
+  }
 }
 
 /// Match the default upstream pdf-parse text renderer. Emit runs in
@@ -379,7 +393,33 @@ pub(crate) async fn extract_pdf_path(
 fn source_order_text(path: &str, max_pages: Option<u32>) -> Option<String> {
   let n = max_pages.filter(|n| *n > 0).unwrap_or(1000).min(1000);
   let pages = (1..=n).collect();
-  let items = pdf_inspector::extract_text_with_positions_pages(path, Some(&pages)).ok()?;
+  let mut items = pdf_inspector::extract_text_with_positions_pages(path, Some(&pages)).ok()?;
+  // The position reader arranges runs by geometry. Use decoded page content
+  // to restore stream order when it accounts for every positioned run.
+  const STREAM_LIMIT: usize = 16 * 1024 * 1024;
+  if let Ok(pdf) = lopdf::Document::load_with_options(
+    path,
+    lopdf::LoadOptions::with_max_decompressed_size(STREAM_LIMIT),
+  ) {
+    for page in items.chunk_by_mut(|left, right| left.page == right.page) {
+      if page.len() <= 1 || page.len() > 8192 {
+        continue;
+      }
+      let Some(first) = page.first() else { continue };
+      let Ok(text) = pdf.extract_text_with_limit(&[first.page], STREAM_LIMIT) else {
+        continue;
+      };
+      if let Some(order) = stream_order(page, &text) {
+        let reordered: Vec<_> = order
+          .into_iter()
+          .filter_map(|index| page.get(index).cloned())
+          .collect();
+        if reordered.len() == page.len() {
+          page.clone_from_slice(&reordered);
+        }
+      }
+    }
+  }
   let mut output = String::new();
   let mut previous = None;
   for item in items {
@@ -391,21 +431,62 @@ fn source_order_text(path: &str, max_pages: Option<u32>) -> Option<String> {
       output.push('\n');
     }
     previous = Some(position);
-    for ch in item.text.chars() {
-      match ch {
-        '&' => output.push_str("&amp;"),
-        '<' => output.push_str("&lt;"),
-        '>' => output.push_str("&gt;"),
-        '"' => output.push_str("&quot;"),
-        '\'' => output.push_str("&#39;"),
-        _ => output.push(ch),
-      }
-    }
+    output.push_str(&item.text);
     if output.len() > 16 * 1024 * 1024 {
       return None;
     }
   }
   (!output.trim().is_empty()).then_some(output)
+}
+
+/// Match the content stream against the complete set of runs. If the two
+/// decoders disagree on glyphs or run boundaries, retain the position reader's
+/// output. Matching only whitespace away preserves the rendered run text.
+fn stream_order(items: &[pdf_inspector::TextItem], source: &str) -> Option<Vec<usize>> {
+  use std::collections::{HashMap, VecDeque};
+
+  let compact = |text: &str| {
+    text
+      .chars()
+      .filter(|ch| !ch.is_whitespace())
+      .collect::<String>()
+  };
+  let source = compact(source);
+  if source.len() > 256 * 1024 {
+    return None;
+  }
+  let mut index: HashMap<String, VecDeque<usize>> = HashMap::new();
+  let mut length = 0usize;
+  for (position, item) in items.iter().enumerate() {
+    let text = compact(&item.text);
+    if text.is_empty() {
+      return None;
+    }
+    length = length.checked_add(text.len())?;
+    if length > source.len() {
+      return None;
+    }
+    index.entry(text).or_default().push_back(position);
+  }
+  if length != source.len() {
+    return None;
+  }
+  let mut patterns: Vec<_> = index.into_iter().collect();
+  patterns.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+  let matcher = aho_corasick::AhoCorasick::builder()
+    .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+    .build(patterns.iter().map(|(text, _)| text))
+    .ok()?;
+  let mut results = Vec::with_capacity(items.len());
+  let mut offset = 0;
+  for hit in matcher.find_iter(&source) {
+    if hit.start() != offset {
+      return None;
+    }
+    offset = hit.end();
+    results.push(patterns.get_mut(hit.pattern().as_usize())?.1.pop_front()?);
+  }
+  (offset == source.len() && results.len() == items.len()).then_some(results)
 }
 
 fn has_text(markdown: &Option<String>) -> bool {
@@ -615,11 +696,22 @@ mod tests {
     );
     let tables = run("parse-tables.pdf", None);
     assert!(
-      tables.contains("North120135") && tables.contains("Pears17"),
+      tables.contains("Region\nSales")
+        && tables.contains("North120135")
+        && tables.contains("Pears17"),
       "{tables}"
     );
     let first = run("parse-multipage.pdf", Some(1));
     assert!(!first.is_empty() && run("parse-multipage.pdf", Some(2)).len() > first.len());
+  }
+
+  #[test]
+  fn source_pdf_escapes_only_the_html_output() {
+    let body = "<A> \"B\" 'C' &amp;";
+    assert_eq!(
+      pdf_html(Some(body), true),
+      "&lt;A&gt; &quot;B&quot; &#39;C&#39; &amp;amp;"
+    );
   }
 
   #[test]

@@ -16,6 +16,12 @@ pub enum QueueError {
   #[error("redis error: {0}")]
   Redis(#[from] redis::RedisError),
 
+  /// A deployment requested NuQ on FoundationDB.
+  #[error(
+    "FoundationDB queue runtime is unavailable in this build; cannot start Redis workers for the requested FoundationDB deployment"
+  )]
+  FoundationDbUnavailable,
+
   /// A BullMQ queue operation failed.
   #[error("bullmq error: {0}")]
   BullMq(#[from] bullmq::Error),

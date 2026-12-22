@@ -49,7 +49,7 @@ pub(crate) struct SearxngOptions {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SearchKind {
+pub enum SearchKind {
   #[default]
   Web,
   Images,
