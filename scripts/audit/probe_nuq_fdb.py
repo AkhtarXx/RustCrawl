@@ -25,10 +25,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", default="rustcrawl-nuq-diagnostics:local")
     args = parser.parse_args()
-    database = docker("run", "--rm", "-d", "--platform", "linux/amd64", FDB).stdout.strip()
+    database = docker(
+        "run", "--rm", "-d", "--platform", "linux/amd64", "--network", "none",
+        "--entrypoint", "/bin/sh", FDB, "-ec",
+        "printf 'disposable:test@127.0.0.1:4500\\n' >/var/fdb/fdb.cluster; "
+        "exec fdbserver --cluster-file /var/fdb/fdb.cluster --listen-address "
+        "127.0.0.1:4500 --public-address 127.0.0.1:4500 "
+        "--datadir /var/fdb/data --logdir /var/fdb/logs",
+    ).stdout.strip()
     try:
-        for _ in range(30):
-            cfg = docker("exec", database, "fdbcli", "--timeout", "2", "--exec", "status json", check=False)
+        for _ in range(6):
+            config = docker("exec", database, "fdbcli", "--timeout", "8", "--exec",
+                            "configure new single memory", check=False)
+            if config.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("failed to configure disposable FoundationDB")
+        for _ in range(6):
+            cfg = docker("exec", database, "fdbcli", "--timeout", "8", "--exec", "status json", check=False)
             if cfg.returncode == 0:
                 status = json.loads(cfg.stdout)
                 if status.get("client", {}).get("database_status", {}).get("available"):

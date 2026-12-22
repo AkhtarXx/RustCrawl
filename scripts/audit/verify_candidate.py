@@ -1,4 +1,5 @@
-"""Recompute the paired 57438ce candidate checks from the published reports."""
+"""Recompute paired release candidate checks from the published reports."""
+import argparse
 import json
 from pathlib import Path
 
@@ -7,13 +8,21 @@ from verify_release import compare, extraction, require
 
 FILES = Path(__file__).resolve().parents[2] / "docs" / "benchmarks"
 
-def read(name):
-    return json.loads((FILES / f"cloudflare-57438ce-{name}.json").read_text(encoding="utf8"))
+RUNTIMES = {
+    "57438ce": "57438ce8a87e2ded8c92a9ce541a2277a98bb00e",
+    "ebb46a3": "ebb46a37e9b3a1ef07915983646834fe42727251",
+}
+
+def read(runtime, name):
+    return json.loads((FILES / f"cloudflare-{runtime}-{name}.json").read_text(encoding="utf8"))
 
 def main():
-    parity, burst, wcxb = (read(name) for name in ("release", "burst", "wcxb"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runtime", choices=RUNTIMES, nargs="?", default="57438ce")
+    runtime = parser.parse_args().runtime
+    parity, burst, wcxb = (read(runtime, name) for name in ("release", "burst", "wcxb"))
     for report in (parity, burst, wcxb):
-        require(report["runtime"] == "57438ce8a87e2ded8c92a9ce541a2277a98bb00e", "runtime SHA")
+        require(report["runtime"] == RUNTIMES[runtime], "runtime SHA")
         require(report["firecrawl_api_image"].endswith(
             "sha256:2c4391853529d581af5f961d492353c755ba5b1d78b3aa994480cbb42c595f4f"
         ), "reference digest")

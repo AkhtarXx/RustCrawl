@@ -12,8 +12,8 @@ The [38-commit review](UPSTREAM-REVIEW.md) explains the changes since the previo
 | --- | ---: |
 | Rust reimplementation | 90 |
 | Replacement with a corresponding runtime role | 56 |
-| Partial implementation | 73 |
-| Identified gap | 7 |
+| Partial implementation | 74 |
+| Identified gap | 6 |
 | **In-scope total** | **226** |
 
 A replacement can change observable behavior. For example, BullMQ on Redis replaces the NuQ backend. File coverage measures the presence of implementations. [Benchmarks and fault tests](BENCHMARKS.md) supply separate evidence about behavior.
@@ -28,14 +28,14 @@ The latest review revisited the 14 missing and 71 partial files recorded for `01
 | --- | --- | ---: | --- |
 | Gap | Reimplemented | 1 | Optional agent field and highlights parsers. Metadata alone never changes access or billing. |
 | Gap | Replacement | 2 | Queue registration with an authenticated JSON view, plus Tokio and process metrics. |
-| Gap | Partial | 4 | Scrape lifecycle callbacks, search planning, optional NuQ keyspace and external slot operations. |
+| Gap | Partial | 5 | Scrape lifecycle callbacks, search planning, optional NuQ keyspace and external slot operations, and the native FoundationDB diagnostic client. |
 | Partial | Reimplemented | 2 | File-type handoff flags and UUID owner normalization. |
-| Gap | Gap | 7 | FoundationDB client, groups, queue, operations, sweeper, registration and worker. |
+| Gap | Gap | 6 | FoundationDB groups, queue, operations, sweeper, registration and worker. |
 | Partial | Partial | 69 | See the [file ledger](upstream-file-ledger.csv) for each remaining difference. |
 
 ### NuQ and FoundationDB
 
-The `nuq-wire` feature enables [key and record helpers](../crates/firecrawl-queue/src/nuq_wire.rs) and [external slot transactions](../crates/firecrawl-queue/src/nuq_slots.rs). The [63 reference vectors](../crates/firecrawl-queue/tests/nuq-key-vectors.json) were generated with Firecrawl's own `NuqFdbKeyspace` class at the pinned revision and its `fdb-tuple@1.0.0` dependency. They cover keys and range boundaries, embedded zero bytes, Unicode IDs, negative priority and large timestamps. Slot tests use a transaction double and include renewal between an expiry scan and release. A native database adapter, conflict retries, live promotion and worker integration remain open. Keep the deployed queues separate. Redis remains the only supported RustCrawl worker backend.
+The `nuq-wire` feature enables [key and record helpers](../crates/firecrawl-queue/src/nuq_wire.rs) and [external slot transactions](../crates/firecrawl-queue/src/nuq_slots.rs). The [63 reference vectors](../crates/firecrawl-queue/tests/nuq-key-vectors.json) were generated with Firecrawl's own `NuqFdbKeyspace` class at the pinned revision and its `fdb-tuple@1.0.0` dependency. They cover keys and range boundaries, embedded zero bytes, Unicode IDs, negative priority and large timestamps. Slot tests use a transaction double and include renewal between an expiry scan and release. The [native diagnostic client](CONFIGURATION.md#foundationdb-diagnostics) verifies bounded reads. Transactional writes, conflict retries, live promotion and worker integration remain open. Keep the deployed queues separate. Redis remains the only supported RustCrawl worker backend.
 
 ```sh
 cargo test --locked -p firecrawl-queue --features nuq-wire
@@ -59,8 +59,8 @@ cargo test --locked -p firecrawl-queue --features nuq-wire
 | --- | ---: |
 | Reimplemented | 93 |
 | Replaced | 90 |
-| Partial | 73 |
-| Gap | 7 |
+| Partial | 74 |
+| Gap | 6 |
 | Rust retained | 12 |
 | Rust adapted | 3 |
 | Parallel Rust | 9 |

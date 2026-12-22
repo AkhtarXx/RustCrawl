@@ -1,6 +1,6 @@
 # Remaining Firecrawl port work and verification
 
-Baseline RustCrawl revision f7434ae. Source inventory pinned to Firecrawl 2d4c814. Of 226 in-scope server files, 90 have Rust implementations, 56 have replacements, 73 are partial and 7 are missing. This document covers every open path. Each proposed check is an acceptance test to run when implementing that row. The existing measurements apply to runtime 1e12d9c. [Inventory](PORTING.md) · [Published measurements](VERIFICATION-1E12D9C.md)
+Baseline RustCrawl revision f7434ae. Source inventory pinned to Firecrawl 2d4c814. Of 226 in-scope server files, 90 have Rust implementations, 56 have replacements, 74 are partial and 6 are missing. This document covers every open path. Each proposed check is an acceptance test to run when implementing that row. The existing measurements apply to runtime 1e12d9c. [Inventory](PORTING.md) · [Published measurements](VERIFICATION-1E12D9C.md)
 
 ## Implementation order
 
@@ -14,19 +14,18 @@ Baseline RustCrawl revision f7434ae. Source inventory pinned to Firecrawl 2d4c81
 
 Each row identifies the upstream file, existing Rust implementation where available, reason the row is open, proposed change and test. A shared Rust module can satisfy several rows. Follow the pinned upstream link to enumerate its exports and call sites before marking any row complete.
 
-## Seven missing files
+## Six missing files
 
 | Upstream path | Rust counterpart | Current difference | Implementation work | Paired acceptance test |
 |---|---|---|---|---|
 | [services/worker/nuq-fdb-worker.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb-worker.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Connect the FDB worker to job claiming and completion | Two workers, terminate the lease holder, recover and observe one terminal outcome |
-| [services/worker/nuq-fdb/client.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/client.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Implement native FDB client setup, bounded operations and readiness | Start with valid cluster, interrupt connectivity, restore and check readiness |
 | [services/worker/nuq-fdb/groups.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/groups.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Implement creation, membership, counters and terminal groups | Concurrent child completion, cancellation and group expiry |
 | [services/worker/nuq-fdb/index.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/index.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Wire queue instances, health, metrics and sweeper startup | Select FDB backend and drive scrape and crawl completion through normal entry points |
 | [services/worker/nuq-fdb/ops.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/ops.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Port transactional admission, promotion and slot accounting | Concurrent owner, key and crawl gates, lower a limit and retry a conflicted transaction |
 | [services/worker/nuq-fdb/queue.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/queue.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Implement typed enqueue, claim, renew, complete and fail operations | Cross-language producer/consumer both directions, stale lease and duplicate completion |
 | [services/worker/nuq-fdb/sweeper.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/sweeper.ts) | Missing | FoundationDB queue, leases and reconciliation are unavailable in Rust. | Port scheduled scans, expiry, lease recovery and task draining | Kill worker mid-job, restart sweeper, check pending promotion and stable counters |
 
-## Seventy-three partial files
+## Seventy-four partial files
 
 | Upstream path | Rust counterpart | Current difference | Implementation work | Paired acceptance test |
 |---|---|---|---|---|
@@ -100,6 +99,7 @@ Each row identifies the upstream file, existing Rust implementation where availa
 | [service/search-providers.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/service/search-providers.ts) | [server/src/routes.rs](../crates/firecrawl-server/src/routes.rs)<br>[server/src/state.rs](../crates/firecrawl-server/src/state.rs)<br>[scrape/src/meta.rs](../crates/firecrawl-scrape/src/meta.rs) | Rust wires services statically. Upstream extension registries lack a general equivalent. | Register custom search providers by source | Query supported and unsupported sources with two installed providers |
 | [service/service.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/service/service.ts) | [server/src/routes.rs](../crates/firecrawl-server/src/routes.rs)<br>[server/src/state.rs](../crates/firecrawl-server/src/state.rs)<br>[scrape/src/meta.rs](../crates/firecrawl-scrape/src/meta.rs) | Rust wires services statically. Upstream extension registries lack a general equivalent. | Implement service installation and lookup lifecycle | Lookup before startup, after registration and during shutdown |
 | [service/workers.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/service/workers.ts) | [server/src/routes.rs](../crates/firecrawl-server/src/routes.rs)<br>[server/src/state.rs](../crates/firecrawl-server/src/state.rs)<br>[scrape/src/meta.rs](../crates/firecrawl-scrape/src/meta.rs) | Rust wires services statically. Upstream extension registries lack a general equivalent. | Register worker roles and lifecycle callbacks | Run enabled and disabled roles and drain during an active job |
+| [services/worker/nuq-fdb/client.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/client.ts) | [database.rs](../crates/firecrawl-nuq-fdb/src/database.rs) | Native Linux client opens an FDB cluster and reads bounded snapshots. Queue transactions, retry policy and worker readiness integration remain open. | Implement native FDB client setup, bounded operations and readiness | Start with valid cluster, interrupt connectivity, restore and check readiness |
 | [services/worker/nuq-fdb/keyspace.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/keyspace.ts) | [queue/src/nuq_wire.rs](../crates/firecrawl-queue/src/nuq_wire.rs) | Optional NuQ wire helpers. All 63 keys and ranges tested against upstream Node tuples. Record decoding uses integer scheduling fields. No live database backend. | Complete record decoding and connect keys to live transactions | Cross-read upstream-written records and ranges in a disposable database |
 | [services/worker/nuq-fdb/slots.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-fdb/slots.ts) | [queue/src/nuq_slots.rs](../crates/firecrawl-queue/src/nuq_slots.rs) | External slot admission, renewal, expiry and release transaction logic. Live FoundationDB and pending job promotion require a database adapter. | Connect external-slot transactions to the live adapter and promotion | Concurrent acquire, renew during sweep and release with a pending job |
 | [services/worker/nuq-reconciler-worker.ts](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/services/worker/nuq-reconciler-worker.ts) | [worker/src/crawl_logic.rs](../crates/firecrawl-worker/src/crawl_logic.rs)<br>[queue/src/crawl_store.rs](../crates/firecrawl-queue/src/crawl_store.rs) | The completion sweeper repairs missing markers using completed BullMQ documents; NuQ-specific database and broker repair contracts differ. | Reconcile queue and crawl state across process failure | Interrupt completion writes, restart reconciler twice and verify idempotent repair |
@@ -120,6 +120,12 @@ The file inventory and historical measurements retain their original pins. Subse
 - The API and worker reject FoundationDB configuration before opening BullMQ. This prevents an upstream FDB deployment from starting on an unintended Redis queue. A live FoundationDB client and NuQ worker remain required for the backend claim.
 
 The [22 December candidate report](VERIFICATION-57438CE.md) records the subsequent 65/74 default and 72/74 source-PDF replay, and verified 100,000 pending requests per stack on the pinned candidate binaries. The grouped PDF header passed in the source-PDF profile. The historical comparisons below retain the original scores.
+
+## Native database and hosted upload follow-up
+
+The Linux diagnostic executable verified five live observations against isolated FoundationDB 7.3.69. These cover read version, missing job, incomplete job, completed snapshot and an unreachable coordinator. Client startup and bounded reads move the client file to partial. Runtime queue selection, enqueue, claim, renewal, group completion, promotion and sweeper are still open. [Diagnostic probe](../scripts/audit/probe_nuq_fdb.py)
+
+The external upload route integration passed with real Redis and a fixture storage driver. It checks staged target fields, extraction through the parse route, deletion after reading, replay after deletion and error handling when preparing an object fails. Hosted storage signing and real-provider compatibility still require provider-specific tests.
 
 ## API replay and intentional differences
 

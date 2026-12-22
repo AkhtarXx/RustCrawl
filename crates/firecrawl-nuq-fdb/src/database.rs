@@ -53,8 +53,8 @@ impl Client {
     }
     let database = Database::new(cluster_file)?;
     database.set_option(DatabaseOption::TransactionTimeout(
-      i64::try_from(deadline.as_millis())
-        .unwrap_or(i64::MAX)
+      i32::try_from(deadline.as_millis())
+        .unwrap_or(i32::MAX)
         .max(1),
     ))?;
     Ok(Self { database, deadline })

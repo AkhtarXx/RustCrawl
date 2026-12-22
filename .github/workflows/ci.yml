@@ -37,6 +37,10 @@ jobs:
       - run: cargo test --workspace --locked
       - name: NuQ wire compatibility
         run: cargo test -p firecrawl-queue --features nuq-wire --locked
+      - name: External staged uploads
+        env:
+          PARSE_UPLOAD_REF_SECRET: ci-staged-upload-fixture-only
+        run: cargo test --locked -p firecrawl-server --test hosted_upload -- --ignored
       - name: Redis integration tests
         run: cargo test -p firecrawl-queue --features integration --locked integration
       - name: Shared worker concurrency leases

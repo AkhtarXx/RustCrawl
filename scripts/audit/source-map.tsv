@@ -96,6 +96,7 @@ apps/api/src/services/queue-jobs.ts;apps/api/src/services/queue-service.ts;apps/
 apps/api/src/services/webhook/*.ts	reimplemented	worker:webhook.rs	Native webhook configuration, filtering and delivery.
 apps/api/src/services/worker/nuq-fdb/keyspace.ts	partial	queue:nuq_wire.rs	Optional NuQ wire helpers. All 63 keys and ranges tested against upstream Node tuples. Record decoding uses integer scheduling fields. No live database backend.
 apps/api/src/services/worker/nuq-fdb/slots.ts	partial	queue:nuq_slots.rs	External slot admission, renewal, expiry and release transaction logic. Live FoundationDB and pending job promotion require a database adapter.
+apps/api/src/services/worker/nuq-fdb/client.ts	partial	crates/firecrawl-nuq-fdb/src/database.rs;crates/firecrawl-nuq-fdb/src/main.rs	Native Linux client opens an FDB cluster and reads bounded snapshots. Queue transactions, retry policy and worker readiness integration remain open.
 apps/api/src/services/worker/nuq-fdb/*;apps/api/src/services/worker/nuq-fdb-worker.ts	gap		FoundationDB queue, leases and reconciliation are unavailable in Rust.
 apps/api/src/services/worker/nuq*.ts	replaced	queue:queue.rs;worker:lib.rs	The Redis implementation replaces NuQ. Upstream job and worker contracts do not carry across.
 apps/api/Dockerfile;apps/playwright-service-ts/Dockerfile	replaced	Dockerfile;docker-compose.yaml	Rust and Chromium are built through Cargo and separate runtime stages.
