@@ -17,6 +17,23 @@ pub struct InternalOptions {
   pub priority: Option<u32>,
   /// Restrict the waterfall to these engines.
   pub force_engine: Vec<Engine>,
+  /// Additional forced engine names, including contributed engines. Combined
+  /// with `force_engine` when non-empty (self-host extension for the
+  /// string-keyed `forceEngine` of the original).
+  pub extra_force_engines: Vec<String>,
+  /// Request context profile (`profile` option in the original): engines that
+  /// cannot use an authenticated profile are excluded from selection.
+  pub profile: Option<String>,
+  /// `maxAge`: `None` (unset) allows cache engines; `Some(0)` asks for a
+  /// fresh scrape and excludes cache engines.
+  pub max_age: Option<u64>,
+  /// `minAge`: requesting cached-only data for rawBase64/network fails with
+  /// `NoCachedDataError` when set.
+  pub min_age: Option<u64>,
+  /// `lockdown`: serve only cache-backed engines; never touch the network.
+  pub lockdown: bool,
+  /// `agentIndexOnly`: serve only from cache-backed engines.
+  pub agent_index_only: bool,
   /// Anti-bot solver flag (beta).
   pub atsv: bool,
   /// Whether this scrape originated from the parse endpoint.
@@ -35,6 +52,9 @@ pub struct InternalOptions {
   pub v1_original_format: Option<V1OriginalFormat>,
   /// Attributes LLM calls to the feature that asked for the scrape.
   pub llm_function_id: Option<String>,
+  /// Per-request JSON grounding override. `None` reads the
+  /// `JSON_GROUNDING_*` environment variables (the upstream process config).
+  pub json_grounding: Option<crate::json_grounding::JsonGroundingConfig>,
   /// `uploadedFile`: the bytes a `/v2/parse` upload carried in-memory, from
   /// the `uploadedFile` field of `InternalOptions` in `scrapeURL/index.ts`.
   /// When set, the scrape runs the uploaded-file pipeline instead of the

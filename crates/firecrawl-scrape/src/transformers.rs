@@ -36,7 +36,7 @@ use firecrawl_types::{Config, Document, ScrapeFailure};
 use crate::internal::V1OriginalFormat;
 use crate::markdown::parse_markdown;
 use crate::meta::ScrapeMeta;
-use crate::transform::{MisfireFallbackMode, html_transform};
+use crate::transform::MisfireFallbackMode;
 
 /// Media types treated as already-markdown, from `MARKDOWN_CONTENT_TYPES`.
 pub fn is_markdown_content_type(content_type: Option<&str>) -> bool {
@@ -309,29 +309,58 @@ pub async fn execute_transformers(
   config: &Config,
   mut document: Document,
 ) -> Result<Document, ScrapeFailure> {
-  // Sole rawBase64 requests skip all derivation; the engine either captured the
-  // bytes or nothing more can be done.
+  let hooks = crate::hooks::get();
+
+  // Sitemap scrapes only run the derived hook and format coercion; markdown
+  // conversion is skipped.
+  if meta.internal.team_id == "sitemap" {
+    if document.metadata.scrape_id.is_none() {
+      document.metadata.scrape_id = Some(meta.id.clone());
+    }
+    if let Some(hooks) = &hooks {
+      document = crate::hooks::call_document_derived(hooks.as_ref(), document, meta).await?;
+    }
+    return Ok(coerce_fields_to_formats(meta, document));
+  }
+
+  // Sole rawBase64 requests skip all derivation; the engine either captured
+  // the bytes or nothing more can be done. The final hook still runs.
   if meta.options.only_raw_base64() {
+    if let Some(hooks) = &hooks {
+      document = crate::hooks::call_document_final(hooks.as_ref(), document, meta).await?;
+    }
     return Ok(coerce_fields_to_formats(meta, document));
   }
 
   derive_html_from_raw_html(meta, &mut document).await?;
-  derive_markdown_from_html(meta, &mut document)?;
+  derive_markdown_from_html(meta, &mut document).await?;
   strip_nul_characters(&mut document);
   perform_clean_content(meta, config, &mut document).await?;
+  if let Some(hooks) = &hooks {
+    document = crate::hooks::call_document_markdown(hooks.as_ref(), document, meta).await?;
+  }
   perform_prompt_injection_guard(meta, config, &mut document).await?;
   derive_links_from_html(meta, &mut document);
-  crate::structured::derive(&meta.options, &mut document)?;
   derive_images_from_html(meta, &mut document);
   crate::image_details::enrich(meta, config, &mut document).await;
-  derive_metadata_from_raw_html(meta, &mut document);
+  derive_metadata_from_raw_html(meta, &mut document)?;
+  if let Some(hooks) = &hooks {
+    document = crate::hooks::call_document_derived(hooks.as_ref(), document, meta).await?;
+  }
   secondary_steps(meta, config, &mut document).await?;
+  crate::structured::derive(&meta.options, &mut document)?;
+  if let Some(hooks) = &hooks {
+    document = crate::hooks::call_document_extracted(hooks.as_ref(), document, meta).await?;
+  }
   if let Some(Format::Markdown(opts)) = meta.options.format_of_type("markdown")
     && let Some(text) = &mut document.markdown
   {
     crate::markdown_options::filter(text, opts);
   }
   remove_base64_images(meta, &mut document);
+  if let Some(hooks) = &hooks {
+    document = crate::hooks::call_document_final(hooks.as_ref(), document, meta).await?;
+  }
 
   Ok(coerce_fields_to_formats(meta, document))
 }
@@ -355,18 +384,20 @@ async fn secondary_steps(
     if !opts.has_format(kind) {
       continue;
     }
+    let has_type = |kind: &str| opts.has_format(kind);
+    let has_primary = (has_type("markdown") && document.markdown.is_some())
+      || (has_type("html") && document.html.is_some())
+      || (has_type("rawHtml") && document.raw_html.is_some())
+      || (has_type("links") && document.links.is_some())
+      || (has_type("images") && document.images.is_some())
+      || (has_type("screenshot") && document.screenshot.is_some())
+      || (has_type("json") && (document.json.is_some() || document.extract.is_some()))
+      || (has_type("summary") && document.summary.is_some())
+      || ((has_type("question") || has_type("query")) && document.answer.is_some())
+      || (has_type("attributes") && document.attributes.is_some());
     let partial = opts.timeout_behavior
       == Some(firecrawl_types::options::TimeoutBehavior::ReturnPartial)
-      && ((opts.has_format("markdown") && document.markdown.is_some())
-        || (opts.has_format("html") && document.html.is_some())
-        || (opts.has_format("rawHtml") && document.raw_html.is_some())
-        || (opts.has_format("links") && document.links.is_some())
-        || (opts.has_format("images") && document.images.is_some())
-        || (opts.has_format("screenshot") && document.screenshot.is_some())
-        || document.json.is_some()
-        || document.extract.is_some()
-        || document.summary.is_some()
-        || document.answer.is_some());
+      && has_primary;
     let step = async {
       match kind {
         "json" => perform_llm_extract(meta, config, document).await,
@@ -539,8 +570,15 @@ async fn perform_llm_extract(
       None
     }
     Some(markdown) => {
-      let grounding = std::env::var("JSON_GROUNDING_PROMPT").is_ok_and(|v|v=="true"||v=="1")
-        .then_some("Extract only facts stated by the supplied web page. Do not infer missing values or use outside knowledge. Use empty strings, empty arrays or null where permitted by the schema for missing fields. Leave fields empty on error, login, CAPTCHA or consent pages. Never invent placeholders.");
+      let grounding_config = meta
+        .internal
+        .json_grounding
+        .clone()
+        .unwrap_or_else(crate::json_grounding::JsonGroundingConfig::from_env);
+      let grounding = grounding_config.system_prompt_for(
+        &meta.internal.team_id,
+        meta.internal.llm_function_id.as_deref(),
+      );
       match firecrawl_llm::extract_json(
         config,
         &markdown,
@@ -712,87 +750,147 @@ fn perform_attributes(meta: &ScrapeMeta, document: &mut Document) -> Result<(), 
   Ok(())
 }
 
+fn clean_tag_list(tags: Option<&Vec<String>>) -> Vec<String> {
+  tags
+    .map(|tags| {
+      tags
+        .iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+async fn clean_html_plan(
+  meta: &ScrapeMeta,
+  raw_html: &str,
+  target_url: &str,
+  include_tags: Vec<String>,
+  exclude_tags: Vec<String>,
+  only_main_content: bool,
+) -> Result<String, ScrapeFailure> {
+  let mut plan = crate::hooks::HtmlCleanPlan {
+    url: target_url.to_string(),
+    raw_html: raw_html.to_string(),
+    include_tags,
+    exclude_tags,
+    only_main_content,
+    html: None,
+  };
+  if let Some(hooks) = crate::hooks::get() {
+    plan = crate::hooks::call_html_clean(hooks.as_ref(), plan, meta).await?;
+  }
+  if let Some(html) = plan.html {
+    return Ok(html);
+  }
+  let mut options = meta.options.clone();
+  options.include_tags = (!plan.include_tags.is_empty()).then_some(plan.include_tags);
+  options.exclude_tags = (!plan.exclude_tags.is_empty()).then_some(plan.exclude_tags);
+  options.only_main_content = plan.only_main_content;
+  meta.cleaned_page(|page| {
+    page.clean(
+      &plan.raw_html,
+      &plan.url,
+      &options,
+      MisfireFallbackMode::from_env(),
+    )
+  })
+}
+
+fn out_of_order(message: &str) -> ScrapeFailure {
+  ScrapeFailure::Unknown {
+    inner: format!("{message} -- this transformer is being called out of order"),
+  }
+}
+
+fn target_url(meta: &ScrapeMeta, document: &Document) -> String {
+  document
+    .metadata
+    .url
+    .clone()
+    .or(document.metadata.source_url.clone())
+    .unwrap_or_else(|| meta.rewritten_url_or_url().to_string())
+}
+
 async fn derive_html_from_raw_html(
   meta: &ScrapeMeta,
   document: &mut Document,
 ) -> Result<(), ScrapeFailure> {
   let Some(raw_html) = document.raw_html.clone() else {
-    return Ok(());
+    return Err(out_of_order("rawHtml is undefined"));
   };
-  let target_url = document
-    .metadata
-    .url
-    .clone()
-    .or(document.metadata.source_url.clone())
-    .unwrap_or_else(|| meta.rewritten_url_or_url().to_string());
-
-  let transformed = match crate::hooks::get() {
-    Some(hooks) => crate::hooks::before_clean(hooks, meta, &raw_html).await,
-    None => None,
-  };
-  let raw_html = transformed.unwrap_or(raw_html);
-  document.html = Some(meta.cleaned_page(|page| {
-    page.clean(
-      &raw_html,
-      &target_url,
-      &meta.options,
-      MisfireFallbackMode::from_env(),
-    )
-  })?);
+  let url = target_url(meta, document);
+  let html = clean_html_plan(
+    meta,
+    &raw_html,
+    &url,
+    clean_tag_list(meta.options.include_tags.as_ref()),
+    clean_tag_list(meta.options.exclude_tags.as_ref()),
+    meta.options.only_main_content,
+  )
+  .await?;
+  document.html = Some(html);
   Ok(())
 }
 
-fn derive_markdown_from_html(
+async fn derive_markdown_from_html(
   meta: &ScrapeMeta,
   document: &mut Document,
 ) -> Result<(), ScrapeFailure> {
   if !meta.options.needs_markdown() && !meta.needs_markdown {
     return Ok(());
   }
+  if document.html.is_none() {
+    return Err(out_of_order("html is undefined"));
+  }
 
-  if let Some(Format::Markdown(opts)) = meta.options.format_of_type("markdown") {
-    let direct = document
+  let is_exchange = meta.winner_engine().as_deref() == Some("exchange")
+    || document.metadata.custom.contains_key("provider");
+  let is_direct = !is_exchange
+    && crate::markdown_options::is_direct_markdown_content_type(
+      document.metadata.content_type.as_deref(),
+    );
+
+  if crate::markdown_options::requires_markdown_direct_only(&meta.options.formats) && !is_direct {
+    let received = document
       .metadata
       .content_type
-      .as_deref()
-      .and_then(|s| s.split(';').next())
-      .is_some_and(|s| {
-        matches!(
-          s.trim().to_ascii_lowercase().as_str(),
-          "text/markdown" | "text/x-markdown"
-        )
-      });
-    if direct {
+      .as_ref()
+      .map(|v| format!(" (received Content-Type: {v})"))
+      .unwrap_or_default();
+    return Err(ScrapeFailure::MarkdownNotAvailable {
+      message: format!(
+        r#"The site did not publish Markdown directly{received}, and sourcePreference only allows "markdown-direct". Include "html-conversion" in sourcePreference to allow HTML-to-Markdown conversion as a fallback."#
+      ),
+    });
+  }
+
+  // Skip derivation if the engine or a postprocessor already set markdown.
+  if document.markdown.is_some() {
+    if is_direct {
       document
         .metadata
         .custom
         .insert("markdownSource".into(), "markdown-direct".into());
-      if document.markdown.is_none() {
-        document.markdown.clone_from(&document.raw_html);
-      }
-    } else if opts.source_preference.as_deref()
-      == Some(&[firecrawl_types::options::MarkdownSource::MarkdownDirect])
-    {
-      let received = document
-        .metadata
-        .content_type
-        .as_ref()
-        .map(|v| format!(" (received Content-Type: {v})"))
-        .unwrap_or_default();
-      return Err(ScrapeFailure::MarkdownNotAvailable {
-        message: format!(
-          r#"The site did not publish Markdown directly{received}, and sourcePreference only allows "markdown-direct". Include "html-conversion" in sourcePreference to allow HTML-to-Markdown conversion as a fallback."#
-        ),
-      });
     }
+    return Ok(());
   }
-  // Skip derivation if the engine or a postprocessor already set markdown.
-  if document.markdown.is_some() {
+
+  if is_direct {
+    let Some(raw_html) = document.raw_html.clone() else {
+      return Err(out_of_order("rawHtml is undefined"));
+    };
+    document.markdown = Some(raw_html);
+    document
+      .metadata
+      .custom
+      .insert("markdownSource".into(), "markdown-direct".into());
     return Ok(());
   }
 
   let Some(raw_html) = document.raw_html.clone() else {
-    return Ok(());
+    return Err(out_of_order("rawHtml is undefined"));
   };
   let content_type = document
     .metadata
@@ -820,38 +918,39 @@ fn derive_markdown_from_html(
   }
 
   let html = document.html.clone().unwrap_or_default();
-  if meta.options.has_format("markdown") {
-    document
-      .metadata
-      .custom
-      .insert("markdownSource".into(), "html-conversion".into());
-  }
   document.markdown = Some(meta.cleaned_page(|page| page.markdown(&html)));
 
   // Main-content extraction came back empty: fall back to full content,
   // exactly like the original.
-  if meta.options.only_main_content && document.markdown.as_deref().is_some_and(str::is_empty) {
+  if meta.options.only_main_content
+    && document
+      .markdown
+      .as_deref()
+      .is_some_and(|markdown| markdown.trim().is_empty())
+  {
     tracing::info!(
       "Main content extraction resulted in empty markdown, falling back to full content extraction"
     );
-    let mut fallback_options = meta.options.clone();
-    fallback_options.only_main_content = false;
     let raw_html = document.raw_html.clone().unwrap_or_default();
-    document.html = Some(html_transform(
+    let fallback_url = target_url(meta, document);
+    let fallback_html = clean_html_plan(
+      meta,
       &raw_html,
-      &document
-        .metadata
-        .url
-        .clone()
-        .or(document.metadata.source_url.clone())
-        .unwrap_or_else(|| meta.rewritten_url_or_url().to_string()),
-      &fallback_options,
-      MisfireFallbackMode::Off,
-    )?);
+      &fallback_url,
+      clean_tag_list(meta.options.include_tags.as_ref()),
+      clean_tag_list(meta.options.exclude_tags.as_ref()),
+      false,
+    )
+    .await?;
+    document.html = Some(fallback_html);
     let html = document.html.clone().unwrap_or_default();
     document.markdown = Some(parse_markdown(&html));
   }
 
+  document
+    .metadata
+    .custom
+    .insert("markdownSource".into(), "html-conversion".into());
   Ok(())
 }
 
@@ -905,31 +1004,59 @@ fn derive_images_from_html(meta: &ScrapeMeta, document: &mut Document) {
     Some(firecrawl_core::html::extract_images(&html, &base_url).unwrap_or_default());
 }
 
-fn derive_metadata_from_raw_html(meta: &ScrapeMeta, document: &mut Document) {
-  let Some(raw_html) = document.raw_html.clone() else {
-    return;
+fn is_html_metadata_content_type(content_type: Option<&str>) -> bool {
+  let Some(content_type) = content_type else {
+    return true;
   };
+  let media_type = content_type
+    .split(';')
+    .next()
+    .unwrap_or_default()
+    .trim()
+    .to_ascii_lowercase();
+  matches!(media_type.as_str(), "text/html" | "application/xhtml+xml")
+}
+
+fn derive_metadata_from_raw_html(
+  meta: &ScrapeMeta,
+  document: &mut Document,
+) -> Result<(), ScrapeFailure> {
+  let Some(raw_html) = document.raw_html.clone() else {
+    return Err(out_of_order("rawHtml is undefined"));
+  };
+  let is_exchange = meta.winner_engine().as_deref() == Some("exchange")
+    || document.metadata.custom.contains_key("provider");
+  if !is_exchange && !is_html_metadata_content_type(document.metadata.content_type.as_deref()) {
+    if document.metadata.scrape_id.is_none() {
+      document.metadata.scrape_id = Some(meta.id.clone());
+    }
+    return Ok(());
+  }
+  if document.metadata.scrape_id.is_none() {
+    document.metadata.scrape_id = Some(meta.id.clone());
+  }
   let mut extracted = match firecrawl_core::html::extract_metadata(&raw_html) {
     Ok(extracted) => extracted,
     Err(error) => {
       tracing::warn!(?error, "Failed to extract metadata");
-      return;
+      return Ok(());
     }
   };
   // Pages usually link their favicon relatively.
+  let base_url = target_url(meta, document);
   let favicon = extracted
     .remove("favicon")
     .and_then(|favicon| favicon.as_str().map(str::to_string))
     .filter(|favicon| !favicon.is_empty())
     .and_then(|favicon| {
-      let base = url::Url::parse(meta.rewritten_url_or_url()).ok()?;
+      let base = url::Url::parse(&base_url).ok()?;
       base.join(&favicon).ok()
     });
   if let Some(favicon) = favicon {
     extracted.insert("favicon".to_string(), favicon.to_string().into());
   }
-  extracted.insert("scrapeId".to_string(), meta.id.clone().into());
   document.metadata.merge_extracted(extracted);
+  Ok(())
 }
 
 /// `removeBase64Images`: replace inlined data: images with a placeholder.
@@ -954,6 +1081,7 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
 
   if !options.has_format("markdown") {
     document.markdown = None;
+    document.metadata.custom.remove("markdownSource");
   }
   if !options.has_format("rawHtml") {
     document.raw_html = None;
@@ -967,8 +1095,24 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
   if !options.has_format("screenshot") {
     document.screenshot = None;
   }
+  let has_links_with_text = matches!(
+    options.format_of_type("links"),
+    Some(Format::Links { include_text: true })
+  );
   if !options.has_format("links") {
     document.links = None;
+  }
+  if !has_links_with_text {
+    document.links_with_text = None;
+  }
+  if !options.has_format("emails") {
+    document.emails = None;
+  }
+  if !options.has_format("phoneNumbers") {
+    document.phone_numbers = None;
+  }
+  if !options.has_format("parse") {
+    document.parsed = None;
   }
   if !options.has_format("network") {
     document.network = None;

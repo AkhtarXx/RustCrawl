@@ -18,6 +18,7 @@ mod browser_outputs;
 pub mod browser_service;
 mod document;
 mod download;
+pub mod engine_registry;
 pub mod fetch;
 pub mod formats;
 mod guard_proxy;
@@ -25,15 +26,18 @@ pub mod hooks;
 mod image;
 mod image_details;
 pub mod internal;
+pub mod json_grounding;
 pub mod markdown;
-mod markdown_options;
+pub mod markdown_options;
 mod md_html;
 pub mod meta;
+pub mod meta_context;
 pub mod mock;
 mod ocr;
 mod pdf;
 mod pdf_handoff;
 mod playwright;
+pub mod request_context;
 pub mod robots;
 pub mod structured;
 pub mod transform;
@@ -47,10 +51,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use firecrawl_types::document::CacheState;
 use firecrawl_types::{
   Config, Document, DocumentMetadata, ProxyUsed, ScrapeFailure, ScrapeOptions,
 };
-use meta::{Engine, FallbackEntry, FeatureFlag, engine_max_reasonable_time, select_fallback_list};
+use meta::{
+  Engine, FeatureFlag, ResolvedFallbackEntry, engine_max_reasonable_time, resolve_candidate_engines,
+};
 use tokio::task::JoinSet;
 
 use crate::download::file_size_limit_reason;
@@ -119,6 +126,9 @@ impl Default for EngineScrapeResult {
 struct WaterfallSuccess {
   unsupported_features: BTreeSet<FeatureFlag>,
   result: EngineScrapeResult,
+  winner_engine: String,
+  cache_info: Option<String>,
+  cache_engine_attempted: bool,
 }
 
 /// Retry accounting, ported from `ScrapeRetryTracker`.
@@ -194,17 +204,33 @@ impl RetryTracker {
   }
 }
 
-/// Dispatch to an engine implementation, then run the success-factor check
-/// on its result, like `scrapeURLLoopIter`. Playwright is included whenever
-/// the engine list contains it â€” `enabled_engines` already filtered out the
-/// unconfigured case (no microservice URL and no local Chrome); the engine
-/// still guards like the original's `scrapeURLWithPlaywright` for metas
-/// built without deployment config.
+/// Dispatch to a built-in or contributed engine implementation, then run the
+/// success-factor check on its result, like `scrapeURLLoopIter`.
 async fn run_engine(
   meta: Arc<ScrapeMeta>,
   config: &Config,
-  engine: Engine,
+  entry: &ResolvedFallbackEntry,
+  attempt: &engine_registry::AttemptContext,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
+  if let Some(contributed) = engine_registry::get(&entry.engine) {
+    let result = contributed.scrape.as_ref()(meta.as_ref(), attempt).await?;
+    check_success_factors_for(
+      &meta,
+      &entry.engine,
+      entry.descriptor.allow_empty_content,
+      &result,
+    )?;
+    return Ok(result);
+  }
+
+  let Some(engine) = entry.builtin.or_else(|| Engine::from_name(&entry.engine)) else {
+    return Err(ScrapeFailure::Unknown {
+      inner: format!(
+        "Engine \"{}\" is not registered on the service",
+        entry.engine
+      ),
+    });
+  };
   let result = match engine {
     Engine::Fetch => {
       let page = fetch::scrape_url_with_fetch(&meta).await?;
@@ -231,34 +257,24 @@ async fn run_engine(
     Engine::Wikipedia => wikipedia::scrape_url_with_wikipedia(&meta, config).await?,
   };
 
-  check_success_factors(&meta, engine, &result)?;
+  check_success_factors_for(
+    &meta,
+    engine.as_str(),
+    entry.descriptor.allow_empty_content,
+    &result,
+  )?;
   Ok(result)
 }
 
-/// The engines enabled in this deployment, in registration order. The
-/// Playwright engine is enabled when the microservice is configured OR the
-/// built-in CDP engine has a local Chrome to drive.
-fn enabled_engines(config: &Config, url: &str) -> Vec<Engine> {
-  Engine::ALL
-    .into_iter()
-    .filter(|engine| match engine {
-      Engine::Playwright => {
-        // The original API enables the browser engine only when the
-        // microservice URL is configured. The built-in CDP engine (the
-        // apps/local extension) opts in through FIRECRAWL_LOCAL_BROWSER
-        // (`always`/`auto`, like apps/local's own switch) — unset means
-        // original parity: fetch-only.
-        config.playwright_configured() || local_browser_enabled() && browser::chrome_discoverable()
-      }
-      Engine::Wikipedia => {
-        config.wikipedia_enterprise_username.is_some()
-          && config.wikipedia_enterprise_password.is_some()
-          && wikipedia::is_wikimedia_url(url)
-      }
-      Engine::Image => config.image_ocr_enabled,
-      _ => true,
-    })
-    .collect()
+fn resolved_max_reasonable_time(entry: &ResolvedFallbackEntry, meta: &ScrapeMeta) -> u64 {
+  if let Some(contributed) = engine_registry::get(&entry.engine) {
+    return contributed.max_reasonable_time.as_ref()(meta);
+  }
+  entry
+    .builtin
+    .or_else(|| Engine::from_name(&entry.engine))
+    .map(engine_max_reasonable_time)
+    .unwrap_or(30_000)
 }
 
 /// `FIRECRAWL_LOCAL_BROWSER`: `always`/`auto` opt into the built-in CDP
@@ -285,55 +301,43 @@ async fn scrape_url_loop(
   meta: Arc<ScrapeMeta>,
   config: &Config,
 ) -> Result<WaterfallSuccess, ScrapeFailure> {
-  // A raw-only request must capture the fetched bytes before file parsers
-  // or a renderer can substitute a converted document.
-  if meta.options.only_raw_base64() && meta.internal.force_engine.is_empty() {
-    let deadline = meta
-      .options
-      .timeout
-      .map(Duration::from_millis)
-      .unwrap_or(DEFAULT_SCRAPE_TIMEOUT);
-    let result = tokio::time::timeout(deadline, run_engine(meta, config, Engine::Fetch))
-      .await
-      .map_err(|_| ScrapeFailure::Timeout { processing: None })??;
-    return Ok(WaterfallSuccess {
-      unsupported_features: BTreeSet::new(),
-      result,
-    });
-  }
-  let mut fallback_list = select_fallback_list(
-    &meta.feature_flags,
-    &meta.internal.force_engine,
-    &enabled_engines(config, meta.rewritten_url_or_url()),
-    meta.local_browser
-      || meta.playwright_url.as_deref() == Some("http://playwright-service:3000/scrape")
-      || std::env::var("RUSTCRAWL_BROWSER_EXTENSIONS").is_ok_and(|v| v == "true"),
-  );
+  let mut fallback_list = meta.fallback_list(config)?;
 
-  // A renderer supplies a DOM snapshot, not the original response bytes.
-  // Keep file engines so a combined request can parse the same download.
+  if let Some(hooks) = hooks::get() {
+    let existing: std::collections::HashMap<String, ResolvedFallbackEntry> = fallback_list
+      .iter()
+      .cloned()
+      .map(|entry| (entry.engine.clone(), entry))
+      .collect();
+    let plan = hooks::EngineSelectPlan {
+      candidates: fallback_list
+        .iter()
+        .map(|entry| entry.engine.clone())
+        .collect(),
+      suppress_unsupported_warnings: false,
+      continue_waterfall: false,
+    };
+    let plan = hooks::call_engines_select(hooks.as_ref(), plan, &meta).await?;
+    fallback_list = resolve_candidate_engines(
+      &meta,
+      config,
+      &plan.candidates,
+      &existing,
+      plan.suppress_unsupported_warnings,
+    );
+  }
+
   if meta.options.has_format("rawBase64") {
-    fallback_list.retain(|entry| {
-      matches!(
-        entry.engine,
-        Engine::Fetch | Engine::Document | Engine::Pdf | Engine::Image
-      )
-    });
+    fallback_list.retain(|entry| meta::is_raw_base64_capable(&entry.descriptor));
   }
-  if meta.options.has_format("network")
-    || meta.options.dismiss_cookies == Some(true)
-    || meta.options.dismiss_popups == Some(true)
-    || matches!(
-      meta.options.include_frames,
-      Some(firecrawl_types::options::IncludeFrames::Flag(true))
-    )
-    || meta.options.wait_for.selector().is_some()
-    || meta.options.viewport.is_some()
-    || meta.options.color_scheme.is_some()
-  {
-    fallback_list.retain(|entry| entry.engine == Engine::Playwright);
-  }
-  tracing::info!(?fallback_list, "Selected engines");
+  tracing::info!(
+    engines = %fallback_list
+      .iter()
+      .map(|entry| entry.engine.as_str())
+      .collect::<Vec<_>>()
+      .join(","),
+    "Selected engines"
+  );
 
   if meta.feature_flags.contains(&FeatureFlag::Actions)
     && (fallback_list.is_empty()
@@ -346,7 +350,8 @@ async fn scrape_url_loop(
         "Actions are not supported by any available engines. Actions require Fire Engine (fire-engine) to be enabled."
       } else {
         "Actions are not supported by any available engines. Actions require a browser engine to be enabled."
-      }.to_string(),
+      }
+      .to_string(),
     });
   }
 
@@ -361,12 +366,18 @@ async fn scrape_url_loop(
   // original's plain `+`, only without the wrap.
   let deadline = tokio::time::Instant::now().checked_add(timeout);
 
-  let mut remaining: Vec<FallbackEntry> = fallback_list;
+  let mut all_entries: std::collections::HashMap<String, ResolvedFallbackEntry> = fallback_list
+    .iter()
+    .cloned()
+    .map(|entry| (entry.engine.clone(), entry))
+    .collect();
+  let mut remaining: Vec<ResolvedFallbackEntry> = fallback_list;
   // Dropping the parent scrape must stop outstanding requests, including
   // cancellation after a worker loses its Redis concurrency lease.
   let mut in_flight = JoinSet::new();
-  let mut engines_attempted: Vec<Engine> = Vec::new();
+  let mut engines_attempted: Vec<String> = Vec::new();
   let mut transport_failure = None;
+  let mut cache_engine_attempted = false;
 
   // Start engines one at a time; after each start, wait for it (and any
   // earlier engines still racing) until the waterfall delay passes, then
@@ -375,10 +386,14 @@ async fn scrape_url_loop(
     if let Some(entry) = remaining.first().cloned() {
       let start = tokio::time::Instant::now();
       let wait_until_waterfall = Duration::from_millis(
-        engine_max_reasonable_time(entry.engine)
+        resolved_max_reasonable_time(&entry, &meta)
           .saturating_add(config.scrapeurl_engine_waterfall_delay_ms),
       );
-      engines_attempted.push(entry.engine);
+      let attempt_index = engines_attempted.len().saturating_add(1);
+      engines_attempted.push(entry.engine.clone());
+      if entry.descriptor.cache {
+        cache_engine_attempted = true;
+      }
       tracing::info!(
         engine = entry.engine.as_str(),
         ?wait_until_waterfall,
@@ -386,11 +401,16 @@ async fn scrape_url_loop(
       );
       let task_meta = Arc::clone(&meta);
       let task_config = config.clone();
-      let engine = entry.engine;
-      let unsupported_features = entry.unsupported_features;
+      let task_entry = entry.clone();
+      let attempt = Arc::new(engine_registry::AttemptContext::new(
+        entry.engine.clone(),
+        attempt_index,
+        meta.attempt_request_context(),
+      ));
       in_flight.spawn(async move {
-        let result = run_engine(task_meta, &task_config, engine).await;
-        (engine, unsupported_features, result)
+        let result = run_engine(task_meta, &task_config, &task_entry, &attempt).await;
+        let cache_hit = attempt.cache_hit();
+        (task_entry, cache_hit, result)
       });
       remaining.remove(0);
 
@@ -405,34 +425,87 @@ async fn scrape_url_loop(
           finished = in_flight.join_next() => {
             let Some(joined) = finished else { break };
             match joined {
-              Ok((_, unsupported_features, Ok(result))) => {
+              Ok((entry, cache_hit, Ok(mut result))) => {
+                if let Some(hooks) = hooks::get() {
+                  result = hooks::call_fetched(hooks.as_ref(), result, &meta).await?;
+                }
                 return Ok(WaterfallSuccess {
-                  unsupported_features,
+                  unsupported_features: entry.unsupported_features,
                   result,
+                  winner_engine: entry.engine,
+                  cache_info: cache_hit,
+                  cache_engine_attempted: cache_engine_attempted || entry.descriptor.cache,
                 });
               }
-              Ok((engine, _, Err(failure))) => {
+              Ok((entry, _, Err(failure))) => {
+                let engine = entry.engine.clone();
+                if matches!(failure, ScrapeFailure::JobCancelled) {
+                  return Err(failure);
+                }
                 if failure.aborts_engine_race() {
                   return Err(ScrapeFailure::NoEnginesLeft {
-                    engines: engines_attempted.iter().map(|engine| engine.as_str()).collect::<Vec<_>>().join(", "),
+                    engines: engines_attempted.join(", "),
                   });
+                }
+                let mut continue_waterfall = false;
+                if let Some(hooks) = hooks::get() {
+                  let plan = hooks::EngineSelectPlan {
+                    candidates: remaining.iter().map(|entry| entry.engine.clone()).collect(),
+                    suppress_unsupported_warnings: false,
+                    continue_waterfall: false,
+                  };
+                  let info = hooks::EngineFallbackInfo {
+                    failed: engine.clone(),
+                    error: failure.clone(),
+                  };
+                  let plan = hooks::call_engine_fallback(hooks.as_ref(), plan, info, &meta).await?;
+                  continue_waterfall = plan.continue_waterfall;
+                  let attempted: BTreeSet<String> =
+                    engines_attempted.iter().cloned().collect();
+                  // Any engine already started (including one still racing)
+                  // is not re-queued; the remaining plan is resolved against
+                  // the existing entries.
+                  let eligible: Vec<String> = plan
+                    .candidates
+                    .into_iter()
+                    .filter(|name| !attempted.contains(name) && name != &engine)
+                    .collect();
+                  let resolved = resolve_candidate_engines(
+                    &meta,
+                    config,
+                    &eligible,
+                    &all_entries,
+                    plan.suppress_unsupported_warnings,
+                  );
+                  for entry in &resolved {
+                    all_entries.insert(entry.engine.clone(), entry.clone());
+                  }
+                  remaining = resolved;
                 }
                 if failure.ends_engine_loop()
                   && !matches!(failure, ScrapeFailure::EngineUnsuccessful { .. })
+                  && !continue_waterfall
                 {
                   return Err(failure);
                 }
                 if matches!(failure, ScrapeFailure::CapacityExceeded)
-                  && engine == Engine::Playwright
-                  && (meta.feature_flags.contains(&FeatureFlag::WaitFor) || meta.feature_flags.contains(&FeatureFlag::Actions)
+                  && engine == "playwright"
+                  && (meta.feature_flags.contains(&FeatureFlag::WaitFor)
+                    || meta.feature_flags.contains(&FeatureFlag::WaitForSelector)
+                    || meta.feature_flags.contains(&FeatureFlag::Actions)
                     || meta.feature_flags.contains(&FeatureFlag::Screenshot)
-                    || meta.feature_flags.contains(&FeatureFlag::ScreenshotFullScreen))
+                    || meta.feature_flags.contains(&FeatureFlag::ScreenshotFullScreen)
+                    || meta.feature_flags.contains(&FeatureFlag::Viewport)
+                    || meta.feature_flags.contains(&FeatureFlag::ColorScheme)
+                    || meta.feature_flags.contains(&FeatureFlag::DismissOverlays)
+                    || meta.feature_flags.contains(&FeatureFlag::IncludeFrames))
                 {
                   return Err(failure);
                 }
                 tracing::warn!(engine = engine.as_str(), %failure, "Engine failed");
                 if matches!(failure, ScrapeFailure::CapacityExceeded)
-                  || (transport_failure.is_none() && matches!(failure, ScrapeFailure::UpstreamConnection | ScrapeFailure::Timeout { .. }))
+                  || (transport_failure.is_none()
+                    && matches!(failure, ScrapeFailure::UpstreamConnection | ScrapeFailure::Timeout { .. }))
                 {
                   transport_failure = Some(failure);
                 }
@@ -445,7 +518,7 @@ async fn scrape_url_loop(
               Err(join_error) => {
                 // A panicked engine task is an engine failure.
                 if join_error.is_panic() {
-                  tracing::error!(engine = engine.as_str(), "Engine task panicked");
+                  tracing::error!("Engine task panicked");
                 }
                 if in_flight.is_empty() {
                   break;
@@ -469,15 +542,11 @@ async fn scrape_url_loop(
     }
   }
 
-  Err(transport_failure.unwrap_or_else(|| {
-    ScrapeFailure::NoEnginesLeft {
-      engines: engines_attempted
-        .iter()
-        .map(|engine| engine.as_str())
-        .collect::<Vec<_>>()
-        .join(", "),
-    }
-  }))
+  Err(
+    transport_failure.unwrap_or_else(|| ScrapeFailure::NoEnginesLeft {
+      engines: engines_attempted.join(", "),
+    }),
+  )
 }
 
 /// `scrapeURLLoopIterInner`'s success-factor check, raised as
@@ -486,6 +555,15 @@ async fn scrape_url_loop(
 fn check_success_factors(
   meta: &ScrapeMeta,
   engine: Engine,
+  result: &EngineScrapeResult,
+) -> Result<(), ScrapeFailure> {
+  check_success_factors_for(meta, engine.as_str(), false, result)
+}
+
+fn check_success_factors_for(
+  meta: &ScrapeMeta,
+  engine: &str,
+  allow_empty_content: bool,
   result: &EngineScrapeResult,
 ) -> Result<(), ScrapeFailure> {
   let needs_markdown = meta.options.needs_markdown() || meta.needs_markdown;
@@ -552,6 +630,8 @@ fn check_success_factors(
 
   let is_long_enough = !check_markdown.trim().is_empty();
   let is_good_status = (200..300).contains(&result.status_code) || result.status_code == 304;
+  let has_no_page_error = result.error.is_none();
+  let allows_empty_content = allow_empty_content && is_good_status && has_no_page_error;
 
   // A proxy-blocked response on `auto` asks for the stealth retry.
   if matches!(result.status_code, 401 | 403 | 429)
@@ -563,23 +643,41 @@ fn check_success_factors(
     });
   }
 
-  let has_required_output = if meta.options.has_format("network") {
+  let is_network_only = meta.options.has_format("network")
+    && !meta.needs_markdown
+    && meta
+      .options
+      .formats
+      .iter()
+      .all(|format| format.kind() == "network");
+  let has_required_output = if raw_only {
+    result.raw_base64.is_some()
+  } else if is_network_only {
+    result.network.is_some()
+  } else if meta.options.has_format("network") {
     result.network.is_some()
       && (meta.options.formats.len() == 1 || is_long_enough || !is_good_status)
   } else if meta.options.has_format("rawBase64") {
     result.raw_base64.is_some()
-      && (raw_only || is_long_enough || !is_good_status || result.status_code == 204)
+      && (allows_empty_content || is_long_enough || !is_good_status || result.status_code == 204)
   } else {
-    is_long_enough || !is_good_status
+    allows_empty_content || is_long_enough || !is_good_status
   };
 
   if has_required_output {
     Ok(())
   } else {
     Err(ScrapeFailure::EngineUnsuccessful {
-      engine: engine.as_str().to_string(),
+      engine: engine.to_string(),
     })
   }
+}
+
+fn forced_engine_count(internal: &InternalOptions) -> usize {
+  internal
+    .force_engine
+    .len()
+    .saturating_add(internal.extra_force_engines.len())
 }
 
 /// The full scrape pipeline: retry loop around the waterfall, then
@@ -587,6 +685,38 @@ fn check_success_factors(
 pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Document, ScrapeFailure> {
   let mut meta = meta;
   let mut tracker = RetryTracker::default();
+  meta_context::bind_scrape_meta(&meta);
+
+  // `scrape.start`: a trusted hook may adjust the URL, options, feature flags
+  // or robots override, or veto the scrape before any work happens.
+  if let Some(hooks) = hooks::get() {
+    let plan = hooks::ScrapeStartPlan {
+      url: None,
+      unnormalized_source_url: meta.internal.unnormalized_source_url.clone(),
+      options: meta.options.clone(),
+      features: meta.feature_flags.clone(),
+      needs_markdown: meta.needs_markdown,
+      check_robots: meta.internal.check_robots,
+    };
+    let plan = hooks::call_start(hooks.as_ref(), plan, &meta).await?;
+    let meta_mut = Arc::make_mut(&mut meta);
+    if let Some(url) = plan.url
+      && url != meta_mut.url
+    {
+      meta_mut.rewritten_url = meta::rewrite_url(&url);
+      meta_mut.url = url;
+    }
+    if let Some(source) = plan.unnormalized_source_url {
+      meta_mut.internal.unnormalized_source_url = Some(source);
+    }
+    if let Some(check_robots) = plan.check_robots {
+      meta_mut.internal.check_robots = Some(check_robots);
+    }
+    meta_mut.options = plan.options;
+    meta_mut.feature_flags = plan.features;
+    meta_mut.needs_markdown = plan.needs_markdown;
+    meta_context::bind_scrape_meta(&meta);
+  }
 
   // `/v2/parse` uploads run the in-memory pipeline instead of the URL
   // waterfall: the bytes a request already carried cannot hit robots.txt or
@@ -607,11 +737,12 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
     let winner = match scrape_url_loop(Arc::clone(&meta), config).await {
       Ok(success) => success,
       Err(failure) => {
+        let scalar_pin = forced_engine_count(&meta.internal) == 1;
         // Feature toggles restart the waterfall with adjusted flags. A
         // scalar force-engine pin (`forceEngine: "pdf"`) blocks toggling,
         // while an unset or array-valued list allows it, like the original.
         match &failure {
-          ScrapeFailure::AddFeature { feature_flags } if meta.internal.force_engine.len() != 1 => {
+          ScrapeFailure::AddFeature { feature_flags } if !scalar_pin => {
             tracker.record(
               config,
               firecrawl_types::error::ScrapeRetryLimitReason::FeatureToggle,
@@ -625,11 +756,10 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
                 .filter_map(|name| parse_feature_flag(name)),
             );
             tracing::debug!(?feature_flags, "More feature flags requested by scraper");
+            meta_context::bind_scrape_meta(&meta);
             continue;
           }
-          ScrapeFailure::RemoveFeature { feature_flags }
-            if meta.internal.force_engine.len() != 1 =>
-          {
+          ScrapeFailure::RemoveFeature { feature_flags } if !scalar_pin => {
             tracker.record(
               config,
               firecrawl_types::error::ScrapeRetryLimitReason::FeatureRemoval,
@@ -641,6 +771,7 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
                 meta_mut.feature_flags.remove(&flag);
               }
             }
+            meta_context::bind_scrape_meta(&meta);
             continue;
           }
           // The file engines found an anti-bot wall instead of the file:
@@ -656,6 +787,22 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
             Arc::make_mut(&mut meta)
               .feature_flags
               .remove(&FeatureFlag::Pdf);
+            meta_context::bind_scrape_meta(&meta);
+            continue;
+          }
+          ScrapeFailure::PdfFetchProxy if meta.internal.force_engine.is_empty() => {
+            tracker.record(
+              config,
+              firecrawl_types::error::ScrapeRetryLimitReason::PdfFetchProxy,
+              &failure,
+            )?;
+            tracing::debug!(
+              "PDF direct download failed at the proxy, deferring to the browser engine"
+            );
+            Arc::make_mut(&mut meta)
+              .feature_flags
+              .remove(&FeatureFlag::Pdf);
+            meta_context::bind_scrape_meta(&meta);
             continue;
           }
           ScrapeFailure::DocumentAntibot if meta.internal.force_engine.is_empty() => {
@@ -668,6 +815,22 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
             Arc::make_mut(&mut meta)
               .feature_flags
               .remove(&FeatureFlag::Document);
+            meta_context::bind_scrape_meta(&meta);
+            continue;
+          }
+          ScrapeFailure::DocumentFetchProxy if meta.internal.force_engine.is_empty() => {
+            tracker.record(
+              config,
+              firecrawl_types::error::ScrapeRetryLimitReason::DocumentFetchProxy,
+              &failure,
+            )?;
+            tracing::debug!(
+              "Document direct download failed at the proxy, deferring to the browser engine"
+            );
+            Arc::make_mut(&mut meta)
+              .feature_flags
+              .remove(&FeatureFlag::Document);
+            meta_context::bind_scrape_meta(&meta);
             continue;
           }
           _ => return Err(failure),
@@ -686,6 +849,7 @@ async fn finish_with_winner(
   config: &Config,
   winner: WaterfallSuccess,
 ) -> Result<Document, ScrapeFailure> {
+  meta.set_winner_engine(winner.winner_engine.clone());
   // Assemble the base document, like scrapeURLLoop's tail.
   let mut metadata = DocumentMetadata::from_engine(
     meta
@@ -698,6 +862,14 @@ async fn finish_with_winner(
   );
   metadata.content_type = winner.result.content_type.clone();
   metadata.error = winner.result.error.clone();
+  if winner.cache_engine_attempted {
+    if let Some(created_at) = winner.cache_info.as_ref() {
+      metadata.cache_state = Some(CacheState::Hit);
+      metadata.cached_at = Some(created_at.clone());
+    } else {
+      metadata.cache_state = Some(CacheState::Miss);
+    }
+  }
   if let Some(etag) = winner.result.etag {
     metadata.custom.insert("etag".into(), etag.into());
   }
@@ -1129,6 +1301,9 @@ async fn scrape_uploaded(
   let winner = WaterfallSuccess {
     unsupported_features,
     result,
+    winner_engine: engine.as_str().to_string(),
+    cache_info: None,
+    cache_engine_attempted: false,
   };
   finish_with_winner(meta, config, winner).await
 }
@@ -1145,6 +1320,7 @@ pub async fn scrape(
   let timeout = options.timeout;
   let meta = ScrapeMeta::new_with_config(id, url, options, internal, config);
   let meta = Arc::new(meta);
+  meta_context::bind_scrape_meta(&meta);
   let scraping = Box::pin(scrape_url(Arc::clone(&meta), config));
   // The request's timeout covers the whole pipeline, retries and AI steps
   // included. The engines' own deadline fires first when they are to blame,
@@ -1159,7 +1335,7 @@ pub async fn scrape(
     None => scraping.await,
   };
   if let Some(hooks) = hooks::get() {
-    hooks::notify(hooks, &meta, &result).await;
+    hooks::notify(hooks.as_ref(), &meta, &result).await;
   }
   result
 }
