@@ -218,6 +218,46 @@ static HTTP_DURATION: LazyLock<Mutex<BTreeMap<HttpDurationKey, Arc<Histogram>>>>
 static HTTP_ERRORS: LazyLock<Mutex<BTreeMap<HttpErrorsKey, Arc<AtomicU64>>>> =
   LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Codes in the upstream `ERROR_CODE_FAULT_DOMAIN` table that
+/// `firecrawl-types`' `ErrorCode` enum does not carry (cloud-only or
+/// endpoint-specific codes). They still get their exact `code` label in
+/// `http_request_errors_total` when a response body names one.
+const UPSTREAM_EXTRA_ERROR_CODES: [&str; 29] = [
+  "THIRD_PARTY_DATA_TERMS_REQUIRED",
+  "THIRD_PARTY_DATA_NOT_FOUND",
+  "THIRD_PARTY_DATA_UNSUPPORTED_URL",
+  "THIRD_PARTY_DATA_UNSUPPORTED_OPTION",
+  "THIRD_PARTY_DATA_NOT_ENABLED",
+  "THIRD_PARTY_DATA_ENRICHMENT_NOT_ENABLED",
+  "INDEX_DAILY_LIMIT",
+  "TOOL_DISCOVERY_UNAVAILABLE",
+  "LLM_NOT_CONFIGURED",
+  "US_ONLY_UNAVAILABLE",
+  "ZDR_UNAVAILABLE",
+  "SEARCH_MODE_UNAVAILABLE",
+  "RESERVED_CAPACITY_UNAVAILABLE",
+  "PARSE_UNSUPPORTED_OPTIONS",
+  "CATEGORY_REMOVED",
+  "SAFE_MODE_BLOCKED",
+  "unsafe_domain_blocked",
+  "thread_not_found",
+  "thread_busy",
+  "thread_expired",
+  "threads_disabled",
+  "exchange_not_enabled",
+  "agent_not_found",
+  "agent_status_unavailable",
+  "zdr_threads_unsupported",
+  "zdr_expired",
+  "zdr_no_snapshots",
+  "zdr_not_enabled",
+  "zdr_retention_misconfigured",
+];
+
+fn is_registered_error_code(code: &str) -> bool {
+  error_code_from_str(code).is_some() || UPSTREAM_EXTRA_ERROR_CODES.contains(&code)
+}
+
 /// The bounded `code` label for an error response, ported from
 /// `getErrorMetricCode` in http-metrics.ts: `SCRAPE_SITE_ERROR_PROXY` for
 /// proxy-caused site errors (the `markErrorForMetrics` case), the registered
@@ -234,7 +274,7 @@ pub fn error_metric_code(proxy_site_error: bool, body_code: Option<&str>) -> Str
   let Some(code) = body_code.filter(|code| !code.is_empty()) else {
     return NO_ERROR_CODE.to_string();
   };
-  if error_code_from_str(code).is_some() {
+  if is_registered_error_code(code) {
     code.to_string()
   } else {
     UNREGISTERED_ERROR_CODE.to_string()
@@ -854,6 +894,18 @@ static SCRAPE_FINISHED: LazyLock<Mutex<BTreeMap<ScrapeFinishedKey, Arc<AtomicU64
 /// request defaults, and the final result — success, a known error code, or
 /// other). Pass the error for a failed job.
 pub fn record_scrape_job_finished(scrape_options: &ScrapeOptions, error: Option<&ScrapeFailure>) {
+  record_scrape_finished(scrape_options, result_label(error));
+}
+
+/// Counts one finished scrape job whose failure has no transportable
+/// `ScrapeFailure` to classify — the original's `resultLabel` fallback to
+/// `"other"` when `processJob` throws a plain error (for example a retryable
+/// Redis or worker error).
+pub fn record_scrape_job_finished_other(scrape_options: &ScrapeOptions) {
+  record_scrape_finished(scrape_options, "other");
+}
+
+fn record_scrape_finished(scrape_options: &ScrapeOptions, result: &'static str) {
   let key = ScrapeFinishedKey {
     country: country_label(
       scrape_options
@@ -862,7 +914,7 @@ pub fn record_scrape_job_finished(scrape_options: &ScrapeOptions, error: Option<
         .and_then(|location| location.country.as_deref()),
     ),
     proxy: proxy_label(scrape_options.proxy).to_string(),
-    result: result_label(error),
+    result,
   };
   let counter = {
     let mut series = lock(&SCRAPE_FINISHED);
@@ -1151,10 +1203,32 @@ mod tests {
 
   use super::*;
 
+  /// The metric registries are process-wide statics, so tests that record or
+  /// render metrics take this lock to keep before/after deltas exact.
+  static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+  fn test_guard() -> MutexGuard<'static, ()> {
+    lock(&METRICS_TEST_LOCK)
+  }
+
+  fn sample_value(text: &str, series: &str) -> f64 {
+    let prefix = format!("{series} ");
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix(&prefix))
+      .and_then(|value| value.trim().parse::<f64>().ok())
+      .unwrap_or(0.0)
+  }
+
+  fn counter_value(text: &str, name: &str, labels: &str) -> f64 {
+    sample_value(text, &format!("{name}{{{labels}}}"))
+  }
+
   // --- error_metric_code / classify / normalize ---------------------------
 
   #[test]
   fn runtime_metrics_follow_the_current_executor() {
+    let _test_guard = test_guard();
     let rt = tokio::runtime::Builder::new_current_thread()
       .build()
       .expect("runtime");
@@ -1174,6 +1248,18 @@ mod tests {
     assert_eq!(
       error_metric_code(false, Some("SCRAPE_SITE_ERROR")),
       "SCRAPE_SITE_ERROR"
+    );
+    assert_eq!(
+      error_metric_code(false, Some("LLM_NOT_CONFIGURED")),
+      "LLM_NOT_CONFIGURED"
+    );
+    assert_eq!(
+      error_metric_code(false, Some("PARSE_UNSUPPORTED_OPTIONS")),
+      "PARSE_UNSUPPORTED_OPTIONS"
+    );
+    assert_eq!(
+      error_metric_code(false, Some("PARSE_UPLOAD_UNPARSED_LIMIT_REACHED")),
+      "other"
     );
     assert_eq!(error_metric_code(false, Some("totally free text")), "other");
   }
@@ -1287,28 +1373,114 @@ mod tests {
 
   #[test]
   fn http_request_recording_renders_prometheus_text() {
-    record_http_request("v2", "POST", "/v2/scrape", 200, 0.03, None);
-    record_http_request("v2", "POST", "/v2/scrape", 500, 2.0, Some("SCRAPE_TIMEOUT"));
+    let _test_guard = test_guard();
+    let route = "/__test/http/basic";
+    record_http_request("v2", "POST", route, 200, 0.03, None);
+    record_http_request("v2", "POST", route, 500, 2.0, Some("SCRAPE_TIMEOUT"));
 
     let text = render_prometheus();
     assert!(text.contains("# TYPE http_request_duration_seconds histogram"));
     assert!(text.contains(
-      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/v2/scrape\",status=\"200\",le=\"0.05\"} 1"
+      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/__test/http/basic\",status=\"200\",le=\"0.05\"} 1"
     ));
     assert!(text.contains(
-      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/v2/scrape\",status=\"500\",le=\"+Inf\"} 1"
+      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/__test/http/basic\",status=\"500\",le=\"+Inf\"} 1"
     ));
     assert!(text.contains(
-      "http_request_duration_seconds_sum{version=\"v2\",method=\"POST\",route=\"/v2/scrape\",status=\"500\"} 2"
+      "http_request_duration_seconds_sum{version=\"v2\",method=\"POST\",route=\"/__test/http/basic\",status=\"500\"} 2"
     ));
     assert!(text.contains(
-      "# TYPE http_request_errors_total counter\nhttp_request_errors_total{version=\"v2\",method=\"POST\",route=\"/v2/scrape\",status=\"500\",code=\"SCRAPE_TIMEOUT\"} 1"
+      "# TYPE http_request_errors_total counter\nhttp_request_errors_total{version=\"v2\",method=\"POST\",route=\"/__test/http/basic\",status=\"500\",code=\"SCRAPE_TIMEOUT\"} 1"
     ));
     assert!(text.contains("# TYPE process_uptime_seconds gauge"));
   }
 
   #[test]
+  fn http_histogram_boundaries_and_error_counter_deltas() {
+    let _test_guard = test_guard();
+    let route = "/__test/http/buckets";
+    for duration in [0.01, 0.05, 1.0, 60.0, 60.001] {
+      record_http_request("v2", "POST", route, 200, duration, None);
+    }
+    let text = render_prometheus();
+    let labels = format!("version=\"v2\",method=\"POST\",route=\"{route}\",status=\"200\"");
+    let bucket = |le: &str| {
+      sample_value(
+        &text,
+        &format!("http_request_duration_seconds_bucket{{{labels},le=\"{le}\"}}"),
+      )
+    };
+    // Buckets are cumulative at the exact upstream boundaries from
+    // http-metrics.ts: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60].
+    assert_eq!(bucket("0.01"), 1.0);
+    assert_eq!(bucket("0.05"), 2.0);
+    assert_eq!(bucket("0.1"), 2.0);
+    assert_eq!(bucket("1"), 3.0);
+    assert_eq!(bucket("60"), 4.0);
+    assert_eq!(bucket("+Inf"), 5.0);
+    assert_eq!(
+      sample_value(
+        &text,
+        &format!("http_request_duration_seconds_count{{{labels}}}")
+      ),
+      5.0
+    );
+    let sum = sample_value(
+      &text,
+      &format!("http_request_duration_seconds_sum{{{labels}}}"),
+    );
+    assert!((sum - 121.061).abs() < 1e-6, "sum was {sum}");
+
+    // Error counter deltas: only 400+ responses, bounded code label.
+    let error_labels = |status: u16, code: &str| {
+      format!(
+        "version=\"v2\",method=\"POST\",route=\"/__test/http/errors\",status=\"{status}\",code=\"{code}\""
+      )
+    };
+    let bad_request_code = error_metric_code(false, Some("BAD_REQUEST"));
+    let free_text_code = error_metric_code(false, Some("free text"));
+    let timeout_code = error_metric_code(false, Some("SCRAPE_TIMEOUT"));
+    let proxy_code = error_metric_code(true, None);
+    let cases: [(u16, Option<&str>, &str); 5] = [
+      (400, Some(bad_request_code.as_str()), "BAD_REQUEST"),
+      (500, None, "none"),
+      (500, Some(free_text_code.as_str()), "other"),
+      (500, Some(timeout_code.as_str()), "SCRAPE_TIMEOUT"),
+      (500, Some(proxy_code.as_str()), "SCRAPE_SITE_ERROR_PROXY"),
+    ];
+    let before_success = sample_value(
+      &render_prometheus(),
+      "http_request_errors_total{version=\"v2\",method=\"POST\",route=\"/__test/http/errors\",status=\"200\",code=\"none\"}",
+    );
+    record_http_request("v2", "POST", "/__test/http/errors", 200, 0.02, None);
+    for (status, code, expected) in cases {
+      let labels = error_labels(status, expected);
+      let before = counter_value(&render_prometheus(), "http_request_errors_total", &labels);
+      record_http_request("v2", "POST", "/__test/http/errors", status, 0.02, code);
+      let after = counter_value(&render_prometheus(), "http_request_errors_total", &labels);
+      assert_eq!(
+        after - before,
+        1.0,
+        "delta for status {status} code {expected}"
+      );
+    }
+    let after_success = sample_value(
+      &render_prometheus(),
+      "http_request_errors_total{version=\"v2\",method=\"POST\",route=\"/__test/http/errors\",status=\"200\",code=\"none\"}",
+    );
+    assert_eq!(after_success, before_success);
+    let text = render_prometheus();
+    assert!(text.contains(
+      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/__test/http/errors\",status=\"400\",le=\"0.05\"} 1"
+    ));
+    assert!(text.contains(
+      "http_request_duration_seconds_bucket{version=\"v2\",method=\"POST\",route=\"/__test/http/errors\",status=\"400\",le=\"0.01\"} 0"
+    ));
+  }
+
+  #[test]
   fn scrape_job_finished_labels_follow_job_metrics_ts() {
+    let _test_guard = test_guard();
     let options = ScrapeOptions {
       location: Some(Location {
         country: Some("US".to_string()),
@@ -1316,38 +1488,47 @@ mod tests {
       }),
       ..ScrapeOptions::default()
     };
-    record_scrape_job_finished(&options, None);
-    record_scrape_job_finished(&options, Some(&ScrapeFailure::JobCancelled));
-    record_scrape_job_finished(
-      &ScrapeOptions::default(),
-      Some(&ScrapeFailure::Timeout { processing: None }),
-    );
-    record_scrape_job_finished(
-      &ScrapeOptions::default(),
-      Some(&ScrapeFailure::MapFailed {
-        message: "nope".to_string(),
-      }),
-    );
+    let delta = |label: &str, record: &dyn Fn()| {
+      let labels = format!("country=\"us\",proxy=\"auto\",result=\"{label}\"");
+      let before = counter_value(&render_prometheus(), "scrape_jobs_finished_total", &labels);
+      record();
+      let after = counter_value(&render_prometheus(), "scrape_jobs_finished_total", &labels);
+      assert_eq!(after - before, 1.0, "delta for {label}");
+    };
+    delta("success", &|| record_scrape_job_finished(&options, None));
+    delta("SCRAPE_JOB_CANCELLED", &|| {
+      record_scrape_job_finished(&options, Some(&ScrapeFailure::JobCancelled))
+    });
 
-    let text = render_prometheus();
-    assert!(
-      text
-        .contains("scrape_jobs_finished_total{country=\"us\",proxy=\"auto\",result=\"success\"} 1")
-    );
-    assert!(text.contains(
-      "scrape_jobs_finished_total{country=\"us\",proxy=\"auto\",result=\"SCRAPE_JOB_CANCELLED\"} 1"
-    ));
-    assert!(text.contains(
-      "scrape_jobs_finished_total{country=\"none\",proxy=\"auto\",result=\"SCRAPE_TIMEOUT\"} 1"
-    ));
-    assert!(
-      text
-        .contains("scrape_jobs_finished_total{country=\"none\",proxy=\"auto\",result=\"other\"} 1")
-    );
+    let none_delta = |label: &str, record: &dyn Fn()| {
+      let labels = format!("country=\"none\",proxy=\"auto\",result=\"{label}\"");
+      let before = counter_value(&render_prometheus(), "scrape_jobs_finished_total", &labels);
+      record();
+      let after = counter_value(&render_prometheus(), "scrape_jobs_finished_total", &labels);
+      assert_eq!(after - before, 1.0, "delta for {label}");
+    };
+    none_delta("SCRAPE_TIMEOUT", &|| {
+      record_scrape_job_finished(
+        &ScrapeOptions::default(),
+        Some(&ScrapeFailure::Timeout { processing: None }),
+      )
+    });
+    none_delta("other", &|| {
+      record_scrape_job_finished(
+        &ScrapeOptions::default(),
+        Some(&ScrapeFailure::MapFailed {
+          message: "nope".to_string(),
+        }),
+      )
+    });
+    none_delta("other", &|| {
+      record_scrape_job_finished_other(&ScrapeOptions::default())
+    });
   }
 
   #[test]
   fn unknown_countries_collapse_to_other() {
+    let _test_guard = test_guard();
     let options = ScrapeOptions {
       location: Some(Location {
         country: Some("XX".to_string()),
@@ -1355,48 +1536,204 @@ mod tests {
       }),
       ..ScrapeOptions::default()
     };
+    let labels = "country=\"other\",proxy=\"auto\",result=\"success\"";
+    let before = counter_value(&render_prometheus(), "scrape_jobs_finished_total", labels);
     record_scrape_job_finished(&options, None);
-    assert!(render_prometheus().contains(
-      "scrape_jobs_finished_total{country=\"other\",proxy=\"auto\",result=\"success\"} 1"
-    ));
+    let after = counter_value(&render_prometheus(), "scrape_jobs_finished_total", labels);
+    assert_eq!(after - before, 1.0);
   }
 
   #[test]
   fn search_and_crawl_state_counters_render() {
-    record_search_provider_call("searxng", SearchOutcome::Served);
-    record_search_provider_call("searxng", SearchOutcome::Error);
-    record_crawl_state_missing(CrawlStateSite::Gate, "crawl-1");
-    record_crawl_state_missing(CrawlStateSite::Finalizer, "crawl-2");
+    let _test_guard = test_guard();
+    let provider = "searxng";
+    let provider_delta = |outcome: &str, record: &dyn Fn()| {
+      let labels = format!("provider=\"{provider}\",outcome=\"{outcome}\"");
+      let before = counter_value(
+        &render_prometheus(),
+        "firecrawl_search_provider_total",
+        &labels,
+      );
+      record();
+      let after = counter_value(
+        &render_prometheus(),
+        "firecrawl_search_provider_total",
+        &labels,
+      );
+      assert_eq!(after - before, 1.0, "delta for outcome {outcome}");
+    };
+    provider_delta("served", &|| {
+      record_search_provider_call(provider, SearchOutcome::Served)
+    });
+    provider_delta("error", &|| {
+      record_search_provider_call(provider, SearchOutcome::Error)
+    });
+
+    let site_delta = |site: &str, crawl_id: &str| {
+      let labels = format!("site=\"{site}\"");
+      let before = counter_value(
+        &render_prometheus(),
+        "firecrawl_crawl_state_missing_total",
+        &labels,
+      );
+      record_crawl_state_missing(
+        if site == "gate" {
+          CrawlStateSite::Gate
+        } else {
+          CrawlStateSite::Finalizer
+        },
+        crawl_id,
+      );
+      let after = counter_value(
+        &render_prometheus(),
+        "firecrawl_crawl_state_missing_total",
+        &labels,
+      );
+      assert_eq!(after - before, 1.0, "delta for site {site}");
+    };
+    site_delta("gate", "crawl-1");
+    site_delta("finalizer", "crawl-2");
 
     let text = render_prometheus();
-    assert!(
-      text.contains("firecrawl_search_provider_total{provider=\"searxng\",outcome=\"served\"} 1")
-    );
-    assert!(
-      text.contains("firecrawl_search_provider_total{provider=\"searxng\",outcome=\"error\"} 1")
-    );
-    assert!(text.contains("firecrawl_crawl_state_missing_total{site=\"gate\"} 1"));
-    assert!(text.contains("firecrawl_crawl_state_missing_total{site=\"finalizer\"} 1"));
+    assert!(text.contains(
+      "# HELP firecrawl_search_provider_total Search provider calls by outcome: served (answered with results), empty (answered with no results), skipped (returned null, so the next provider was tried) or error (threw)"
+    ));
+    assert!(text.contains(
+      "# HELP firecrawl_crawl_state_missing_total Times a live crawl or batch scrape job found no stored crawl document, by site: gate (concurrency admission) or finalizer (crawl completion)"
+    ));
+  }
+
+  #[test]
+  fn search_metric_supports_all_outcomes_and_provider_labels() {
+    let _test_guard = test_guard();
+    let provider = "__test_search_provider";
+    for (outcome, expected) in [
+      (SearchOutcome::Served, "served"),
+      (SearchOutcome::Empty, "empty"),
+      (SearchOutcome::Skipped, "skipped"),
+      (SearchOutcome::Error, "error"),
+    ] {
+      let labels = format!("provider=\"{provider}\",outcome=\"{expected}\"");
+      let before = counter_value(
+        &render_prometheus(),
+        "firecrawl_search_provider_total",
+        &labels,
+      );
+      record_search_provider_call(provider, outcome);
+      let after = counter_value(
+        &render_prometheus(),
+        "firecrawl_search_provider_total",
+        &labels,
+      );
+      assert_eq!(after - before, 1.0, "delta for outcome {expected}");
+    }
+    let text = render_prometheus();
+    assert!(text.contains(
+      "firecrawl_search_provider_total{provider=\"__test_search_provider\",outcome=\"empty\"}"
+    ));
+    assert!(text.contains(
+      "firecrawl_search_provider_total{provider=\"__test_search_provider\",outcome=\"skipped\"}"
+    ));
+  }
+
+  #[test]
+  fn crawl_state_missing_sites_delta() {
+    let _test_guard = test_guard();
+    for site in ["gate", "finalizer"] {
+      let labels = format!("site=\"{site}\"");
+      let before = counter_value(
+        &render_prometheus(),
+        "firecrawl_crawl_state_missing_total",
+        &labels,
+      );
+      let enum_site = if site == "gate" {
+        CrawlStateSite::Gate
+      } else {
+        CrawlStateSite::Finalizer
+      };
+      record_crawl_state_missing(enum_site, "crawl-delta");
+      let after = counter_value(
+        &render_prometheus(),
+        "firecrawl_crawl_state_missing_total",
+        &labels,
+      );
+      assert_eq!(after - before, 1.0, "delta for {site}");
+    }
+    let text = render_prometheus();
+    assert!(text.contains("# TYPE firecrawl_crawl_state_missing_total counter"));
   }
 
   #[test]
   fn job_duration_renders_with_buckets() {
-    record_job_duration("single_urls", "success", 0.3);
-    record_job_duration("single_urls", "failed", 90.0);
+    let _test_guard = test_guard();
+    let job_type = "__test_job_buckets";
+    for duration in [0.1, 0.5, 1.0, 3600.0, 3600.001] {
+      record_job_duration(job_type, "success", duration);
+    }
+    record_job_duration("__test_job_transitions", "failed", 90.0);
     let text = render_prometheus();
+    let labels = format!("type=\"{job_type}\",status=\"success\"");
+    let bucket = |le: &str| {
+      sample_value(
+        &text,
+        &format!("job_duration_seconds_bucket{{{labels},le=\"{le}\"}}"),
+      )
+    };
+    // Buckets are cumulative at the exact upstream boundaries from
+    // job-metrics.ts: [0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 900,
+    // 1800, 3600].
+    assert_eq!(bucket("0.1"), 1.0);
+    assert_eq!(bucket("0.5"), 2.0);
+    assert_eq!(bucket("1"), 3.0);
+    assert_eq!(bucket("10"), 3.0);
+    assert_eq!(bucket("3600"), 4.0);
+    assert_eq!(bucket("+Inf"), 5.0);
+    assert_eq!(
+      sample_value(&text, &format!("job_duration_seconds_count{{{labels}}}")),
+      5.0
+    );
+    let sum = sample_value(&text, &format!("job_duration_seconds_sum{{{labels}}}"));
+    assert!((sum - 7201.601).abs() < 1e-6, "sum was {sum}");
     assert!(text.contains(
-      "job_duration_seconds_bucket{type=\"single_urls\",status=\"success\",le=\"0.5\"} 1"
+      "job_duration_seconds_bucket{type=\"__test_job_transitions\",status=\"failed\",le=\"120\"} 1"
     ));
     assert!(text.contains(
-      "job_duration_seconds_bucket{type=\"single_urls\",status=\"failed\",le=\"120\"} 1"
-    ));
-    assert!(text.contains(
-      "job_duration_seconds_bucket{type=\"single_urls\",status=\"failed\",le=\"+Inf\"} 1"
+      "job_duration_seconds_bucket{type=\"__test_job_transitions\",status=\"failed\",le=\"+Inf\"} 1"
     ));
   }
 
   #[test]
+  fn job_transition_counts_use_status_labels() {
+    let _test_guard = test_guard();
+    let job_type = "__test_job_transitions_delta";
+    let delta = |status: &str, record: &dyn Fn()| {
+      let labels = format!("type=\"{job_type}\",status=\"{status}\"");
+      let before = sample_value(
+        &render_prometheus(),
+        &format!("job_duration_seconds_count{{{labels}}}"),
+      );
+      record();
+      let after = sample_value(
+        &render_prometheus(),
+        &format!("job_duration_seconds_count{{{labels}}}"),
+      );
+      assert_eq!(after - before, 1.0, "delta for status {status}");
+    };
+    delta("failed", &|| record_job_duration(job_type, "failed", 1.5));
+    delta("failed", &|| record_job_duration(job_type, "failed", 2.5));
+    delta("success", &|| record_job_duration(job_type, "success", 0.4));
+    let text = render_prometheus();
+    assert!(text.contains(&format!(
+      "job_duration_seconds_count{{type=\"{job_type}\",status=\"failed\"}} 2"
+    )));
+    assert!(text.contains(&format!(
+      "job_duration_seconds_count{{type=\"{job_type}\",status=\"success\"}} 1"
+    )));
+  }
+
+  #[test]
   fn admin_collectors_are_appended_once() {
+    let _test_guard = test_guard();
     let collector: AdminMetricsCollector = Arc::new(|| {
       "# HELP concurrency_limit_queue_job_count_total gauge\nconcurrency_limit_queue_job_count_total 0"
         .to_string()
@@ -1418,6 +1755,7 @@ mod tests {
 
   #[test]
   fn label_values_are_escaped() {
+    let _test_guard = test_guard();
     record_http_request("v2", "GET", "/a\"b\\c", 200, 0.0, None);
     assert!(render_prometheus().contains("route=\"/a\\\"b\\\\c\""));
   }

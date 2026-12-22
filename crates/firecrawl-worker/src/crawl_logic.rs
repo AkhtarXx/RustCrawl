@@ -567,7 +567,7 @@ pub(crate) async fn run_crawl_sweeper(state: Arc<crate::WorkerState>) {
   }
 }
 
-async fn sweep_crawl(
+pub(crate) async fn sweep_crawl(
   state: &crate::WorkerState,
   crawl_id: &str,
   check_lost: bool,
@@ -580,7 +580,13 @@ async fn sweep_crawl(
     .await
     .map_err(crate::queue_error)?
   else {
-    // The stored crawl expired; there is nothing left to finish.
+    // The stored crawl expired while the crawl was still tracked: the
+    // finalizer records the missing document (crawl-state-metrics.ts) before
+    // dropping it from the sweep.
+    firecrawl_telemetry::record_crawl_state_missing(
+      firecrawl_telemetry::CrawlStateSite::Finalizer,
+      crawl_id,
+    );
     return store
       .untrack_active_crawl(crawl_id)
       .await

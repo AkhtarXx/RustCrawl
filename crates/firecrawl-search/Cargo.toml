@@ -9,6 +9,7 @@ version.workspace = true
 
 [dependencies]
 chrono.workspace = true
+firecrawl-telemetry = { path = "../firecrawl-telemetry" }
 firecrawl-types = { path = "../firecrawl-types" }
 kuchikiki.workspace = true
 rand.workspace = true

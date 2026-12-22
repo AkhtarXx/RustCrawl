@@ -1442,6 +1442,7 @@ name = "firecrawl-search"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "firecrawl-telemetry",
  "firecrawl-types",
  "kuchikiki",
  "rand 0.9.5",
