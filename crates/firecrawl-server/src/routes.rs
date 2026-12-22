@@ -225,10 +225,14 @@ fn admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
       post(c::admin_backfill_controller),
     )
     .route("/ops/metrics", get(c::admin_metrics_controller))
-    // The nuq backends this port replaced with BullMQ have no separate
-    // metrics; both endpoints answer with the queue metrics.
+    // `/ops/nuq-metrics` keeps the Redis queue metrics; `/ops/nuq-fdb-metrics`
+    // returns the FDB NuQ gauges when the FDB backend is selected and falls
+    // back to the same Redis metrics otherwise.
     .route("/ops/nuq-metrics", get(c::admin_metrics_controller))
-    .route("/ops/nuq-fdb-metrics", get(c::admin_metrics_controller))
+    .route(
+      "/ops/nuq-fdb-metrics",
+      get(c::admin_nuq_fdb_metrics_controller),
+    )
     .route("/ops/queues", get(c::admin_queues_controller))
     .route("/ops/queue-status", get(c::admin_queue_status_controller))
     .route_layer(from_fn_with_state(state, admin_auth_mw));

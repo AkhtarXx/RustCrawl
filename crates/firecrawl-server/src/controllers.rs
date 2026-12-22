@@ -26,6 +26,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{SecondsFormat, TimeZone, Utc};
 use firecrawl_crawler::{Crawler, CrawlerOptions, extract_base_domain};
+use firecrawl_queue::queue::QueueBackendKind;
 use firecrawl_queue::{ScrapeJob, ScrapeJobData, StoredCrawl};
 use firecrawl_scrape::internal::InternalOptions;
 use firecrawl_types::document::{False, True};
@@ -2410,20 +2411,51 @@ pub async fn health_controller() -> Json<Value> {
   Json(json!({ "status": "ok" }))
 }
 
-/// Readiness requires a writable connection to the queue's Redis.
+/// Readiness requires a writable connection to the crawl-state Redis and,
+/// when `NUQ_BACKEND=fdb` selected the FoundationDB queue backend, a
+/// responsive FoundationDB cluster (`nuqFdbHealthCheck`).
 pub async fn readiness_controller(State(state): State<Arc<AppState>>) -> Response {
-  if matches!(
-    tokio::time::timeout(Duration::from_secs(1), state.store.check_writable()).await,
-    Ok(Ok(()))
-  ) {
-    health_controller().await.into_response()
-  } else {
-    (
+  let store_check = state.store.check_writable();
+  match readiness_check(&state.queue, async {
+    store_check.await.map_err(|error| error.to_string())
+  })
+  .await
+  {
+    Ok(()) => health_controller().await.into_response(),
+    Err("fdb") => (
+      StatusCode::SERVICE_UNAVAILABLE,
+      Json(json!({ "status": "unready", "dependency": "fdb" })),
+    )
+      .into_response(),
+    Err(_) => (
       StatusCode::SERVICE_UNAVAILABLE,
       Json(json!({ "status": "unready", "dependency": "redis" })),
     )
-      .into_response()
+      .into_response(),
   }
+}
+
+/// Shared readiness decision used by [`readiness_controller`]: FDB queue
+/// readiness is checked first when selected, then the Redis crawl store.
+async fn readiness_check(
+  queue: &firecrawl_queue::QueueService,
+  store_check: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), &'static str> {
+  if queue.backend_kind() == QueueBackendKind::Fdb
+    && !matches!(
+      tokio::time::timeout(Duration::from_secs(1), queue.readiness()).await,
+      Ok(Ok(()))
+    )
+  {
+    return Err("fdb");
+  }
+  if !matches!(
+    tokio::time::timeout(Duration::from_secs(1), store_check).await,
+    Ok(Ok(()))
+  ) {
+    return Err("redis");
+  }
+  Ok(())
 }
 
 pub async fn root_controller() -> Json<Value> {
@@ -2530,6 +2562,26 @@ pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Res
   }
   text.push_str(&firecrawl_telemetry::admin_metrics_text());
   ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+}
+
+/// `nuqFdbGetMetrics` behind `/admin/ops/nuq-fdb-metrics`: FDB scrape queue
+/// status counts and the pending-jobs gauge when the FDB backend is active,
+/// otherwise the existing Redis queue metrics.
+pub async fn admin_nuq_fdb_metrics_controller(State(state): State<Arc<AppState>>) -> Response {
+  if state.queue.backend_kind() != QueueBackendKind::Fdb {
+    return admin_metrics_controller(State(state)).await;
+  }
+  match state.queue.backend_metrics().await {
+    Ok(text) => (
+      [(
+        header::CONTENT_TYPE,
+        "text/plain; version=0.0.4; charset=utf-8",
+      )],
+      text,
+    )
+      .into_response(),
+    Err(error) => queue_error(error).into_response(),
+  }
 }
 
 /// `concurrencyQueueBackfillController` from
@@ -2948,5 +3000,139 @@ mod tests {
   fn iso_format_matches_to_iso_string() {
     assert_eq!(iso_ms(0).as_deref(), Some("1970-01-01T00:00:00.000Z"));
     assert!(iso_ms(1_767_264_000_000).is_some());
+  }
+
+  #[derive(Debug)]
+  struct ReadyMockFdb {
+    healthy: std::sync::atomic::AtomicBool,
+  }
+
+  impl firecrawl_queue::queue::FdbQueueClient for ReadyMockFdb {
+    fn health(&self) -> firecrawl_queue::queue::FdbFuture<'_, i64> {
+      Box::pin(async move {
+        if self.healthy.load(std::sync::atomic::Ordering::SeqCst) {
+          Ok(1)
+        } else {
+          Err("fdb unavailable".to_string())
+        }
+      })
+    }
+
+    fn enqueue(
+      &self,
+      _queue: &str,
+      _job: firecrawl_queue::queue::FdbEnqueueJob,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(true) })
+    }
+
+    fn read_job(
+      &self,
+      _queue: &str,
+      _id: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, Option<firecrawl_queue::queue::FdbJobSnapshot>> {
+      Box::pin(async { Ok(None) })
+    }
+
+    fn claim_any(
+      &self,
+      _queue: &str,
+      _token: &str,
+      _ttl: Duration,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, Option<firecrawl_queue::queue::FdbClaimedJob>> {
+      Box::pin(async { Ok(None) })
+    }
+
+    fn claim(
+      &self,
+      _queue: &str,
+      _shard: u32,
+      _token: &str,
+      _ttl: Duration,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, Option<firecrawl_queue::queue::FdbClaimedJob>> {
+      Box::pin(async { Ok(None) })
+    }
+
+    fn create_group(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _owner: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(true) })
+    }
+
+    fn renew(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _token: &str,
+      _ttl: Duration,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn finish(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _token: &str,
+      _outcome: firecrawl_queue::queue::FdbJobOutcome,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn requeue_expired(
+      &self,
+      _queue: &str,
+      _id: &str,
+      _expiry_ms: i64,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, bool> {
+      Box::pin(async { Ok(false) })
+    }
+
+    fn counts(
+      &self,
+      _queue: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, firecrawl_queue::queue::FdbQueueCounts> {
+      Box::pin(async { Ok(firecrawl_queue::queue::FdbQueueCounts::default()) })
+    }
+
+    fn sweep_expired(
+      &self,
+      _queue: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, firecrawl_queue::queue::FdbSweepSummary> {
+      Box::pin(async { Ok(firecrawl_queue::queue::FdbSweepSummary::default()) })
+    }
+
+    fn ready_shards(
+      &self,
+      _queue: &str,
+    ) -> firecrawl_queue::queue::FdbFuture<'_, Option<Vec<u32>>> {
+      Box::pin(async { Ok(Some(Vec::new())) })
+    }
+  }
+
+  #[tokio::test]
+  async fn readiness_checks_fdb_then_redis_store() {
+    let mock = Arc::new(ReadyMockFdb {
+      healthy: std::sync::atomic::AtomicBool::new(true),
+    });
+    let queue = firecrawl_queue::QueueService::connect_fdb(
+      mock.clone(),
+      firecrawl_queue::queue::FdbQueueOptions::default(),
+    );
+    assert_eq!(readiness_check(&queue, async { Ok(()) }).await, Ok(()));
+    mock
+      .healthy
+      .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(readiness_check(&queue, async { Ok(()) }).await, Err("fdb"));
+    mock
+      .healthy
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+      readiness_check(&queue, async { Err("redis down".to_string()) }).await,
+      Err("redis")
+    );
   }
 }

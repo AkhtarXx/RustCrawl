@@ -15,6 +15,7 @@ use crate::WorkerState;
 pub(crate) async fn serve(state: Arc<WorkerState>) {
   let address = (state.config.host.clone(), state.config.worker_port);
   let router = Router::new()
+    .route("/health", get(liveness))
     .route("/liveness", get(liveness))
     .route(
       "/metrics",

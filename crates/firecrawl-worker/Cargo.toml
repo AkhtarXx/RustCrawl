@@ -7,9 +7,16 @@ publish.workspace = true
 repository.workspace = true
 version.workspace = true
 
+[features]
+# Native FoundationDB NuQ backend (Linux; links libfdb_c through
+# firecrawl-nuq-fdb). Off by default so the Redis build stays portable.
+fdb-native = ["dep:firecrawl-nuq-fdb", "dep:foundationdb", "firecrawl-nuq-fdb/native"]
+
 [dependencies]
 firecrawl-core = { path = "../firecrawl-core" }
 firecrawl-crawler = { path = "../firecrawl-crawler" }
+firecrawl-nuq-fdb = { path = "../firecrawl-nuq-fdb", default-features = false, optional = true }
+foundationdb = { version = "=0.11.0", default-features = false, features = ["embedded-fdb-include", "fdb-7_3"], optional = true }
 firecrawl-queue = { path = "../firecrawl-queue" }
 firecrawl-scrape = { path = "../firecrawl-scrape" }
 firecrawl-telemetry = { path = "../firecrawl-telemetry" }
@@ -22,6 +29,7 @@ psl.workspace = true
 rand.workspace = true
 redis.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -46,5 +54,18 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
-[lints]
-workspace = true
+# The workspace forbids unsafe code. The native FDB adapter needs the single
+# audited FoundationDB network boot call (same exception as
+# firecrawl-nuq-fdb/src/main.rs), so this crate mirrors the workspace lints
+# with `unsafe_code = "deny"` and an explicit allow at that call site only.
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+large_futures = "warn"
+panic = "deny"
+unwrap_used = "deny"

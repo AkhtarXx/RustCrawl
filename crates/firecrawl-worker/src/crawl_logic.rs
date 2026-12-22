@@ -478,6 +478,28 @@ async fn run_sitemap_job(
   Ok(json!({ "success": true }))
 }
 
+/// Finishes a crawl by id from the stored crawl document. Used by the FDB
+/// worker's `crawl_finished` queue loop, the FDB counterpart of
+/// `processFinishCrawlJobInternal` resolving the group's crawl.
+pub(crate) async fn finish_crawl_by_id(
+  state: &crate::WorkerState,
+  crawl_id: &str,
+) -> Result<(), crate::WorkerError> {
+  let Some(sc) = state
+    .store
+    .get_crawl(crawl_id)
+    .await
+    .map_err(crate::queue_error)?
+  else {
+    return Err(crate::WorkerError::InvalidJob(format!(
+      "crawl_finished job references missing crawl {crawl_id}"
+    )));
+  };
+  let stored =
+    serde_json::to_value(&sc).map_err(|err| crate::WorkerError::InvalidJob(err.to_string()))?;
+  finish_crawl_super(state, crawl_id, &stored).await
+}
+
 /// `finishCrawlSuper` from crawl-logic.ts, reduced to the self-host v1
 /// (v2 API) path: mark the crawl finished, then fire the completion webhook
 /// with empty data. Sitemap-only crawls finish here too — their completion
@@ -645,7 +667,12 @@ async fn release_lost_jobs(
     .map(|id| (id, false))
     .chain(sitemaps.into_iter().map(|id| (id, true)));
   for (job_id, is_sitemap) in jobs {
-    let job_state = state.queue.scrape_queue().get_job_state(&job_id).await?;
+    let job_state = state
+      .queue
+      .scrape_queue()
+      .get_job_state(&job_id)
+      .await
+      .map_err(crate::queue_error)?;
     if !matches!(
       job_state,
       JobState::Completed | JobState::Failed | JobState::Unknown
@@ -672,7 +699,8 @@ async fn release_lost_jobs(
           .queue
           .scrape_queue()
           .get_job(&job_id)
-          .await?
+          .await
+          .map_err(crate::queue_error)?
           .is_some_and(|job| {
             serde_json::from_str::<firecrawl_types::Document>(job.returnvalue()).is_ok()
           })
