@@ -578,6 +578,23 @@ pub enum PdfMode {
   Auto,
 }
 
+/// ISO-3166-1 alpha-2 codes of `countries` in the pinned
+/// `apps/api/src/lib/validate-country.ts` (250 entries), lowercased and in
+/// sorted order. `locationSchema` accepts these plus the two Firecrawl
+/// pseudo-codes `us-generic` and `us-whitelist`.
+const COUNTRY_CODES: &str = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw py qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw";
+
+/// The `locationSchema` country refine: a valid ISO-3166-1 alpha-2 code from
+/// the pinned `countries` table (case-insensitive), or one of the two
+/// Firecrawl pseudo-codes.
+pub fn is_valid_country_code(value: &str) -> bool {
+  let lower = value.to_ascii_lowercase();
+  matches!(lower.as_str(), "us-generic" | "us-whitelist")
+    || COUNTRY_CODES
+      .split_ascii_whitespace()
+      .any(|code| code == lower)
+}
+
 /// Geolocation, from `locationSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -899,13 +916,9 @@ impl ScrapeOptions {
     }
     if let Some(location) = &self.location
       && let Some(country) = &location.country
+      && !is_valid_country_code(country)
     {
-      let upper = country.to_ascii_uppercase();
-      let special = ["us-generic", "us-whitelist"].contains(&country.to_ascii_lowercase().as_str());
-      let iso2 = upper.len() == 2 && upper.bytes().all(|byte| byte.is_ascii_alphabetic());
-      if !(special || iso2) {
-        return Err("Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.".into());
-      }
+      return Err("Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.".into());
     }
     if let Some(Format::Screenshot {
       capture,
@@ -2077,10 +2090,7 @@ fn validate_location(value: &serde_json::Value, issues: &mut Vec<ValidationIssue
     let country_path = child_path(&path, "country");
     match country.as_str() {
       Some(text) => {
-        let upper = text.to_ascii_uppercase();
-        let special = ["us-generic", "us-whitelist"].contains(&text.to_ascii_lowercase().as_str());
-        let iso2 = upper.len() == 2 && upper.bytes().all(|byte| byte.is_ascii_alphabetic());
-        if !(special || iso2) {
+        if !is_valid_country_code(text) {
           issues.push(ValidationIssue::custom(
             country_path,
             "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.",
@@ -2332,6 +2342,1121 @@ pub fn validate_scrape_request_wire(value: &serde_json::Value) -> Vec<Validation
       }
       if let Some(issue) = wait_for_refine_issue(obj) {
         issues.push(issue);
+      }
+    }
+  }
+  issues
+}
+
+fn issue_with_code(
+  code: &str,
+  path: Vec<serde_json::Value>,
+  message: impl Into<String>,
+) -> ValidationIssue {
+  ValidationIssue {
+    code: code.to_string(),
+    path,
+    message: message.into(),
+    keys: None,
+  }
+}
+
+fn prefix_issues(
+  mut issues: Vec<ValidationIssue>,
+  prefix: &[serde_json::Value],
+) -> Vec<ValidationIssue> {
+  if prefix.is_empty() {
+    return issues;
+  }
+  for issue in &mut issues {
+    let mut path = prefix.to_vec();
+    path.append(&mut issue.path);
+    issue.path = path;
+  }
+  issues
+}
+
+fn validate_url_text(url: &str, path: Vec<serde_json::Value>, issues: &mut Vec<ValidationIssue>) {
+  let has_protocol = url.contains("://")
+    || url.split_once(':').is_some_and(|(scheme, _)| {
+      !scheme.is_empty()
+        && scheme
+          .chars()
+          .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    });
+  let http_prefix = url
+    .get(..7)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+  let https_prefix = url
+    .get(..8)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+  if has_protocol && !http_prefix && !https_prefix {
+    issues.push(ValidationIssue::custom(
+      path,
+      "URL uses unsupported protocol",
+    ));
+    return;
+  }
+  let normalized = if has_protocol {
+    url.to_string()
+  } else {
+    format!("http://{url}")
+  };
+  if url::Url::parse(&normalized).is_err() {
+    issues.push(ValidationIssue::custom(path, "Invalid URL"));
+  }
+}
+
+fn validate_required_url(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let path = vec![serde_json::Value::String(key.to_string())];
+  match obj.get(key) {
+    Some(serde_json::Value::String(url)) => validate_url_text(url, path, issues),
+    other => issues.push(ValidationIssue::invalid_type(path, "string", other)),
+  }
+}
+
+fn validate_optional_integration(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(integration) = obj.get("integration") else {
+    return;
+  };
+  let path = child_path(base, "integration");
+  match integration.as_str() {
+    Some(text) if text.starts_with('_') || INTEGRATIONS.contains(&text) => {}
+    Some(_) => issues.push(ValidationIssue::invalid_value(
+      path,
+      "a known integration or one prefixed with '_'",
+      Some(integration),
+    )),
+    None => issues.push(ValidationIssue::invalid_type(
+      path,
+      "string",
+      Some(integration),
+    )),
+  }
+}
+
+fn check_optional_number(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if let Some(value) = obj.get(key)
+    && !value.is_number()
+  {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "number",
+      Some(value),
+    ));
+  }
+}
+
+fn validate_number_bounds(
+  value: &serde_json::Value,
+  path: Vec<serde_json::Value>,
+  min: Option<f64>,
+  max: Option<f64>,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(number) = value.as_f64().filter(|n| n.is_finite()) else {
+    issues.push(ValidationIssue::invalid_type(path, "number", Some(value)));
+    return;
+  };
+  if let Some(min) = min
+    && number < min
+  {
+    issues.push(ValidationIssue::too_small(path, min));
+    return;
+  }
+  if let Some(max) = max
+    && number > max
+  {
+    issues.push(ValidationIssue::too_big(path, max));
+  }
+}
+
+fn validate_positive_number(
+  value: &serde_json::Value,
+  path: Vec<serde_json::Value>,
+  max: Option<f64>,
+  max_message: Option<&str>,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(number) = value.as_f64().filter(|n| n.is_finite()) else {
+    issues.push(ValidationIssue::invalid_type(path, "number", Some(value)));
+    return;
+  };
+  if number <= 0.0 {
+    issues.push(issue_with_code(
+      "too_small",
+      path,
+      "Too small: expected number to be >0",
+    ));
+    return;
+  }
+  if let Some(max) = max
+    && number > max
+  {
+    let message = max_message
+      .map(str::to_string)
+      .unwrap_or_else(|| format!("Too big: expected number to be <={max}"));
+    issues.push(issue_with_code("too_big", path, message));
+  }
+}
+
+fn validate_positive_int(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  max: Option<i64>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get(key) else {
+    return;
+  };
+  let path = child_path(base, key);
+  let Some(number) = is_json_int(value) else {
+    issues.push(ValidationIssue::invalid_type(path, "integer", Some(value)));
+    return;
+  };
+  if number <= 0 {
+    issues.push(issue_with_code(
+      "too_small",
+      path,
+      "Too small: expected number to be >0",
+    ));
+  } else if let Some(max) = max
+    && number > max
+  {
+    issues.push(ValidationIssue::too_big(path, max));
+  }
+}
+
+const MAX_PATH_PATTERNS: usize = 1000;
+const MAX_PATH_PATTERN_LENGTH: usize = 2000;
+const MAX_TOTAL_PATH_PATTERNS: usize = 1000;
+const MAX_TOTAL_PATH_PATTERN_CHARS: usize = 100_000;
+
+fn validate_path_patterns_wire(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let mut all_strings = true;
+  let mut field_cap = false;
+  for key in ["includePaths", "excludePaths"] {
+    let Some(value) = obj.get(key) else {
+      continue;
+    };
+    let path = child_path(base, key);
+    let Some(items) = value.as_array() else {
+      all_strings = false;
+      issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+      continue;
+    };
+    if items.len() > MAX_PATH_PATTERNS {
+      field_cap = true;
+      issues.push(issue_with_code(
+        "too_big",
+        path.clone(),
+        format!("Too big: expected array to have <={MAX_PATH_PATTERNS} items"),
+      ));
+    }
+    for (index, item) in items.iter().enumerate() {
+      let item_path = index_path(&path, index);
+      match item.as_str() {
+        Some(pattern) if pattern.len() > MAX_PATH_PATTERN_LENGTH => {
+          field_cap = true;
+          issues.push(issue_with_code(
+            "too_big",
+            item_path,
+            format!(
+              "Each includePaths/excludePaths pattern must be at most {MAX_PATH_PATTERN_LENGTH} characters."
+            ),
+          ));
+        }
+        Some(_) => {}
+        None => {
+          all_strings = false;
+          issues.push(ValidationIssue::invalid_type(
+            item_path,
+            "string",
+            Some(item),
+          ));
+        }
+      }
+    }
+  }
+  if !all_strings || field_cap {
+    return;
+  }
+  let include: Vec<&str> = obj
+    .get("includePaths")
+    .and_then(serde_json::Value::as_array)
+    .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+    .unwrap_or_default();
+  let exclude: Vec<&str> = obj
+    .get("excludePaths")
+    .and_then(serde_json::Value::as_array)
+    .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+    .unwrap_or_default();
+  let total_count = include.len().saturating_add(exclude.len());
+  if total_count > MAX_TOTAL_PATH_PATTERNS {
+    issues.push(ValidationIssue::custom(
+      base.to_vec(),
+      format!(
+        "includePaths and excludePaths together accept at most {MAX_TOTAL_PATH_PATTERNS} patterns (got {total_count})."
+      ),
+    ));
+    return;
+  }
+  let total_chars = include
+    .iter()
+    .chain(exclude.iter())
+    .fold(0usize, |sum, pattern| sum.saturating_add(pattern.len()));
+  if total_chars > MAX_TOTAL_PATH_PATTERN_CHARS {
+    issues.push(ValidationIssue::custom(
+      base.to_vec(),
+      format!(
+        "includePaths and excludePaths together accept at most {MAX_TOTAL_PATH_PATTERN_CHARS} characters of patterns (got {total_chars})."
+      ),
+    ));
+  }
+}
+
+fn validate_webhook_wire(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get("webhook") else {
+    return;
+  };
+  if value.is_null() {
+    return;
+  }
+  let path = child_path(base, "webhook");
+  match value {
+    serde_json::Value::String(url) => {
+      if url::Url::parse(url).is_err() {
+        issues.push(ValidationIssue::custom(path, "Invalid URL"));
+      }
+    }
+    serde_json::Value::Object(fields) => {
+      check_keys(
+        fields,
+        &["url", "headers", "metadata", "events"],
+        &path,
+        issues,
+      );
+      match fields.get("url") {
+        Some(serde_json::Value::String(url)) => {
+          if url::Url::parse(url).is_err() {
+            issues.push(ValidationIssue::custom(
+              child_path(&path, "url"),
+              "Invalid URL",
+            ));
+          }
+        }
+        Some(other) => issues.push(ValidationIssue::invalid_type(
+          child_path(&path, "url"),
+          "string",
+          Some(other),
+        )),
+        None => issues.push(ValidationIssue::invalid_type(
+          child_path(&path, "url"),
+          "string",
+          None,
+        )),
+      }
+      for key in ["headers", "metadata"] {
+        if let Some(value) = fields.get(key) {
+          check_headers(value, child_path(&path, key), issues);
+        }
+      }
+      if let Some(events) = fields.get("events") {
+        let events_path = child_path(&path, "events");
+        match events.as_array() {
+          Some(items) => {
+            for (index, item) in items.iter().enumerate() {
+              match item.as_str() {
+                Some(event) if ["completed", "failed", "page", "started"].contains(&event) => {}
+                Some(_) => issues.push(ValidationIssue::invalid_value(
+                  index_path(&events_path, index),
+                  "'completed' | 'failed' | 'page' | 'started'",
+                  Some(item),
+                )),
+                None => issues.push(ValidationIssue::invalid_type(
+                  index_path(&events_path, index),
+                  "string",
+                  Some(item),
+                )),
+              }
+            }
+          }
+          None => issues.push(ValidationIssue::invalid_type(
+            events_path,
+            "array",
+            Some(events),
+          )),
+        }
+      }
+      if fields
+        .get("headers")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|headers| {
+          headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("x-firecrawl-signature"))
+        })
+      {
+        issues.push(ValidationIssue::custom(
+          path,
+          "The following headers are not allowed: x-firecrawl-signature",
+        ));
+      }
+    }
+    other => issues.push(ValidationIssue::invalid_type(
+      path,
+      "string or object",
+      Some(other),
+    )),
+  }
+}
+
+fn validate_uuid_wire(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get(key) else {
+    return;
+  };
+  let path = child_path(base, key);
+  let Some(text) = value.as_str() else {
+    issues.push(ValidationIssue::invalid_type(path, "string", Some(value)));
+    return;
+  };
+  let bytes = text.as_bytes();
+  let valid = bytes.len() == 36
+    && bytes.iter().enumerate().all(|(index, byte)| {
+      if matches!(index, 8 | 13 | 18 | 23) {
+        *byte == b'-'
+      } else {
+        byte.is_ascii_hexdigit()
+      }
+    });
+  if !valid {
+    issues.push(ValidationIssue::custom(path, "Invalid UUID"));
+  }
+}
+
+fn validate_nested_scrape_options(
+  value: &serde_json::Value,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  match value.as_object() {
+    Some(obj) => {
+      let mut nested = validate_options_fields(obj, &[]);
+      if nested.is_empty() {
+        scrape_options_refinements(obj, &mut nested);
+      }
+      issues.extend(prefix_issues(nested, base));
+    }
+    None => issues.push(ValidationIssue::invalid_type(
+      base.to_vec(),
+      "object",
+      Some(value),
+    )),
+  }
+}
+
+const CRAWL_WIRE_KEYS: &[&str] = &[
+  "url",
+  "origin",
+  "integration",
+  "scrapeOptions",
+  "webhook",
+  "limit",
+  "maxConcurrency",
+  "zeroDataRetention",
+  "prompt",
+  "includePaths",
+  "excludePaths",
+  "maxDiscoveryDepth",
+  "crawlEntireDomain",
+  "allowExternalLinks",
+  "allowSubdomains",
+  "ignoreRobotsTxt",
+  "robotsUserAgent",
+  "sitemap",
+  "deduplicateSimilarURLs",
+  "ignoreQueryParameters",
+  "regexOnFullURL",
+  "delay",
+];
+
+const BATCH_WIRE_KEYS: &[&str] = &[
+  "urls",
+  "origin",
+  "integration",
+  "webhook",
+  "appendToId",
+  "ignoreInvalidURLs",
+  "maxConcurrency",
+  "zeroDataRetention",
+];
+
+const MAP_WIRE_KEYS: &[&str] = &[
+  "url",
+  "origin",
+  "integration",
+  "includeSubdomains",
+  "ignoreQueryParameters",
+  "search",
+  "sitemap",
+  "limit",
+  "timeout",
+  "useMock",
+  "filterByPath",
+  "location",
+  "headers",
+  "includePaths",
+  "excludePaths",
+  "maxDiscoveryDepth",
+  "crawlEntireDomain",
+  "allowExternalLinks",
+  "allowSubdomains",
+  "ignoreRobotsTxt",
+  "robotsUserAgent",
+  "deduplicateSimilarURLs",
+  "regexOnFullURL",
+  "delay",
+];
+
+const SEARCH_WIRE_KEYS: &[&str] = &[
+  "query",
+  "limit",
+  "tbs",
+  "date",
+  "filter",
+  "sources",
+  "categories",
+  "includeDomains",
+  "excludeDomains",
+  "lang",
+  "safe",
+  "country",
+  "location",
+  "origin",
+  "integration",
+  "timeout",
+  "ignoreInvalidURLs",
+  "asyncScraping",
+  "scrapeOptions",
+];
+
+const SEARCH_SCRAPE_FORMATS: &[&str] = &[
+  "markdown",
+  "html",
+  "rawHtml",
+  "links",
+  "emails",
+  "phoneNumbers",
+  "parse",
+  "images",
+  "summary",
+  "json",
+  "question",
+  "query",
+  "screenshot",
+];
+
+fn validate_delay_wire(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if let Some(value) = obj.get("delay") {
+    validate_positive_number(
+      value,
+      child_path(base, "delay"),
+      Some(60.0),
+      Some("The delay parameter is measured in seconds and cannot exceed 60 seconds."),
+      issues,
+    );
+  }
+}
+
+/// Validates a v2 crawl request body, aggregating every field issue with its
+/// zod-style path. Mirrors `crawlRequestSchema` (`crawlerOptions.extend({...})`
+/// plus the ZDR/image-file and waitFor refinements).
+pub fn validate_crawl_request_wire(value: &serde_json::Value) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let empty: Vec<serde_json::Value> = Vec::new();
+  let mut issues = Vec::new();
+  validate_path_patterns_wire(obj, &empty, &mut issues);
+  check_optional_number(obj, "maxDiscoveryDepth", &empty, &mut issues);
+  check_optional_number(obj, "limit", &empty, &mut issues);
+  check_optional_bool(obj, "crawlEntireDomain", &empty, &mut issues);
+  check_optional_bool(obj, "allowExternalLinks", &empty, &mut issues);
+  check_optional_bool(obj, "allowSubdomains", &empty, &mut issues);
+  check_optional_bool(obj, "ignoreRobotsTxt", &empty, &mut issues);
+  check_optional_string(obj, "robotsUserAgent", &empty, &mut issues);
+  check_optional_enum(
+    obj,
+    "sitemap",
+    &["skip", "include", "only"],
+    &empty,
+    &mut issues,
+  );
+  check_optional_bool(obj, "deduplicateSimilarURLs", &empty, &mut issues);
+  check_optional_bool(obj, "ignoreQueryParameters", &empty, &mut issues);
+  check_optional_bool(obj, "regexOnFullURL", &empty, &mut issues);
+  validate_delay_wire(obj, &empty, &mut issues);
+  validate_required_url(obj, "url", &mut issues);
+  check_optional_string(obj, "origin", &empty, &mut issues);
+  validate_optional_integration(obj, &empty, &mut issues);
+  if let Some(scrape_options) = obj.get("scrapeOptions") {
+    validate_nested_scrape_options(
+      scrape_options,
+      &[serde_json::Value::String("scrapeOptions".to_string())],
+      &mut issues,
+    );
+  }
+  validate_webhook_wire(obj, &empty, &mut issues);
+  validate_positive_int(obj, "maxConcurrency", None, &empty, &mut issues);
+  check_optional_bool(obj, "zeroDataRetention", &empty, &mut issues);
+  if let Some(prompt) = obj.get("prompt") {
+    let path = vec![serde_json::Value::String("prompt".to_string())];
+    match prompt.as_str() {
+      Some(text) if text.encode_utf16().count() > 10_000 => {
+        issues.push(ValidationIssue::too_big(path, 10_000));
+      }
+      Some(_) => {}
+      None => issues.push(ValidationIssue::invalid_type(path, "string", Some(prompt))),
+    }
+  }
+  check_keys(obj, CRAWL_WIRE_KEYS, &empty, &mut issues);
+  if issues.is_empty()
+    && obj
+      .get("zeroDataRetention")
+      .and_then(serde_json::Value::as_bool)
+      == Some(true)
+    && has_image_file_enrichment(
+      obj
+        .get("scrapeOptions")
+        .and_then(|options| options.get("formats")),
+    )
+  {
+    issues.push(ValidationIssue::custom(
+      vec![
+        serde_json::Value::String("scrapeOptions".to_string()),
+        serde_json::Value::String("formats".to_string()),
+      ],
+      "Image file hosting (enrich: 'file') cannot be used with zeroDataRetention",
+    ));
+  }
+  issues
+}
+
+/// Validates a v2 batch scrape request body, aggregating the flattened scrape
+/// options and batch fields with their paths.
+pub fn validate_batch_scrape_request_wire(value: &serde_json::Value) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let empty: Vec<serde_json::Value> = Vec::new();
+  let mut issues = validate_options_fields(obj, BATCH_WIRE_KEYS);
+  let mut request_issues = Vec::new();
+  let urls_path = vec![serde_json::Value::String("urls".to_string())];
+  match obj.get("urls") {
+    Some(serde_json::Value::Array(items)) => {
+      if items.is_empty() {
+        request_issues.push(issue_with_code(
+          "too_small",
+          urls_path.clone(),
+          "Too small: expected array to have >=1 items",
+        ));
+      }
+      for (index, item) in items.iter().enumerate() {
+        let item_path = index_path(&urls_path, index);
+        match item.as_str() {
+          Some(url) => validate_url_text(url, item_path, &mut request_issues),
+          None => request_issues.push(ValidationIssue::invalid_type(
+            item_path,
+            "string",
+            Some(item),
+          )),
+        }
+      }
+    }
+    Some(other) => request_issues.push(ValidationIssue::invalid_type(
+      urls_path,
+      "array",
+      Some(other),
+    )),
+    None => request_issues.push(ValidationIssue::invalid_type(urls_path, "array", None)),
+  }
+  check_optional_string(obj, "origin", &empty, &mut request_issues);
+  validate_optional_integration(obj, &empty, &mut request_issues);
+  validate_webhook_wire(obj, &empty, &mut request_issues);
+  validate_uuid_wire(obj, "appendToId", &empty, &mut request_issues);
+  check_optional_bool(obj, "ignoreInvalidURLs", &empty, &mut request_issues);
+  validate_positive_int(obj, "maxConcurrency", None, &empty, &mut request_issues);
+  check_optional_bool(obj, "zeroDataRetention", &empty, &mut request_issues);
+  issues.extend(request_issues);
+  if issues.is_empty() {
+    scrape_options_refinements(obj, &mut issues);
+    if issues.is_empty()
+      && obj
+        .get("zeroDataRetention")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+      && has_image_file_enrichment(obj.get("formats"))
+    {
+      issues.push(ValidationIssue::custom(
+        vec![serde_json::Value::String("formats".to_string())],
+        "Image file hosting (enrich: 'file') cannot be used with zeroDataRetention",
+      ));
+    }
+  }
+  issues
+}
+
+/// Validates a v2 map request body (`mapRequestSchemaBase`), including the
+/// full pinned location country table.
+pub fn validate_map_request_wire(value: &serde_json::Value) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let empty: Vec<serde_json::Value> = Vec::new();
+  let mut issues = Vec::new();
+  validate_path_patterns_wire(obj, &empty, &mut issues);
+  check_optional_number(obj, "maxDiscoveryDepth", &empty, &mut issues);
+  if let Some(limit) = obj.get("limit") {
+    validate_number_bounds(
+      limit,
+      vec![serde_json::Value::String("limit".to_string())],
+      Some(1.0),
+      Some(100_000.0),
+      &mut issues,
+    );
+  }
+  check_optional_bool(obj, "crawlEntireDomain", &empty, &mut issues);
+  check_optional_bool(obj, "allowExternalLinks", &empty, &mut issues);
+  check_optional_bool(obj, "allowSubdomains", &empty, &mut issues);
+  check_optional_bool(obj, "ignoreRobotsTxt", &empty, &mut issues);
+  check_optional_string(obj, "robotsUserAgent", &empty, &mut issues);
+  check_optional_bool(obj, "deduplicateSimilarURLs", &empty, &mut issues);
+  check_optional_bool(obj, "regexOnFullURL", &empty, &mut issues);
+  validate_delay_wire(obj, &empty, &mut issues);
+  validate_required_url(obj, "url", &mut issues);
+  check_optional_string(obj, "origin", &empty, &mut issues);
+  validate_optional_integration(obj, &empty, &mut issues);
+  check_optional_bool(obj, "includeSubdomains", &empty, &mut issues);
+  check_optional_bool(obj, "ignoreQueryParameters", &empty, &mut issues);
+  check_optional_string(obj, "search", &empty, &mut issues);
+  check_optional_enum(
+    obj,
+    "sitemap",
+    &["skip", "include", "only"],
+    &empty,
+    &mut issues,
+  );
+  if let Some(timeout) = obj.get("timeout") {
+    validate_positive_number(
+      timeout,
+      vec![serde_json::Value::String("timeout".to_string())],
+      None,
+      None,
+      &mut issues,
+    );
+  }
+  check_optional_string(obj, "useMock", &empty, &mut issues);
+  check_optional_bool(obj, "filterByPath", &empty, &mut issues);
+  if let Some(location) = obj.get("location") {
+    validate_location(location, &mut issues);
+  }
+  if let Some(headers) = obj.get("headers") {
+    check_headers(
+      headers,
+      vec![serde_json::Value::String("headers".to_string())],
+      &mut issues,
+    );
+  }
+  check_keys(obj, MAP_WIRE_KEYS, &empty, &mut issues);
+  issues
+}
+
+fn is_iso_date_shape(value: &str) -> bool {
+  let bytes = value.as_bytes();
+  bytes.len() == 10
+    && bytes[4] == b'-'
+    && bytes[7] == b'-'
+    && bytes
+      .iter()
+      .enumerate()
+      .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+fn is_valid_calendar_date(value: &str) -> bool {
+  let bytes = value.as_bytes();
+  if bytes.len() != 10 {
+    return false;
+  }
+  let parse = |range: std::ops::Range<usize>| -> Option<u32> {
+    value.get(range).and_then(|part| part.parse().ok())
+  };
+  let (Some(year), Some(month), Some(day)) = (parse(0..4), parse(5..7), parse(8..10)) else {
+    return false;
+  };
+  if year < 1000 || !(1..=12).contains(&month) {
+    return false;
+  }
+  let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  let days = match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 if leap => 29,
+    2 => 28,
+    _ => return false,
+  };
+  (1..=days).contains(&day)
+}
+
+fn validate_date_wire(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let base = vec![serde_json::Value::String("date".to_string())];
+  let Some(fields) = value.as_object() else {
+    issues.push(ValidationIssue::invalid_type(base, "object", Some(value)));
+    return;
+  };
+  let start = issues.len();
+  check_keys(fields, &["from", "to"], &base, issues);
+  for key in ["from", "to"] {
+    let Some(field) = fields.get(key) else {
+      continue;
+    };
+    let path = child_path(&base, key);
+    match field.as_str() {
+      Some(text) if !is_iso_date_shape(text) => {
+        issues.push(ValidationIssue::custom(
+          path,
+          "Date must be in YYYY-MM-DD format",
+        ));
+      }
+      Some(text) if !is_valid_calendar_date(text) => {
+        issues.push(ValidationIssue::custom(
+          path,
+          "Date must be a valid calendar date",
+        ));
+      }
+      Some(_) => {}
+      None => issues.push(ValidationIssue::invalid_type(path, "string", Some(field))),
+    }
+  }
+  if issues.len() != start {
+    return;
+  }
+  let from = fields.get("from").and_then(serde_json::Value::as_str);
+  let to = fields.get("to").and_then(serde_json::Value::as_str);
+  if from.is_none() && to.is_none() {
+    issues.push(ValidationIssue::custom(
+      base,
+      "date must specify at least one of from or to",
+    ));
+  } else if let (Some(from), Some(to)) = (from, to)
+    && from > to
+  {
+    issues.push(ValidationIssue::custom(
+      base,
+      "date.from must be on or before date.to",
+    ));
+  }
+}
+
+fn validate_sources_wire(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let base = vec![serde_json::Value::String("sources".to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(base, "array", Some(value)));
+    return;
+  };
+  for (index, item) in items.iter().enumerate() {
+    let path = index_path(&base, index);
+    match item {
+      serde_json::Value::String(kind) => {
+        if !["web", "images", "news", "papers"].contains(&kind.as_str()) {
+          issues.push(ValidationIssue::invalid_value(
+            path,
+            "'web' | 'images' | 'news'",
+            Some(item),
+          ));
+        }
+      }
+      serde_json::Value::Object(fields) => {
+        match fields.get("type").and_then(serde_json::Value::as_str) {
+          Some("web") => {
+            check_keys(
+              fields,
+              &["type", "tbs", "filter", "lang", "country", "location"],
+              &path,
+              issues,
+            );
+            for key in ["tbs", "filter", "lang", "country", "location"] {
+              if let Some(field) = fields.get(key)
+                && !field.is_string()
+              {
+                issues.push(ValidationIssue::invalid_type(
+                  child_path(&path, key),
+                  "string",
+                  Some(field),
+                ));
+              }
+            }
+          }
+          Some("images" | "news" | "papers") => {
+            check_keys(fields, &["type"], &path, issues);
+          }
+          Some(_) => issues.push(ValidationIssue::invalid_value(
+            child_path(&path, "type"),
+            "'web' | 'images' | 'news'",
+            fields.get("type"),
+          )),
+          None => issues.push(ValidationIssue::invalid_type(
+            child_path(&path, "type"),
+            "string",
+            fields.get("type"),
+          )),
+        }
+      }
+      other => issues.push(ValidationIssue::invalid_type(
+        path,
+        "string or object",
+        Some(other),
+      )),
+    }
+  }
+}
+
+fn validate_categories_wire(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let base = vec![serde_json::Value::String("categories".to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(base, "array", Some(value)));
+    return;
+  };
+  let mut saw_string = false;
+  let mut saw_object = false;
+  for (index, item) in items.iter().enumerate() {
+    let path = index_path(&base, index);
+    match item {
+      serde_json::Value::String(kind) => {
+        saw_string = true;
+        if kind != "pdf" {
+          issues.push(ValidationIssue::invalid_value(path, "'pdf'", Some(item)));
+        }
+      }
+      serde_json::Value::Object(fields) => {
+        saw_object = true;
+        check_keys(fields, &["type"], &path, issues);
+        match fields.get("type").and_then(serde_json::Value::as_str) {
+          Some("pdf") => {}
+          Some(_) => issues.push(ValidationIssue::invalid_value(
+            child_path(&path, "type"),
+            "'pdf'",
+            fields.get("type"),
+          )),
+          None => issues.push(ValidationIssue::invalid_type(
+            child_path(&path, "type"),
+            "string",
+            fields.get("type"),
+          )),
+        }
+      }
+      other => issues.push(ValidationIssue::invalid_type(
+        path,
+        "string or object",
+        Some(other),
+      )),
+    }
+  }
+  if saw_string && saw_object {
+    issues.push(ValidationIssue::custom(
+      base,
+      "categories must be all strings or all objects",
+    ));
+  }
+}
+
+fn is_valid_search_domain(value: &str) -> bool {
+  let value = value.trim().to_ascii_lowercase();
+  if value.is_empty() || value.chars().count() > 253 {
+    return false;
+  }
+  let labels: Vec<&str> = value.split('.').collect();
+  if labels.len() < 2 {
+    return false;
+  }
+  let label_ok = |label: &str, allow_single: bool| {
+    let len = label.len();
+    len >= if allow_single { 1 } else { 2 }
+      && len <= 63
+      && !label.starts_with('-')
+      && !label.ends_with('-')
+      && label
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+  };
+  labels
+    .iter()
+    .enumerate()
+    .all(|(index, label)| label_ok(label, index + 1 < labels.len()))
+}
+
+fn validate_domain_array_wire(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get(key) else {
+    return;
+  };
+  let base = vec![serde_json::Value::String(key.to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(base, "array", Some(value)));
+    return;
+  };
+  for (index, item) in items.iter().enumerate() {
+    let path = index_path(&base, index);
+    match item.as_str() {
+      Some(domain) if !is_valid_search_domain(domain) => {
+        issues.push(ValidationIssue::custom(
+          path,
+          "Domain must be a valid hostname without protocol or path",
+        ));
+      }
+      Some(_) => {}
+      None => issues.push(ValidationIssue::invalid_type(path, "string", Some(item))),
+    }
+  }
+}
+
+fn normalized_domains(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Vec<String> {
+  obj
+    .get(key)
+    .and_then(serde_json::Value::as_array)
+    .map(|items| {
+      items
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(|domain| domain.trim().to_ascii_lowercase())
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Validates a v2 search request body (`searchRequestSchemaBase` plus its
+/// refinements), aggregating every field path in schema order.
+pub fn validate_search_request_wire(value: &serde_json::Value) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let empty: Vec<serde_json::Value> = Vec::new();
+  let mut issues = Vec::new();
+  let query_path = vec![serde_json::Value::String("query".to_string())];
+  match obj.get("query") {
+    Some(serde_json::Value::String(_)) => {}
+    other => issues.push(ValidationIssue::invalid_type(query_path, "string", other)),
+  }
+  validate_positive_int(obj, "limit", Some(100), &empty, &mut issues);
+  check_optional_string(obj, "tbs", &empty, &mut issues);
+  if let Some(date) = obj.get("date") {
+    validate_date_wire(date, &mut issues);
+  }
+  check_optional_string(obj, "filter", &empty, &mut issues);
+  if let Some(sources) = obj.get("sources") {
+    validate_sources_wire(sources, &mut issues);
+  }
+  if let Some(categories) = obj.get("categories") {
+    validate_categories_wire(categories, &mut issues);
+  }
+  validate_domain_array_wire(obj, "includeDomains", &mut issues);
+  validate_domain_array_wire(obj, "excludeDomains", &mut issues);
+  check_optional_string(obj, "lang", &empty, &mut issues);
+  check_optional_bool(obj, "safe", &empty, &mut issues);
+  check_optional_string(obj, "country", &empty, &mut issues);
+  check_optional_string(obj, "location", &empty, &mut issues);
+  check_optional_string(obj, "origin", &empty, &mut issues);
+  validate_optional_integration(obj, &empty, &mut issues);
+  validate_positive_int(obj, "timeout", None, &empty, &mut issues);
+  check_optional_bool(obj, "ignoreInvalidURLs", &empty, &mut issues);
+  check_optional_bool(obj, "asyncScraping", &empty, &mut issues);
+  if let Some(scrape_options) = obj.get("scrapeOptions") {
+    let base = [serde_json::Value::String("scrapeOptions".to_string())];
+    let mut nested = Vec::new();
+    validate_nested_scrape_options(scrape_options, &base, &mut nested);
+    if nested.is_empty()
+      && let Some(formats) = scrape_options
+        .get("formats")
+        .and_then(serde_json::Value::as_array)
+    {
+      for (index, format) in formats.iter().enumerate() {
+        let kind = format
+          .as_str()
+          .or_else(|| format.get("type").and_then(serde_json::Value::as_str));
+        if let Some(kind) = kind
+          && !SEARCH_SCRAPE_FORMATS.contains(&kind)
+        {
+          nested.push(ValidationIssue::custom(
+            vec![
+              serde_json::Value::String("scrapeOptions".to_string()),
+              serde_json::Value::String("formats".to_string()),
+              serde_json::Value::Number(index.into()),
+            ],
+            format!("Unsupported search scrape format: {kind}"),
+          ));
+        }
+      }
+    }
+    issues.extend(nested);
+  }
+  check_keys(obj, SEARCH_WIRE_KEYS, &empty, &mut issues);
+  if issues.is_empty() {
+    let include = normalized_domains(obj, "includeDomains");
+    let exclude = normalized_domains(obj, "excludeDomains");
+    if include.iter().any(|domain| exclude.contains(domain)) {
+      issues.push(ValidationIssue::custom(
+        vec![],
+        "includeDomains and excludeDomains cannot contain the same domain",
+      ));
+    }
+    if obj.get("date").is_some() {
+      let source_tbs = obj
+        .get("sources")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|sources| {
+          sources.iter().any(|source| {
+            source.get("type").and_then(serde_json::Value::as_str) == Some("web")
+              && source.get("tbs").is_some()
+          })
+        });
+      if obj.get("tbs").is_some() || source_tbs {
+        issues.push(ValidationIssue::custom(
+          vec![],
+          "Cannot specify both date and tbs",
+        ));
       }
     }
   }
@@ -3121,6 +4246,379 @@ mod wire_validation_tests {
         "zeroDataRetention": false
       }))
       .is_empty()
+    );
+  }
+
+  #[test]
+  fn location_country_validation_uses_the_full_pinned_table() {
+    let codes: Vec<&str> = COUNTRY_CODES.split_ascii_whitespace().collect();
+    assert_eq!(codes.len(), 250);
+    assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
+    for code in &codes {
+      assert!(is_valid_country_code(code), "{code} should be valid");
+      assert!(
+        is_valid_country_code(&code.to_ascii_uppercase()),
+        "{} should be valid uppercase",
+        code.to_ascii_uppercase()
+      );
+    }
+    for valid in ["XK", "AQ", "ZW", "GB", "us-generic", "us-whitelist"] {
+      assert!(is_valid_country_code(valid), "{valid} should be valid");
+    }
+    for invalid in ["UK", "ZZ", "XX", "USA", "u1", "", "us-genericx"] {
+      assert!(
+        !is_valid_country_code(invalid),
+        "{invalid} should be invalid"
+      );
+    }
+
+    // ScrapeOptions::validate uses the same table, not just a 2-letter shape.
+    let mut options = ScrapeOptions::default();
+    options.location = Some(Location {
+      country: Some("XK".to_string()),
+      languages: None,
+    });
+    assert!(options.validate().is_ok());
+    options.location.as_mut().expect("location").country = Some("UK".to_string());
+    assert_eq!(
+      options.validate(),
+      Err("Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.".to_string())
+    );
+
+    // Wire validation reports the same nested path.
+    assert!(
+      validate_scrape_request_wire(
+        &json!({"url": "https://example.com", "location": {"country": "zw"}})
+      )
+      .is_empty()
+    );
+    assert!(
+      validate_scrape_request_wire(
+        &json!({"url": "https://example.com", "location": {"country": "AQ"}})
+      )
+      .is_empty()
+    );
+    let issues = validate_scrape_request_wire(
+      &json!({"url": "https://example.com", "location": {"country": "UK"}}),
+    );
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code, "custom");
+    assert_eq!(issues[0].path, vec![json!("location"), json!("country")]);
+    assert_eq!(
+      issues[0].message,
+      "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code."
+    );
+  }
+
+  #[test]
+  fn crawl_wire_aggregates_multiple_nested_fields_in_deterministic_order() {
+    let body = json!({
+      "url": "ftp://example.com",
+      "limit": "many",
+      "sitemap": "bogus",
+      "delay": 90,
+      "includePaths": [123],
+      "scrapeOptions": {
+        "formats": [
+          { "type": "screenshot", "quality": 0 },
+          "markdown",
+          "markdown"
+        ],
+        "timeout": 500,
+        "viewport": { "width": 300 },
+        "mystery": true
+      },
+      "mysteryTop": true
+    });
+    let issues = validate_crawl_request_wire(&body);
+    let paths: Vec<Vec<Value>> = issues.iter().map(|issue| issue.path.clone()).collect();
+    assert_eq!(
+      paths,
+      vec![
+        vec![json!("includePaths"), json!(0)],
+        vec![json!("limit")],
+        vec![json!("sitemap")],
+        vec![json!("delay")],
+        vec![json!("url")],
+        vec![
+          json!("scrapeOptions"),
+          json!("formats"),
+          json!(0),
+          json!("quality")
+        ],
+        vec![json!("scrapeOptions"), json!("formats")],
+        vec![json!("scrapeOptions"), json!("timeout")],
+        vec![json!("scrapeOptions"), json!("viewport"), json!("height")],
+        vec![json!("scrapeOptions")],
+        vec![],
+      ]
+    );
+    assert_eq!(issues[0].code, "invalid_type");
+    assert_eq!(issues[1].code, "invalid_type");
+    assert_eq!(issues[2].code, "invalid_value");
+    assert_eq!(issues[3].code, "too_big");
+    assert_eq!(issues[4].message, "URL uses unsupported protocol");
+    assert_eq!(issues[5].code, "too_small");
+    assert_eq!(
+      issues.last().and_then(|issue| issue.keys.as_deref()),
+      Some(&["mysteryTop".to_string()][..])
+    );
+    // Same request, same issue order.
+    assert_eq!(issues, validate_crawl_request_wire(&body));
+  }
+
+  #[test]
+  fn batch_wire_aggregates_flattened_options_and_request_fields_in_order() {
+    let body = json!({
+      "urls": ["https://ok.example", "ftp://bad.example", 5],
+      "origin": 7,
+      "webhook": { "url": "not-a-url", "events": ["bogus"], "extra": true },
+      "appendToId": "not-a-uuid",
+      "maxConcurrency": 0,
+      "formats": [{ "type": "screenshot", "quality": 0 }],
+      "timeout": 10,
+      "mystery": true
+    });
+    let issues = validate_batch_scrape_request_wire(&body);
+    let paths: Vec<Vec<Value>> = issues.iter().map(|issue| issue.path.clone()).collect();
+    assert_eq!(
+      paths,
+      vec![
+        vec![json!("formats"), json!(0), json!("quality")],
+        vec![json!("timeout")],
+        vec![],
+        vec![json!("urls"), json!(1)],
+        vec![json!("urls"), json!(2)],
+        vec![json!("origin")],
+        vec![json!("webhook")],
+        vec![json!("webhook"), json!("url")],
+        vec![json!("webhook"), json!("events"), json!(0)],
+        vec![json!("appendToId")],
+        vec![json!("maxConcurrency")],
+      ]
+    );
+    assert_eq!(issues[0].code, "too_small");
+    assert_eq!(issues[2].code, "unrecognized_keys");
+    assert_eq!(
+      issues[2].keys.as_deref(),
+      Some(&["mystery".to_string()][..])
+    );
+    assert_eq!(issues[3].message, "URL uses unsupported protocol");
+    assert_eq!(issues[4].code, "invalid_type");
+    assert_eq!(issues[9].message, "Invalid UUID");
+    assert_eq!(issues[10].code, "too_small");
+    assert_eq!(issues, validate_batch_scrape_request_wire(&body));
+  }
+
+  #[test]
+  fn map_wire_aggregates_nested_location_and_other_fields_in_order() {
+    let body = json!({
+      "url": "https://example.com",
+      "limit": 0,
+      "timeout": 0,
+      "delay": 61,
+      "location": { "country": "ZZ", "languages": ["en", 5] },
+      "headers": { "X-Test": 5 },
+      "sitemap": "nope",
+      "includePaths": "nope",
+      "mystery": true
+    });
+    let issues = validate_map_request_wire(&body);
+    let paths: Vec<Vec<Value>> = issues.iter().map(|issue| issue.path.clone()).collect();
+    assert_eq!(
+      paths,
+      vec![
+        vec![json!("includePaths")],
+        vec![json!("limit")],
+        vec![json!("delay")],
+        vec![json!("sitemap")],
+        vec![json!("timeout")],
+        vec![json!("location"), json!("country")],
+        vec![json!("location"), json!("languages"), json!(1)],
+        vec![json!("headers"), json!("X-Test")],
+        vec![],
+      ]
+    );
+    assert_eq!(issues[0].code, "invalid_type");
+    assert_eq!(issues[1].code, "too_small");
+    assert_eq!(issues[2].code, "too_big");
+    assert_eq!(
+      issues[2].message,
+      "The delay parameter is measured in seconds and cannot exceed 60 seconds."
+    );
+    assert_eq!(issues[5].code, "custom");
+    assert_eq!(
+      issues[5].message,
+      "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code."
+    );
+    assert_eq!(issues[8].code, "unrecognized_keys");
+    assert_eq!(issues, validate_map_request_wire(&body));
+    // The full pinned table accepts non-obvious codes on map locations too.
+    assert!(
+      validate_map_request_wire(&json!({
+        "url": "https://example.com",
+        "location": { "country": "xk", "languages": ["sq"] }
+      }))
+      .is_empty()
+    );
+  }
+
+  #[test]
+  fn search_wire_aggregates_nested_fields_in_deterministic_order() {
+    let body = json!({
+      "query": 5,
+      "limit": 101,
+      "date": { "from": "2025-02-29", "to": "2024-01-01", "extra": 1 },
+      "sources": [
+        "web",
+        { "type": "web", "bogus": 1 },
+        { "type": "news", "tbs": "x" },
+        "bogus"
+      ],
+      "categories": ["pdf", { "type": "other" }],
+      "includeDomains": ["https://bad/path", 5],
+      "timeout": 0,
+      "scrapeOptions": {
+        "formats": [
+          { "type": "screenshot", "quality": 0 },
+          "markdown",
+          "markdown",
+          "rawBase64"
+        ],
+        "timeout": 10,
+        "mystery": true
+      },
+      "mystery": true
+    });
+    let issues = validate_search_request_wire(&body);
+    let paths: Vec<Vec<Value>> = issues.iter().map(|issue| issue.path.clone()).collect();
+    assert_eq!(
+      paths,
+      vec![
+        vec![json!("query")],
+        vec![json!("limit")],
+        vec![json!("date")],
+        vec![json!("date"), json!("from")],
+        vec![json!("sources"), json!(1)],
+        vec![json!("sources"), json!(2)],
+        vec![json!("sources"), json!(3)],
+        vec![json!("categories"), json!(1), json!("type")],
+        vec![json!("categories")],
+        vec![json!("includeDomains"), json!(0)],
+        vec![json!("includeDomains"), json!(1)],
+        vec![json!("timeout")],
+        vec![
+          json!("scrapeOptions"),
+          json!("formats"),
+          json!(0),
+          json!("quality")
+        ],
+        vec![json!("scrapeOptions"), json!("formats")],
+        vec![json!("scrapeOptions"), json!("timeout")],
+        vec![json!("scrapeOptions")],
+        vec![],
+      ]
+    );
+    assert_eq!(issues[0].code, "invalid_type");
+    assert_eq!(issues[1].code, "too_big");
+    assert_eq!(issues[2].code, "unrecognized_keys");
+    assert_eq!(issues[3].message, "Date must be a valid calendar date");
+    assert_eq!(issues[6].code, "invalid_value");
+    assert_eq!(issues[7].code, "invalid_value");
+    assert_eq!(
+      issues[9].message,
+      "Domain must be a valid hostname without protocol or path"
+    );
+    assert_eq!(issues[12].code, "too_small");
+    assert_eq!(issues[16].code, "unrecognized_keys");
+    assert_eq!(issues, validate_search_request_wire(&body));
+  }
+
+  #[test]
+  fn crawl_batch_map_and_search_wire_accept_valid_requests() {
+    assert!(
+      validate_crawl_request_wire(&json!({
+        "url": "https://example.com",
+        "limit": 10,
+        "sitemap": "only",
+        "includePaths": ["^/docs"],
+        "scrapeOptions": {
+          "formats": ["markdown"],
+          "location": { "country": "US", "languages": ["en"] }
+        }
+      }))
+      .is_empty()
+    );
+    assert!(
+      validate_batch_scrape_request_wire(&json!({
+        "urls": ["https://example.com", "example.org"],
+        "appendToId": "0193a2b0-0000-7000-8000-000000000000",
+        "maxConcurrency": 3,
+        "ignoreInvalidURLs": false,
+        "formats": ["markdown"],
+        "location": { "country": "us-generic" }
+      }))
+      .is_empty()
+    );
+    assert!(
+      validate_map_request_wire(&json!({
+        "url": "https://example.com",
+        "limit": 100000,
+        "timeout": 0.5,
+        "location": { "country": "US" },
+        "headers": { "Accept-Language": "en" }
+      }))
+      .is_empty()
+    );
+    assert!(
+      validate_search_request_wire(&json!({
+        "query": "rust",
+        "limit": 100,
+        "sources": ["web", "papers", { "type": "web", "lang": "en" }],
+        "categories": ["pdf"],
+        "includeDomains": ["Firecrawl.dev"],
+        "excludeDomains": ["example.com"],
+        "scrapeOptions": { "formats": ["markdown"], "waitFor": 100, "timeout": 1000 }
+      }))
+      .is_empty()
+    );
+  }
+
+  #[test]
+  fn search_wire_refinements_report_cross_field_paths() {
+    let overlap = validate_search_request_wire(&json!({
+      "query": "x",
+      "includeDomains": ["A.com"],
+      "excludeDomains": ["a.com"]
+    }));
+    assert_eq!(overlap.len(), 1);
+    assert_eq!(overlap[0].path, Vec::<Value>::new());
+    assert_eq!(
+      overlap[0].message,
+      "includeDomains and excludeDomains cannot contain the same domain"
+    );
+
+    let both = validate_search_request_wire(&json!({
+      "query": "x",
+      "tbs": "qdr:w",
+      "date": { "from": "2024-02-29" }
+    }));
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].path, Vec::<Value>::new());
+    assert_eq!(both[0].message, "Cannot specify both date and tbs");
+
+    let unsupported_format = validate_search_request_wire(&json!({
+      "query": "x",
+      "scrapeOptions": { "formats": ["rawBase64"] }
+    }));
+    assert_eq!(unsupported_format.len(), 1);
+    assert_eq!(
+      unsupported_format[0].path,
+      vec![json!("scrapeOptions"), json!("formats"), json!(0)]
+    );
+    assert_eq!(
+      unsupported_format[0].message,
+      "Unsupported search scrape format: rawBase64"
     );
   }
 }

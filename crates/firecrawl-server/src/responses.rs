@@ -122,14 +122,39 @@ macro_rules! envelope_debug {
   };
 }
 
-/// `ScrapeResponse`, ported from `controllers/v2/types.ts`.
+/// `ScrapeResponse`, ported from `controllers/v2/types.ts`. The pinned type
+/// extends `Document` with an optional `tools` array on `data`, so the field
+/// is serialized inside `data` (and omitted when unset).
 pub struct ScrapeResponse {
   pub success: True,
   pub warning: Option<String>,
   pub data: Document,
+  pub tools: Option<Vec<serde_json::Value>>,
   pub scrape_id: Option<String>,
 }
-envelope_debug!(ScrapeResponse, warning, data, scrape_id);
+envelope_debug!(ScrapeResponse, warning, data, tools, scrape_id);
+
+/// Serializes a `Document` with the optional `ScrapeResponse.data.tools`
+/// extension merged into the same object, matching `Document & { tools?: ... }`.
+struct ScrapeData<'a> {
+  document: &'a Document,
+  tools: &'a Option<Vec<serde_json::Value>>,
+}
+
+impl Serialize for ScrapeData<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(self.document).map_err(serde::ser::Error::custom)?;
+    if let Some(tools) = self.tools
+      && let Some(object) = value.as_object_mut()
+    {
+      object.insert(
+        "tools".to_string(),
+        serde_json::to_value(tools).map_err(serde::ser::Error::custom)?,
+      );
+    }
+    value.serialize(serializer)
+  }
+}
 
 impl Serialize for ScrapeResponse {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -138,14 +163,17 @@ impl Serialize for ScrapeResponse {
       success: True,
       #[serde(skip_serializing_if = "Option::is_none")]
       warning: &'a Option<String>,
-      data: &'a Document,
+      data: ScrapeData<'a>,
       #[serde(skip_serializing_if = "Option::is_none", rename = "scrape_id")]
       scrape_id: &'a Option<String>,
     }
     Wire {
       success: True,
       warning: &self.warning,
-      data: &self.data,
+      data: ScrapeData {
+        document: &self.data,
+        tools: &self.tools,
+      },
       scrape_id: &self.scrape_id,
     }
     .serialize(serializer)
@@ -540,12 +568,50 @@ mod tests {
       success: True,
       warning: None,
       data: Document::default(),
+      tools: None,
       scrape_id: Some("abc".to_string()),
     };
     let value = json(&body);
     assert_eq!(value.get("success"), Some(&serde_json::json!(true)));
     assert_eq!(value.get("scrape_id"), Some(&serde_json::json!("abc")));
     assert!(value.get("warning").is_none());
+    assert!(
+      value
+        .get("data")
+        .and_then(|data| data.get("tools"))
+        .is_none()
+    );
+  }
+
+  #[test]
+  fn scrape_response_serializes_tools_inside_data_only_when_present() {
+    let mut document = Document::default();
+    document.url = Some("https://example.com".to_string());
+    document.markdown = Some("# Example".to_string());
+    let body = ScrapeResponse {
+      success: True,
+      warning: None,
+      data: document,
+      tools: Some(vec![serde_json::json!({
+        "name": "extract",
+        "result": { "ok": true }
+      })]),
+      scrape_id: None,
+    };
+    let value = json(&body);
+    assert_eq!(
+      value,
+      serde_json::json!({
+        "success": true,
+        "data": {
+          "url": "https://example.com",
+          "markdown": "# Example",
+          "metadata": { "statusCode": 0, "proxyUsed": "basic" },
+          "tools": [{ "name": "extract", "result": { "ok": true } }],
+        }
+      })
+    );
+    assert!(value.get("tools").is_none());
   }
 
   #[test]
