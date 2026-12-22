@@ -61,7 +61,7 @@ pub async fn fetch_file_to_buffer(
   meta: &ScrapeMeta,
   max_size: Option<u64>,
 ) -> Result<DownloadedFile, ScrapeFailure> {
-  let mut response = start_download(meta).await?;
+  let mut response = start_download(meta, meta.rewritten_url_or_url()).await?;
   check_content_length(&response, max_size)?;
 
   let mut bytes: Vec<u8> = Vec::new();
@@ -95,9 +95,20 @@ pub async fn download_file_to_temp(
   meta: &ScrapeMeta,
   max_size: Option<u64>,
 ) -> Result<DownloadedTempFile, ScrapeFailure> {
+  let url = meta.rewritten_url_or_url().to_string();
+  download_file_to_temp_at(meta, &url, max_size).await
+}
+
+/// `downloadFile` for an explicit target URL (the PDF handoff refetch uses
+/// the prefetched final URL rather than the requested URL).
+pub(crate) async fn download_file_to_temp_at(
+  meta: &ScrapeMeta,
+  url: &str,
+  max_size: Option<u64>,
+) -> Result<DownloadedTempFile, ScrapeFailure> {
   // Keep this guard live across the await so cancellation also unlinks a partial file.
   let mut guard = crate::pdf::TempPdf(temp_file_path(meta)?);
-  let file = write_download_to_temp(meta, &guard.0, max_size).await?;
+  let file = write_download_to_temp(meta, url, &guard.0, max_size).await?;
   guard.0.clear();
   Ok(file)
 }
@@ -114,10 +125,10 @@ fn temp_file_path(meta: &ScrapeMeta) -> Result<String, ScrapeFailure> {
     })
 }
 
-async fn start_download(meta: &ScrapeMeta) -> Result<reqwest::Response, ScrapeFailure> {
+async fn start_download(meta: &ScrapeMeta, url: &str) -> Result<reqwest::Response, ScrapeFailure> {
   let mut request = meta
     .http_client()
-    .get(meta.rewritten_url_or_url())
+    .get(url)
     .await
     .map_err(|inner| ScrapeFailure::Unknown { inner })?;
   for (name, value) in meta.options.headers.iter().flatten() {
@@ -134,12 +145,13 @@ async fn start_download(meta: &ScrapeMeta) -> Result<reqwest::Response, ScrapeFa
 
 async fn write_download_to_temp(
   meta: &ScrapeMeta,
+  url: &str,
   path: &str,
   max_size: Option<u64>,
 ) -> Result<DownloadedTempFile, ScrapeFailure> {
   use tokio::io::AsyncWriteExt;
 
-  let mut response = start_download(meta).await?;
+  let mut response = start_download(meta, url).await?;
   check_content_length(&response, max_size)?;
 
   let mut file = tokio::fs::File::create(path)

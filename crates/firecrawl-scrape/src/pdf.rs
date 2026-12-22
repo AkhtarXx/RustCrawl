@@ -129,17 +129,73 @@ pub async fn scrape_pdf(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeF
   let max_pages = pdf_max_pages(meta.options.parsers.as_deref());
   let mode = pdf_mode(meta.options.parsers.as_deref());
 
+  // `meta.pdfPrefetch` of the original: a PDF body a browser engine already
+  // captured. Recover a truncated handoff with one prefix-checked direct
+  // refetch before parsing or base64-encoding the file.
+  let had_prefetch = meta.has_pdf_prefetch();
+  let prefetch = match meta.take_pdf_prefetch() {
+    Some(slot) => Some(crate::pdf_handoff::recover_prefetch(meta, slot.into_handoff()).await),
+    None => None,
+  };
+
   if should_parse {
-    scrape_pdf_parsed(meta, max_pages, mode).await
+    scrape_pdf_parsed(meta, prefetch, had_prefetch, max_pages, mode).await
   } else {
-    scrape_pdf_unparsed(meta).await
+    scrape_pdf_unparsed(meta, prefetch, had_prefetch).await
   }
 }
 
 /// Raw PDF fetch (`shouldParsePDF` false): the file comes back
 /// base64-encoded in both `html` and `markdown`, capped at
-/// [`PDF_DOWNLOAD_MAX_FILE_SIZE`].
-async fn scrape_pdf_unparsed(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeFailure> {
+/// [`PDF_DOWNLOAD_MAX_FILE_SIZE`]. A browser prefetch is consumed directly.
+async fn scrape_pdf_unparsed(
+  meta: &ScrapeMeta,
+  prefetch: Option<crate::pdf_handoff::PdfHandoff>,
+  had_prefetch: bool,
+) -> Result<EngineScrapeResult, ScrapeFailure> {
+  if let Some(prefetch) = prefetch {
+    let _cleanup = TempPdf(prefetch.file_path.clone());
+    let size = tokio::fs::metadata(&prefetch.file_path)
+      .await
+      .map(|metadata| metadata.len())
+      .unwrap_or(0);
+    if size > PDF_DOWNLOAD_MAX_FILE_SIZE {
+      return Err(ScrapeFailure::unsupported_file(
+        &download::file_size_limit_reason(PDF_DOWNLOAD_MAX_FILE_SIZE),
+      ));
+    }
+    let bytes = tokio::fs::read(&prefetch.file_path)
+      .await
+      .map_err(|error| ScrapeFailure::Unknown {
+        inner: format!("could not read the prefetched PDF: {error}"),
+      })?;
+    if !is_pdf_buffer(&bytes) {
+      return Err(if had_prefetch {
+        ScrapeFailure::PdfPrefetchFailed
+      } else {
+        not_pdf_failure(meta)
+      });
+    }
+    let content = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    return Ok(EngineScrapeResult {
+      url: if prefetch.url.is_empty() {
+        meta.rewritten_url_or_url().to_string()
+      } else {
+        prefetch.url
+      },
+      raw_base64: meta
+        .options
+        .has_format("rawBase64")
+        .then(|| content.clone()),
+      html: content.clone(),
+      markdown: Some(content),
+      status_code: prefetch.status,
+      content_type: Some("application/pdf".to_string()),
+      proxy_used: prefetch.proxy_used,
+      ..EngineScrapeResult::default()
+    });
+  }
+
   let file = download::fetch_file_to_buffer(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
   if !is_pdf_buffer(&file.bytes) {
     return Err(not_pdf_failure(meta));
@@ -174,14 +230,39 @@ fn not_pdf_failure(meta: &ScrapeMeta) -> ScrapeFailure {
   }
 }
 
-/// Parsed PDF fetch: download to a temp file, then sniff, detect and
-/// extract. The temp file is always cleaned up, like the original's
-/// `finally` block.
+/// Parsed PDF fetch: use the browser prefetch when present, else download to
+/// a temp file, then sniff, detect and extract. The temp file is always
+/// cleaned up, like the original's `finally` block.
 async fn scrape_pdf_parsed(
   meta: &ScrapeMeta,
+  prefetch: Option<crate::pdf_handoff::PdfHandoff>,
+  had_prefetch: bool,
   max_pages: Option<u32>,
   mode: PdfMode,
 ) -> Result<EngineScrapeResult, ScrapeFailure> {
+  if let Some(prefetch) = prefetch {
+    let _cleanup = TempPdf(prefetch.file_path.clone());
+    if !is_pdf_buffer(&sniff_pdf_header(&prefetch.file_path)?) {
+      // With a prefetch present, a body that is not a PDF reports
+      // `PDFPrefetchFailed`, not the anti-bot classification.
+      return Err(if had_prefetch {
+        ScrapeFailure::PdfPrefetchFailed
+      } else {
+        not_pdf_failure(meta)
+      });
+    }
+    let temp = download::DownloadedTempFile {
+      url: if prefetch.url.is_empty() {
+        meta.rewritten_url_or_url().to_string()
+      } else {
+        prefetch.url
+      },
+      status_code: prefetch.status,
+      path: prefetch.file_path,
+    };
+    return extract_downloaded_pdf(meta, &temp, max_pages, mode).await;
+  }
+
   let temp = download::download_file_to_temp(meta, Some(PDF_DOWNLOAD_MAX_FILE_SIZE)).await?;
   let _cleanup = TempPdf(temp.path.clone());
   if let Some((restored, _cleanup_restored)) = crate::pdf_handoff::recover(meta, &temp).await {

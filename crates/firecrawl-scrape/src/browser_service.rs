@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::browser::{BrowserPool, PageSettings};
-use crate::browser_outputs::{BrowserExtras, Capture};
+use crate::browser_outputs::{BrowserExtras, BrowserFile, Capture};
 use crate::guard_proxy::ProxyRules;
 use crate::playwright::{
-  DocumentWatch, apply_request_headers, document_body, get_error, wait_for_selector,
+  DocumentResponse, DocumentWatch, PdfResponseWatch, apply_request_headers, browser_document_pdf,
+  captured_pdf, document_body, get_error, wait_for_selector,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -101,6 +102,15 @@ pub struct BrowserPage {
   pub url: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub page_error: Option<String>,
+  /// A captured file body (base64), for a PDF response the browser could not
+  /// render; clients hand it to the PDF engine (`file.content` of the
+  /// fire-engine handoff schema).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub file: Option<BrowserFile>,
+  /// Response headers of the captured document, carrying the declared
+  /// Content-Length for the truncated-handoff check.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub response_headers: Option<BTreeMap<String, String>>,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub capabilities: Vec<String>,
 }
@@ -119,6 +129,8 @@ impl BrowserPage {
       content_is_raw_markdown: None,
       url: None,
       page_error: Some(format!("Blocked insecure target URL \"{url}\": {reason}")),
+      file: None,
+      response_headers: None,
       capabilities: advertised_capabilities(),
     }
   }
@@ -251,12 +263,51 @@ impl BrowserService {
         crate::browser::BrowserOpenError::Failed(reason) => BrowserError::Failed(reason),
       })?;
     let page = &opened.page;
-    tokio::time::timeout(budget.saturating_sub(started.elapsed()), async {
+    let load = Box::pin(async {
       apply_request_headers(page, request.headers.as_ref(), request.mobile, &target).await?;
-      self.load(page, request, &target).await
-    })
-    .await
-    .map_err(|_| BrowserError::Timeout)?
+      Box::pin(self.load(page, request, &target)).await
+    });
+    tokio::time::timeout(budget.saturating_sub(started.elapsed()), load)
+      .await
+      .map_err(|_| BrowserError::Timeout)?
+  }
+
+  /// A PDF captured by the browser is returned as a file handoff for the
+  /// client's PDF engine: prefix bytes in `file.content` plus the response
+  /// headers that declare the full Content-Length.
+  async fn pdf_page(
+    page: &Page,
+    document: DocumentResponse,
+    bytes: Vec<u8>,
+    capture: Option<Capture>,
+  ) -> BrowserPage {
+    use base64::Engine as _;
+    let content = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let url = page
+      .url()
+      .await
+      .ok()
+      .flatten()
+      .filter(|url| !url.is_empty())
+      .or_else(|| Some(document.url.clone()));
+    BrowserPage {
+      network: Capture::finish(capture, page).await,
+      content: String::new(),
+      page_status_code: document.status,
+      etag: document.etag,
+      screenshot: None,
+      actions: None,
+      content_type: document.content_type,
+      content_is_raw_markdown: None,
+      url,
+      page_error: get_error(document.status),
+      file: Some(BrowserFile {
+        content: Some(content),
+        gcs_uri: None,
+      }),
+      response_headers: Some(document.headers),
+      capabilities: advertised_capabilities(),
+    }
   }
 
   /// `scrapePage`: navigate, wait, read.
@@ -273,9 +324,15 @@ impl BrowserService {
     };
     let capture = Capture::start(page, &request.extras, self.allow_local).await?;
     let watch = DocumentWatch::start(page).await;
+    let pdf_watch = PdfResponseWatch::start(page).await;
     match tokio::time::timeout(timeout, page.goto(target.as_str())).await {
       Ok(Ok(_)) => {}
       Ok(Err(error)) => {
+        if let Some((bytes, document)) =
+          captured_pdf(page, &pdf_watch, Some(Duration::from_millis(250))).await
+        {
+          return Ok(Self::pdf_page(page, document, bytes, capture).await);
+        }
         return match watch.refused_url(self.allow_local).await {
           Some((url, _)) => Ok(BrowserPage::blocked(
             &url,
@@ -286,10 +343,25 @@ impl BrowserService {
       }
       Err(_) => return Err(BrowserError::Timeout),
     }
+    // Chrome can render a PDF with its built-in viewer (an HTML document), so
+    // check the network-level PDF response before reading the rendered DOM.
+    if let Some((bytes, document)) = captured_pdf(page, &pdf_watch, None).await {
+      return Ok(Self::pdf_page(page, document, bytes, capture).await);
+    }
     let (request_id, document) = watch
       .response()
       .await
       .ok_or_else(|| BrowserError::Failed("No response received".to_string()))?;
+
+    if let Some(bytes) = Box::pin(browser_document_pdf(
+      page,
+      &request_id,
+      document.content_type.as_deref(),
+    ))
+    .await
+    {
+      return Ok(Self::pdf_page(page, document, bytes, capture).await);
+    }
 
     if let Some(wait) = request.wait_after_load.filter(|wait| *wait > 0) {
       tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -336,6 +408,8 @@ impl BrowserService {
       content_is_raw_markdown: content_is_raw_markdown.then_some(true),
       url,
       page_error: get_error(document.status),
+      file: None,
+      response_headers: None,
       capabilities: advertised_capabilities(),
     })
   }
@@ -382,6 +456,36 @@ mod tests {
     assert_eq!(json.get("pageStatusCode"), Some(&serde_json::json!(403)));
     assert_eq!(json.get("content"), Some(&serde_json::json!("")));
     assert!(json.get("url").is_none());
+  }
+
+  #[test]
+  fn pdf_file_handoff_serializes_like_the_browser_schema() {
+    let page = BrowserPage {
+      network: None,
+      etag: None,
+      screenshot: None,
+      actions: None,
+      content: String::new(),
+      page_status_code: 200,
+      content_type: Some("application/pdf".to_string()),
+      content_is_raw_markdown: None,
+      url: Some("http://127.0.0.1/doc.pdf".to_string()),
+      page_error: None,
+      file: Some(BrowserFile {
+        content: Some("JVBERi0xLjQ=".to_string()),
+        gcs_uri: None,
+      }),
+      response_headers: Some(BTreeMap::from([(
+        "Content-Length".to_string(),
+        "1000".to_string(),
+      )])),
+      capabilities: advertised_capabilities(),
+    };
+    let json = serde_json::to_value(page).unwrap();
+    assert_eq!(json["file"]["content"], "JVBERi0xLjQ=");
+    assert_eq!(json["responseHeaders"]["Content-Length"], "1000");
+    assert_eq!(json["pageStatusCode"], 200);
+    assert_eq!(json["content"], "");
   }
 
   #[test]

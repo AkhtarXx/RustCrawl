@@ -391,6 +391,7 @@ async fn build_test_app(
       queue,
       store,
       country_db: None,
+      service: None,
     },
     &service,
   ))
