@@ -1,3 +1,4 @@
+use crate::tx::{Error as CoreError, Tx as CoreTx};
 use firecrawl_queue::nuq_wire::{
   CRAWL_GATED, Entry, GATED, JobMeta, JobStatus, KEY_GATED, Keyspace, Status, ZDR,
   normalize_owner_id, time_bucket,
@@ -99,11 +100,17 @@ impl<T> std::fmt::Debug for ClaimedJob<T> {
   }
 }
 
+/// Whether a FoundationDB backend is configured for this process.
+pub fn is_fdb_configured(cluster_file: Option<&str>, backend: Option<&str>) -> bool {
+  cluster_file.is_some_and(|path| !path.trim().is_empty()) || backend == Some("fdb")
+}
+
 /// The caller owns the FoundationDB network lifecycle. A single client may
 /// serve multiple reads. Each operation uses its own transaction.
 pub struct Client {
   pub(crate) database: Database,
   pub(crate) deadline: Duration,
+  health_cache: std::sync::Mutex<Option<(std::time::Instant, Duration, bool)>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -126,16 +133,42 @@ impl Client {
         .unwrap_or(i32::MAX)
         .max(1),
     ))?;
-    Ok(Self { database, deadline })
+    Ok(Self {
+      database,
+      deadline,
+      health_cache: std::sync::Mutex::new(None),
+    })
   }
 
   pub async fn read_version(&self) -> Result<i64, Error> {
+    self.read_version_within(self.deadline).await
+  }
+
+  async fn read_version_within(&self, timeout: Duration) -> Result<i64, Error> {
     let transaction = self.database.create_trx()?;
     Ok(
-      tokio::time::timeout(self.deadline, transaction.get_read_version())
+      tokio::time::timeout(timeout, transaction.get_read_version())
         .await
         .map_err(|_| Error::Deadline)??,
     )
+  }
+
+  /// Bounded readiness probe matching `nuqFdbHealthCheck`: succeeds when a
+  /// read version can be fetched within `timeout`, caching the result for five
+  /// seconds per timeout value so frequent health checks stay cheap.
+  pub async fn health_check(&self, timeout: Duration) -> bool {
+    if let Ok(cache) = self.health_cache.lock()
+      && let Some((checked_at, cached_timeout, ok)) = *cache
+      && cached_timeout == timeout
+      && checked_at.elapsed() < Duration::from_secs(5)
+    {
+      return ok;
+    }
+    let ok = self.read_version_within(timeout).await.is_ok();
+    if let Ok(mut cache) = self.health_cache.lock() {
+      *cache = Some((std::time::Instant::now(), timeout, ok));
+    }
+    ok
   }
 
   pub async fn read_job(&self, queue: &str, id: &str) -> Result<Option<JobSnapshot>, Error> {
@@ -654,4 +687,72 @@ pub(crate) fn custom_error(
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, FdbBindingError> {
   serde_json::from_slice(value).map_err(custom_error)
+}
+
+/// Map a core transaction error into a binding error, preserving retryable
+/// FoundationDB errors so `Database::run` retries conflicts and transients.
+pub(crate) fn map_core(error: CoreError<FdbError>) -> FdbBindingError {
+  match error {
+    CoreError::Tx(error) => FdbBindingError::from(error),
+    other => custom_error(other),
+  }
+}
+
+impl CoreTx for Transaction {
+  type Error = FdbError;
+
+  async fn get(&self, key: &[u8], snapshot: bool) -> Result<Option<Vec<u8>>, Self::Error> {
+    Ok(
+      Transaction::get(self, key, snapshot)
+        .await?
+        .map(|value| value.as_ref().to_vec()),
+    )
+  }
+
+  async fn get_range(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    limit: Option<usize>,
+    snapshot: bool,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error> {
+    let mut range = RangeOption::from((begin, end));
+    range.limit = limit;
+    let rows = Transaction::get_range(self, &range, 1, snapshot).await?;
+    Ok(
+      rows
+        .iter()
+        .map(|kv| (kv.key().to_vec(), kv.value().to_vec()))
+        .collect(),
+    )
+  }
+
+  async fn get_read_version(&self) -> Result<i64, Self::Error> {
+    Transaction::get_read_version(self).await
+  }
+
+  fn set(&self, key: &[u8], value: &[u8]) {
+    Transaction::set(self, key, value);
+  }
+
+  fn clear(&self, key: &[u8]) {
+    Transaction::clear(self, key);
+  }
+
+  fn clear_range(&self, begin: &[u8], end: &[u8]) {
+    Transaction::clear_range(self, begin, end);
+  }
+
+  fn add(&self, key: &[u8], delta: i64) {
+    Transaction::atomic_op(self, key, &delta.to_le_bytes(), MutationType::Add);
+  }
+
+  fn set_versionstamped_key(&self, prefix: &[u8], value: &[u8], suffix: &[u8]) {
+    let mut key = prefix.to_vec();
+    let offset = u32::try_from(key.len()).unwrap_or(0);
+    key.extend_from_slice(&[0u8; 10]);
+    key.extend_from_slice(suffix);
+    key.extend_from_slice(&offset.to_le_bytes());
+    Transaction::atomic_op(self, &key, value, MutationType::SetVersionstampedKey);
+  }
 }

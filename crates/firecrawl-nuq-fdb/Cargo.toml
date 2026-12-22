@@ -8,15 +8,22 @@ repository.workspace = true
 version.workspace = true
 
 [features]
-native = ["dep:foundationdb", "dep:firecrawl-queue", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+default = ["core"]
+# Portable queue core (keyspace records, ops, groups, sweeper primitives) with
+# in-memory transaction tests. No FoundationDB client library is linked.
+core = ["dep:firecrawl-queue", "dep:foundationdb-tuple", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:uuid"]
+# Native FoundationDB adapter, diagnostics binary and live sweeper.
+native = ["core", "dep:foundationdb"]
 
 [dependencies]
 foundationdb = { version = "=0.11.0", default-features = false, features = ["embedded-fdb-include", "fdb-7_3"], optional = true }
+foundationdb-tuple = { version = "0.12", default-features = false, optional = true }
 firecrawl-queue = { path = "../firecrawl-queue", features = ["nuq-wire"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"], optional = true }
+uuid = { workspace = true, optional = true }
 
 [[bin]]
 name = "firecrawl-nuq-fdb"
