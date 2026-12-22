@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use firecrawl_types::net::GuardedClient;
 use firecrawl_types::options::{Format, ScrapeOptions};
+use firecrawl_types::{Config, ScrapeFailure};
 
 use crate::internal::InternalOptions;
 use crate::mock::MockState;
@@ -22,6 +23,12 @@ pub enum FeatureFlag {
   Screenshot,
   ScreenshotFullScreen,
   WaitFor,
+  WaitForSelector,
+  Viewport,
+  ColorScheme,
+  DismissOverlays,
+  IncludeFrames,
+  Network,
   Atsv,
   Location,
   Mobile,
@@ -42,6 +49,12 @@ impl FeatureFlag {
       Self::Screenshot => "screenshot",
       Self::ScreenshotFullScreen => "screenshot@fullScreen",
       Self::WaitFor => "waitFor",
+      Self::WaitForSelector => "waitForSelector",
+      Self::Viewport => "viewport",
+      Self::ColorScheme => "colorScheme",
+      Self::DismissOverlays => "dismissOverlays",
+      Self::IncludeFrames => "includeFrames",
+      Self::Network => "network",
       Self::Atsv => "atsv",
       Self::Location => "location",
       Self::Mobile => "mobile",
@@ -60,11 +73,21 @@ impl FeatureFlag {
     match self {
       Self::Actions => 20,
       Self::WaitFor => 1,
-      Self::Screenshot | Self::ScreenshotFullScreen => 10,
+      Self::Screenshot
+      | Self::ScreenshotFullScreen
+      | Self::WaitForSelector
+      | Self::Viewport
+      | Self::ColorScheme
+      | Self::DismissOverlays
+      | Self::IncludeFrames
+      | Self::Location
+      | Self::Mobile
+      | Self::SkipTlsVerification
+      | Self::DisableAdblock => 10,
       Self::Pdf | Self::Document | Self::Image => 100,
       Self::Atsv | Self::UseFastMode => 90,
-      Self::Location | Self::Mobile | Self::SkipTlsVerification | Self::DisableAdblock => 10,
       Self::StealthProxy => 20,
+      Self::Network => 25,
     }
   }
 
@@ -74,12 +97,33 @@ impl FeatureFlag {
     matches!(self, Self::Pdf | Self::Document | Self::Image)
   }
 
+  /// Flags whose scoring only applies when at least one non-cache,
+  /// non-file candidate engine declares support, ported from
+  /// `conditionallyScoredFlags`.
+  pub const fn is_conditionally_scored(self) -> bool {
+    matches!(
+      self,
+      Self::StealthProxy
+        | Self::Viewport
+        | Self::ColorScheme
+        | Self::WaitForSelector
+        | Self::DismissOverlays
+        | Self::IncludeFrames
+    )
+  }
+
   /// Every flag, for wire-name parsing.
-  pub const ALL_FLAGS: [FeatureFlag; 14] = [
+  pub const ALL_FLAGS: [FeatureFlag; 20] = [
     FeatureFlag::Actions,
     FeatureFlag::Screenshot,
     FeatureFlag::ScreenshotFullScreen,
     FeatureFlag::WaitFor,
+    FeatureFlag::WaitForSelector,
+    FeatureFlag::Viewport,
+    FeatureFlag::ColorScheme,
+    FeatureFlag::DismissOverlays,
+    FeatureFlag::IncludeFrames,
+    FeatureFlag::Network,
     FeatureFlag::Atsv,
     FeatureFlag::Location,
     FeatureFlag::Mobile,
@@ -128,16 +172,38 @@ impl Engine {
           FeatureFlag::DisableAdblock,
         ],
         file_only: false,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: false,
+        allow_empty_content: false,
+        method: "scrapeURLWithWikipedia",
       },
       Self::Playwright => EngineSpec {
         quality: 20,
-        features: &[FeatureFlag::WaitFor, FeatureFlag::SkipTlsVerification],
+        features: &[
+          FeatureFlag::WaitFor,
+          FeatureFlag::WaitForSelector,
+          FeatureFlag::SkipTlsVerification,
+        ],
         file_only: false,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: false,
+        allow_empty_content: false,
+        method: "scrapeURLWithPlaywright",
       },
       Self::Fetch => EngineSpec {
         quality: 5,
         features: &[FeatureFlag::SkipTlsVerification, FeatureFlag::UseFastMode],
         file_only: false,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: false,
+        allow_empty_content: false,
+        method: "scrapeURLWithFetch",
       },
       // The file engines pass skipTlsVerification through to their direct
       // downloads, so they declare it supported to avoid a misleading
@@ -152,6 +218,12 @@ impl Engine {
           FeatureFlag::DisableAdblock,
         ],
         file_only: true,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: true,
+        allow_empty_content: false,
+        method: "scrapePDF",
       },
       Self::Document => EngineSpec {
         quality: -20,
@@ -163,6 +235,12 @@ impl Engine {
           FeatureFlag::DisableAdblock,
         ],
         file_only: true,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: true,
+        allow_empty_content: false,
+        method: "scrapeDocument",
       },
       Self::Image => EngineSpec {
         quality: -20,
@@ -172,8 +250,43 @@ impl Engine {
           FeatureFlag::UseFastMode,
         ],
         file_only: true,
+        explicit_only: false,
+        cache: false,
+        supports_profile: false,
+        prefetches_files: true,
+        allow_empty_content: false,
+        method: "scrapeImage",
       },
     }
+  }
+
+  /// Builds the descriptor used by selection and metadata reporting. The
+  /// built-in Playwright browser additionally serves actions, screenshots
+  /// and rendering controls.
+  pub fn descriptor(self, built_in_browser: bool) -> EngineDescriptor {
+    let spec = self.spec();
+    let features: BTreeSet<FeatureFlag> = if self == Engine::Playwright && built_in_browser {
+      PLAYWRIGHT_BUILT_IN_FEATURES.iter().copied().collect()
+    } else {
+      spec.features.iter().copied().collect()
+    };
+    EngineDescriptor {
+      name: self.as_str().to_string(),
+      quality: spec.quality,
+      features,
+      file_only: spec.file_only,
+      explicit_only: spec.explicit_only,
+      cache: spec.cache,
+      supports_profile: spec.supports_profile,
+      prefetches_files: spec.prefetches_files,
+      allow_empty_content: spec.allow_empty_content,
+      method: spec.method.to_string(),
+    }
+  }
+
+  /// Looks up a built-in engine by wire name.
+  pub fn from_name(name: &str) -> Option<Self> {
+    Self::ALL.into_iter().find(|engine| engine.as_str() == name)
   }
 
   /// Whether the engine supports `flag` per its **static** spec. The
@@ -204,14 +317,71 @@ pub struct EngineSpec {
   pub features: &'static [FeatureFlag],
   /// Only meaningful for URLs known to serve that file type.
   pub file_only: bool,
+  /// Kept out of the default waterfall; only explicit forcing selects it.
+  pub explicit_only: bool,
+  /// Serves cached snapshots and participates in cache eligibility policy.
+  pub cache: bool,
+  /// Can use an authenticated request profile.
+  pub supports_profile: bool,
+  /// Consumes a file prefetched by a browser handoff.
+  pub prefetches_files: bool,
+  /// An empty successful result is accepted as-is.
+  pub allow_empty_content: bool,
+  /// Scrape handler name, preserved on child loggers.
+  pub method: &'static str,
+}
+
+/// A runtime engine descriptor used for selection and metadata reporting.
+/// Built-in and contributed engines both produce one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDescriptor {
+  pub name: String,
+  pub quality: i32,
+  pub features: BTreeSet<FeatureFlag>,
+  pub file_only: bool,
+  pub explicit_only: bool,
+  pub cache: bool,
+  pub supports_profile: bool,
+  pub prefetches_files: bool,
+  pub allow_empty_content: bool,
+  pub method: String,
+}
+
+impl EngineDescriptor {
+  pub fn supports(&self, flag: FeatureFlag) -> bool {
+    self.features.contains(&flag)
+  }
+}
+
+/// Engine capability, enablement and cache metadata exposed for service
+/// inspection, ported from `engines/metadata.ts` plus runtime enablement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineMetadata {
+  pub name: String,
+  pub quality: i32,
+  pub features: BTreeSet<FeatureFlag>,
+  pub method: String,
+  pub explicit_only: bool,
+  pub cache: bool,
+  pub file_only: bool,
+  pub supports_profile: bool,
+  pub prefetches_files: bool,
+  pub allow_empty_content: bool,
+  pub enabled: bool,
+  pub contributed: bool,
 }
 
 /// The Playwright engine's feature set when the built-in CDP engine serves
-/// it: the upstream spec plus the actions and screenshots the built-in
-/// implementation runs itself. The microservice client keeps the upstream
-/// spec exactly.
+/// it: the upstream spec plus the actions, screenshots and rendering controls
+/// the built-in implementation runs itself. The microservice client keeps
+/// the upstream spec exactly.
 const PLAYWRIGHT_BUILT_IN_FEATURES: &[FeatureFlag] = &[
   FeatureFlag::WaitFor,
+  FeatureFlag::WaitForSelector,
+  FeatureFlag::Viewport,
+  FeatureFlag::ColorScheme,
+  FeatureFlag::DismissOverlays,
+  FeatureFlag::IncludeFrames,
   FeatureFlag::SkipTlsVerification,
   FeatureFlag::Actions,
   FeatureFlag::Screenshot,
@@ -237,6 +407,9 @@ pub fn build_feature_flags(
   image_ocr_for_url: bool,
 ) -> BTreeSet<FeatureFlag> {
   let mut flags = BTreeSet::new();
+  if internal.lockdown {
+    return flags;
+  }
 
   if let Some(actions) = options.actions.as_ref()
     && !actions.is_empty()
@@ -252,11 +425,10 @@ pub fn build_feature_flags(
     }
   }
 
-  if options.wait_for.millis() != 0
-    || options.wait_for.selector().is_some()
-    || options.viewport.is_some()
-    || options.color_scheme.is_some()
-  {
+  if options.wait_for.selector().is_some() {
+    flags.insert(FeatureFlag::WaitFor);
+    flags.insert(FeatureFlag::WaitForSelector);
+  } else if options.wait_for.millis() != 0 {
     flags.insert(FeatureFlag::WaitFor);
   }
   if internal.atsv {
@@ -267,6 +439,18 @@ pub fn build_feature_flags(
   }
   if options.mobile {
     flags.insert(FeatureFlag::Mobile);
+  }
+  if options.viewport.is_some() {
+    flags.insert(FeatureFlag::Viewport);
+  }
+  if options.color_scheme.is_some() {
+    flags.insert(FeatureFlag::ColorScheme);
+  }
+  if options.dismiss_cookies == Some(true) || options.dismiss_popups == Some(true) {
+    flags.insert(FeatureFlag::DismissOverlays);
+  }
+  if options.include_frames.is_some() {
+    flags.insert(FeatureFlag::IncludeFrames);
   }
   if options.skip_tls_verification {
     flags.insert(FeatureFlag::SkipTlsVerification);
@@ -291,6 +475,9 @@ pub fn build_feature_flags(
     flags.insert(FeatureFlag::Image);
   }
 
+  if options.has_format("network") {
+    flags.insert(FeatureFlag::Network);
+  }
   if !options.block_ads {
     flags.insert(FeatureFlag::DisableAdblock);
   }
@@ -298,84 +485,73 @@ pub fn build_feature_flags(
   flags
 }
 
-/// One entry of the fallback list: an engine plus the requested features it
-/// could not serve.
+/// One entry of the built-in fallback list: an engine plus the requested
+/// features it could not serve.
 #[derive(Debug, Clone)]
 pub struct FallbackEntry {
   pub engine: Engine,
   pub unsupported_features: BTreeSet<FeatureFlag>,
 }
 
-/// `selectFallbackList`: score every candidate engine's feature support, keep
-/// those at or above half the total requested priority, narrow by stealth and
-/// file capability, then sort by support score and quality. A forced engine
-/// list replaces the enabled list, skips the support threshold, and keeps
-/// the caller's order.
-///
-/// `built_in_browser` says whether the Playwright engine is served by the
-/// built-in CDP engine (see [`crate::playwright`]): that implementation
-/// additionally serves actions and screenshots, which the microservice
-/// client cannot.
-pub fn select_fallback_list(
-  feature_flags: &BTreeSet<FeatureFlag>,
-  forced_engines: &[Engine],
-  enabled_engines: &[Engine],
-  built_in_browser: bool,
-) -> Vec<FallbackEntry> {
-  let candidates: &[Engine] = if forced_engines.is_empty() {
-    enabled_engines
-  } else {
-    forced_engines
-  };
-  let supports_flag = |engine: Engine, flag: FeatureFlag| {
-    effective_features(engine, built_in_browser).contains(&flag)
-  };
+/// One entry of the resolved (built-in + contributed) fallback list.
+#[derive(Debug, Clone)]
+pub struct ResolvedFallbackEntry {
+  pub engine: String,
+  pub builtin: Option<Engine>,
+  pub descriptor: EngineDescriptor,
+  pub unsupported_features: BTreeSet<FeatureFlag>,
+}
 
-  // Stealth-proxy scoring only counts when a non-file candidate engine
-  // actually fetches through a stealth proxy; otherwise the flag would narrow
-  // an HTML scrape down to the file parsers. Ported from `scoresStealthProxy`.
-  let scores_stealth_proxy = candidates
+fn select_descriptors(
+  feature_flags: &BTreeSet<FeatureFlag>,
+  candidates: &[EngineDescriptor],
+  forced: bool,
+  bypass_threshold_for_forced: bool,
+) -> Vec<(EngineDescriptor, BTreeSet<FeatureFlag>)> {
+  let has_capable_page_engine = |flag: FeatureFlag| {
+    candidates
+      .iter()
+      .any(|engine| engine.supports(flag) && !engine.cache && !engine.file_only)
+  };
+  let scored_conditional: BTreeSet<FeatureFlag> = feature_flags
     .iter()
-    .any(|engine| supports_flag(*engine, FeatureFlag::StealthProxy) && !engine.spec().file_only);
+    .copied()
+    .filter(|flag| flag.is_conditionally_scored() && has_capable_page_engine(*flag))
+    .collect();
   let is_scored_flag =
-    |flag: FeatureFlag| scores_stealth_proxy || flag != FeatureFlag::StealthProxy;
+    |flag: FeatureFlag| !flag.is_conditionally_scored() || scored_conditional.contains(&flag);
+  let scores_stealth_proxy = feature_flags.contains(&FeatureFlag::StealthProxy)
+    && has_capable_page_engine(FeatureFlag::StealthProxy);
 
   let priority_sum: u32 = feature_flags
     .iter()
     .copied()
     .filter(|flag| is_scored_flag(*flag))
     .map(FeatureFlag::priority)
-    .sum();
-  // `Math.floor(prioritySum / 2)`: a lone `waitFor` (priority 1) does not
-  // rule out engines that ignore it; they run with a warning.
+    .fold(0_u32, u32::saturating_add);
   let threshold = priority_sum / 2;
-  // A forced engine runs regardless of feature support: the caller asked for
-  // exactly these engines, so the threshold cannot veto them.
-  let forced = !forced_engines.is_empty();
 
-  let mut selected: Vec<(Engine, u32, BTreeSet<FeatureFlag>)> = Vec::new();
-  for engine in candidates.iter().copied() {
+  let mut selected: Vec<(EngineDescriptor, u32, BTreeSet<FeatureFlag>)> = Vec::new();
+  for engine in candidates {
     let support_score: u32 = feature_flags
       .iter()
       .copied()
-      .filter(|flag| supports_flag(engine, *flag))
+      .filter(|flag| engine.supports(*flag))
       .filter(|flag| is_scored_flag(*flag))
       .map(FeatureFlag::priority)
-      .sum();
-
+      .fold(0_u32, u32::saturating_add);
     let unsupported: BTreeSet<FeatureFlag> = feature_flags
       .iter()
       .copied()
-      .filter(|flag| !supports_flag(engine, *flag))
+      .filter(|flag| !engine.supports(*flag))
       .collect();
-
-    if forced || support_score >= threshold {
-      selected.push((engine, support_score, unsupported));
+    let network_qualified =
+      feature_flags.contains(&FeatureFlag::Network) && engine.supports(FeatureFlag::Network);
+    if (forced && bypass_threshold_for_forced) || support_score >= threshold || network_qualified {
+      selected.push((engine.clone(), support_score, unsupported));
     }
   }
 
-  // Stealth-capable engines win outright when stealth was requested and
-  // something can serve it.
   if scores_stealth_proxy {
     let stealth_capable: Vec<_> = selected
       .iter()
@@ -387,9 +563,6 @@ pub fn select_fallback_list(
     }
   }
 
-  // A file flag means the URL is known to serve that file type; engines that
-  // cannot parse it only rediscover the type, so they must not outrank the
-  // parser.
   let file_flags: Vec<FeatureFlag> = feature_flags
     .iter()
     .copied()
@@ -401,7 +574,7 @@ pub fn select_fallback_list(
       .filter(|(engine, _, unsupported)| {
         file_flags
           .iter()
-          .any(|flag| supports_flag(*engine, *flag) && !unsupported.contains(flag))
+          .any(|flag| engine.supports(*flag) && !unsupported.contains(flag))
       })
       .cloned()
       .collect();
@@ -410,29 +583,66 @@ pub fn select_fallback_list(
     }
   }
 
-  // Positive-quality engines beat file parsers when both qualify.
   if selected
     .iter()
-    .any(|(engine, _, _)| engine.spec().quality > 0)
+    .any(|(engine, _, _)| engine.quality > 0 && !engine.cache)
   {
-    selected.retain(|(engine, _, _)| engine.spec().quality > 0);
+    selected.retain(|(engine, _, _)| engine.quality > 0);
   }
 
-  // Forced engines keep the caller's order; otherwise rank by support score
-  // and quality.
-  if forced_engines.is_empty() {
-    selected.sort_by(|a, b| {
-      b.1
-        .cmp(&a.1)
-        .then(b.0.spec().quality.cmp(&a.0.spec().quality))
-    });
+  if !forced {
+    selected.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.quality.cmp(&a.0.quality)));
   }
 
   selected
     .into_iter()
-    .map(|(engine, _, unsupported)| FallbackEntry {
-      engine,
-      unsupported_features: unsupported,
+    .map(|(engine, _, unsupported)| (engine, unsupported))
+    .collect()
+}
+
+/// `selectFallbackList` for built-in engines: score every candidate engine's
+/// feature support, keep those at or above half the total requested priority,
+/// narrow by stealth and file capability, then sort by support score and
+/// quality. A forced engine list replaces the enabled list, skips the support
+/// threshold, and keeps the caller's order.
+///
+/// `built_in_browser` says whether the Playwright engine is served by the
+/// built-in CDP engine (see [`crate::playwright`]): that implementation
+/// additionally serves actions and screenshots, which the microservice
+/// client cannot.
+pub fn select_fallback_list(
+  feature_flags: &BTreeSet<FeatureFlag>,
+  forced_engines: &[Engine],
+  enabled_engines: &[Engine],
+  built_in_browser: bool,
+) -> Vec<FallbackEntry> {
+  let forced = !forced_engines.is_empty();
+  let candidates: Vec<Engine> = if forced {
+    forced_engines.to_vec()
+  } else {
+    enabled_engines.to_vec()
+  };
+  let mut descriptors: Vec<EngineDescriptor> = Vec::new();
+  for engine in candidates.iter().copied() {
+    if !descriptors
+      .iter()
+      .any(|descriptor| descriptor.name == engine.as_str())
+    {
+      let mut descriptor = engine.descriptor(built_in_browser);
+      descriptor.features = effective_features(engine, built_in_browser)
+        .iter()
+        .copied()
+        .collect();
+      descriptors.push(descriptor);
+    }
+  }
+  select_descriptors(feature_flags, &descriptors, forced, forced)
+    .into_iter()
+    .filter_map(|(descriptor, unsupported)| {
+      Engine::from_name(&descriptor.name).map(|engine| FallbackEntry {
+        engine,
+        unsupported_features: unsupported,
+      })
     })
     .collect()
 }
@@ -446,6 +656,348 @@ pub fn engine_max_reasonable_time(engine: Engine) -> u64 {
     Engine::Document => 30_000,
     Engine::Image => 30_000,
     Engine::Wikipedia => 10_000,
+  }
+}
+
+/// Whether the deployment serves the Playwright engine through the built-in
+/// CDP implementation for this request.
+pub fn built_in_browser_for(meta: &ScrapeMeta) -> bool {
+  meta.local_browser
+    || meta.playwright_url.as_deref() == Some("http://playwright-service:3000/scrape")
+    || std::env::var("RUSTCRAWL_BROWSER_EXTENSIONS").is_ok_and(|v| v == "true")
+}
+
+/// Whether a built-in engine is enabled for this deployment and request.
+pub fn builtin_engine_enabled(engine: Engine, meta: &ScrapeMeta, config: &Config) -> bool {
+  match engine {
+    Engine::Playwright => config.playwright_configured() || meta.local_browser,
+    Engine::Wikipedia => {
+      config
+        .wikipedia_enterprise_username
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        && config
+          .wikipedia_enterprise_password
+          .as_deref()
+          .is_some_and(|value| !value.is_empty())
+        && crate::wikipedia::is_wikimedia_url(meta.rewritten_url_or_url())
+    }
+    Engine::Image => config.image_ocr_enabled,
+    _ => true,
+  }
+}
+
+/// Every registered descriptor (built-ins overlaid by contributed engines,
+/// last-wins) paired with its enablement. Disabled engines stay in the map so
+/// explicit forcing and metadata reporting can see them.
+pub fn registered_descriptors(meta: &ScrapeMeta, config: &Config) -> Vec<(EngineDescriptor, bool)> {
+  let built_in_browser = built_in_browser_for(meta);
+  let mut out: Vec<(EngineDescriptor, bool)> = Engine::ALL
+    .into_iter()
+    .map(|engine| {
+      (
+        engine.descriptor(built_in_browser),
+        builtin_engine_enabled(engine, meta, config),
+      )
+    })
+    .collect();
+  for contributed in crate::engine_registry::registered() {
+    let descriptor = EngineDescriptor {
+      name: contributed.name.clone(),
+      quality: contributed.quality,
+      features: contributed.features.clone(),
+      file_only: contributed.file_only,
+      explicit_only: contributed.explicit_only,
+      cache: contributed.cache,
+      supports_profile: contributed.supports_profile,
+      prefetches_files: contributed.prefetches_files,
+      allow_empty_content: contributed.allow_empty_content,
+      method: contributed.method.clone(),
+    };
+    let enabled = contributed.enabled.as_ref()();
+    let existing = out
+      .iter()
+      .position(|(entry, _)| entry.name == descriptor.name);
+    if let Some(index) = existing {
+      out[index] = (descriptor, enabled);
+    } else {
+      out.push((descriptor, enabled));
+    }
+  }
+  out
+}
+
+/// `isEngineAllowedByPolicy`: profile safety and lockdown/cache-only gates.
+pub fn is_engine_allowed_by_policy(meta: &ScrapeMeta, descriptor: &EngineDescriptor) -> bool {
+  if meta.internal.profile.is_some() && !descriptor.supports_profile {
+    let prefetched_parser = (descriptor.name == "pdf"
+      || descriptor.name == "document"
+      || (descriptor.features.contains(&FeatureFlag::Image) && !descriptor.cache))
+      && meta.internal.uploaded_file.is_some();
+    if !prefetched_parser {
+      return false;
+    }
+  }
+  if (meta.internal.lockdown || meta.internal.agent_index_only) && !descriptor.cache {
+    return false;
+  }
+  true
+}
+
+fn forced_engine_names(meta: &ScrapeMeta) -> Vec<String> {
+  let mut names: Vec<String> = meta
+    .internal
+    .force_engine
+    .iter()
+    .map(|engine| engine.as_str().to_string())
+    .collect();
+  names.extend(meta.internal.extra_force_engines.iter().cloned());
+  names
+}
+
+pub(crate) fn is_raw_base64_capable(descriptor: &EngineDescriptor) -> bool {
+  if matches!(
+    descriptor.name.as_str(),
+    "playwright"
+      | "wikipedia"
+      | "exchange"
+      | "fire-engine;tlsclient"
+      | "fire-engine;tlsclient;stealth"
+  ) {
+    return false;
+  }
+  !descriptor.cache
+}
+
+/// `resolveCandidateEngines`: deduplicate a candidate list, enforce policy,
+/// skip unregistered or disabled engines, and compute unsupported features.
+pub fn resolve_candidate_engines(
+  meta: &ScrapeMeta,
+  config: &Config,
+  candidates: &[String],
+  existing: &std::collections::HashMap<String, ResolvedFallbackEntry>,
+  suppress_unsupported_warnings: bool,
+) -> Vec<ResolvedFallbackEntry> {
+  let descriptors = registered_descriptors(meta, config);
+  let mut resolved = Vec::new();
+  let mut seen = BTreeSet::new();
+  for name in candidates {
+    if !seen.insert(name.clone()) {
+      continue;
+    }
+    let Some((descriptor, enabled)) = descriptors
+      .iter()
+      .find(|(descriptor, _)| &descriptor.name == name)
+    else {
+      tracing::warn!(engine = %name, "Skipping unregistered engine");
+      continue;
+    };
+    if !is_engine_allowed_by_policy(meta, descriptor) {
+      continue;
+    }
+    if let Some(prior) = existing.get(name) {
+      let mut prior = prior.clone();
+      if suppress_unsupported_warnings {
+        prior.unsupported_features.clear();
+      }
+      resolved.push(prior);
+      continue;
+    }
+    if !enabled && meta.mock.is_none() {
+      continue;
+    }
+    let unsupported_features = if suppress_unsupported_warnings {
+      BTreeSet::new()
+    } else {
+      meta
+        .feature_flags
+        .iter()
+        .copied()
+        .filter(|flag| !descriptor.supports(*flag))
+        .collect()
+    };
+    resolved.push(ResolvedFallbackEntry {
+      engine: descriptor.name.clone(),
+      builtin: Engine::from_name(&descriptor.name),
+      descriptor: descriptor.clone(),
+      unsupported_features,
+    });
+  }
+  resolved
+}
+
+/// The full `selectFallbackList` over registered (built-in + contributed)
+/// engines, including cache eligibility, rawBase64/network restrictions,
+/// profile policy and lockdown handling.
+pub fn build_fallback_list(
+  meta: &ScrapeMeta,
+  config: &Config,
+) -> Result<Vec<ResolvedFallbackEntry>, ScrapeFailure> {
+  let descriptors = registered_descriptors(meta, config);
+  let descriptor_for = |name: &str| -> Option<&(EngineDescriptor, bool)> {
+    descriptors
+      .iter()
+      .find(|(descriptor, _)| descriptor.name == name)
+  };
+  let has_raw_base64 = meta.options.has_format("rawBase64");
+  let has_network = meta.options.has_format("network");
+  if has_raw_base64 {
+    if meta.internal.agent_index_only {
+      return Err(ScrapeFailure::AgentIndexOnly);
+    }
+    if meta.internal.min_age.is_some() {
+      return Err(ScrapeFailure::NoCachedData);
+    }
+    if meta.internal.lockdown {
+      return Ok(Vec::new());
+    }
+  }
+  if has_network {
+    if meta.internal.agent_index_only {
+      return Err(ScrapeFailure::AgentIndexOnly);
+    }
+    if meta.internal.min_age.is_some() {
+      return Err(ScrapeFailure::NoCachedData);
+    }
+  }
+
+  let enabled: Vec<&(EngineDescriptor, bool)> =
+    descriptors.iter().filter(|(_, enabled)| *enabled).collect();
+  let mut engine_names: Vec<String> = enabled
+    .iter()
+    .filter(|(descriptor, _)| !descriptor.explicit_only)
+    .map(|(descriptor, _)| descriptor.name.clone())
+    .collect();
+  let cache_engine_names: Vec<String> = enabled
+    .iter()
+    .filter(|(descriptor, _)| descriptor.cache)
+    .map(|(descriptor, _)| descriptor.name.clone())
+    .collect();
+
+  let mut forced = forced_engine_names(meta);
+  if has_raw_base64 {
+    let raw_base64_only = crate::markdown_options::is_raw_base64_only(&meta.options.formats);
+    if raw_base64_only && forced.is_empty() {
+      if engine_names.iter().any(|name| name == "fetch")
+        && descriptor_for("fetch")
+          .is_some_and(|(descriptor, _)| is_engine_allowed_by_policy(meta, descriptor))
+      {
+        let descriptor =
+          descriptor_for("fetch").map(|(descriptor, _)| EngineDescriptor::clone(descriptor));
+        if let Some(descriptor) = descriptor {
+          return Ok(vec![ResolvedFallbackEntry {
+            engine: descriptor.name.clone(),
+            builtin: Engine::from_name(&descriptor.name),
+            descriptor,
+            unsupported_features: BTreeSet::new(),
+          }]);
+        }
+      }
+      return Ok(Vec::new());
+    }
+    let allowed: BTreeSet<&str> = if raw_base64_only {
+      ["fetch"].into_iter().collect()
+    } else {
+      ["fetch", "pdf", "document"].into_iter().collect()
+    };
+    engine_names.retain(|name| allowed.contains(name.as_str()));
+  }
+
+  if meta.internal.lockdown || meta.internal.agent_index_only {
+    engine_names = cache_engine_names.clone();
+    forced = cache_engine_names;
+  } else if !crate::request_context::should_allow_cache_engines(meta) {
+    engine_names
+      .retain(|name| !descriptor_for(name).is_some_and(|(descriptor, _)| descriptor.cache));
+  }
+
+  if !crate::wikipedia::is_wikimedia_url(meta.rewritten_url_or_url()) {
+    engine_names.retain(|name| name != "wikipedia");
+  }
+
+  let raw_current: Vec<String> = if !forced.is_empty() {
+    forced.clone()
+  } else {
+    engine_names
+  };
+  let current: Vec<String> = if has_raw_base64 {
+    raw_current
+      .into_iter()
+      .filter(|name| {
+        descriptor_for(name).is_some_and(|(descriptor, _)| is_raw_base64_capable(descriptor))
+      })
+      .collect()
+  } else {
+    raw_current
+  };
+
+  let allowed_engines: Vec<EngineDescriptor> = current
+    .iter()
+    .filter_map(|name| {
+      let (descriptor, _) = descriptor_for(name)?;
+      is_engine_allowed_by_policy(meta, descriptor).then(|| EngineDescriptor::clone(descriptor))
+    })
+    .collect();
+
+  let candidates: Vec<EngineDescriptor> =
+    if meta.feature_flags.contains(&FeatureFlag::Network) && forced_engine_names(meta).is_empty() {
+      allowed_engines
+        .into_iter()
+        .filter(|descriptor| descriptor.supports(FeatureFlag::Network))
+        .collect()
+    } else {
+      allowed_engines
+    };
+
+  let was_forced = !forced_engine_names(meta).is_empty();
+  let selected = select_descriptors(&meta.feature_flags, &candidates, was_forced, false);
+  Ok(
+    selected
+      .into_iter()
+      .map(|(descriptor, unsupported_features)| ResolvedFallbackEntry {
+        engine: descriptor.name.clone(),
+        builtin: Engine::from_name(&descriptor.name),
+        descriptor,
+        unsupported_features,
+      })
+      .collect(),
+  )
+}
+
+impl ScrapeMeta {
+  /// Exposes capability, enablement and cache metadata for every built-in and
+  /// contributed engine, mirroring `engines/metadata.ts` + the service
+  /// registry.
+  pub fn engine_metadata(&self, config: &Config) -> Vec<EngineMetadata> {
+    let contributed_names: BTreeSet<String> = crate::engine_registry::registered()
+      .into_iter()
+      .map(|engine| engine.name.clone())
+      .collect();
+    registered_descriptors(self, config)
+      .into_iter()
+      .map(|(descriptor, enabled)| EngineMetadata {
+        contributed: contributed_names.contains(&descriptor.name),
+        name: descriptor.name,
+        quality: descriptor.quality,
+        features: descriptor.features,
+        method: descriptor.method,
+        explicit_only: descriptor.explicit_only,
+        cache: descriptor.cache,
+        file_only: descriptor.file_only,
+        supports_profile: descriptor.supports_profile,
+        prefetches_files: descriptor.prefetches_files,
+        allow_empty_content: descriptor.allow_empty_content,
+        enabled,
+      })
+      .collect()
+  }
+
+  /// The fallback list for this request over all registered engines.
+  pub fn fallback_list(
+    &self,
+    config: &Config,
+  ) -> Result<Vec<ResolvedFallbackEntry>, ScrapeFailure> {
+    build_fallback_list(self, config)
   }
 }
 
@@ -487,6 +1039,11 @@ pub struct ScrapeMeta {
   pub ocr_languages: String,
   pub image_ocr_for_url: bool,
   pub pdf_source_text: bool,
+  /// Shared per-request hook state (the original's `meta.state`).
+  pub state: crate::hooks::ScrapeState,
+  /// The engine that produced the winning result, set before transformers
+  /// run so exchange-style results can be recognized.
+  winner_engine: Arc<Mutex<Option<String>>>,
   /// The shared HTTP client, built once per scrape.
   client: GuardedClient,
   cleaned_page: Arc<Mutex<CleanedPage>>,
@@ -524,17 +1081,11 @@ impl ScrapeMeta {
     config: &firecrawl_types::Config,
   ) -> Self {
     let mut options = options;
-    if let Some(Format::Markdown(md)) = options.format_of_type("markdown")
-      && let Some(accept) = md.accept()
-    {
-      let headers = options.headers.get_or_insert_with(Default::default);
-      if !headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case("accept"))
-      {
-        headers.insert("Accept".into(), accept.into());
-      }
-    }
+    let negotiated_headers = crate::markdown_options::with_markdown_negotiation_headers(
+      options.headers.as_ref(),
+      &options.formats,
+    );
+    options.headers = negotiated_headers;
     let feature_flags = build_feature_flags(&url, &options, &internal, false);
     let rewritten_url = rewrite_url(&url);
     let client = build_http_client(config, options.skip_tls_verification);
@@ -558,6 +1109,8 @@ impl ScrapeMeta {
       ocr_languages: "eng".to_string(),
       image_ocr_for_url: false,
       pdf_source_text: config.pdf_source_text,
+      state: crate::hooks::ScrapeState::new(),
+      winner_engine: Arc::new(Mutex::new(None)),
       client,
       cleaned_page: Arc::default(),
     }
@@ -599,6 +1152,36 @@ impl ScrapeMeta {
   /// `meta.rewrittenUrl ?? meta.url`.
   pub fn rewritten_url_or_url(&self) -> &str {
     self.rewritten_url.as_deref().unwrap_or(&self.url)
+  }
+
+  /// The engine that won the waterfall for this scrape.
+  pub fn winner_engine(&self) -> Option<String> {
+    self
+      .winner_engine
+      .lock()
+      .ok()
+      .and_then(|engine| engine.clone())
+  }
+
+  pub(crate) fn set_winner_engine(&self, engine: impl Into<String>) {
+    if let Ok(mut slot) = self.winner_engine.lock() {
+      *slot = Some(engine.into());
+    }
+  }
+
+  /// The request context carried through every engine attempt.
+  pub fn attempt_request_context(&self) -> crate::request_context::AttemptRequestContext {
+    crate::request_context::AttemptRequestContext::for_meta(self)
+  }
+
+  /// Whether cache-backed engines are eligible for this request.
+  pub fn cache_engines_allowed(&self) -> bool {
+    crate::request_context::should_allow_cache_engines(self)
+  }
+
+  /// The profile the request asks engines to use, if any.
+  pub fn profile(&self) -> Option<&str> {
+    self.internal.profile.as_deref()
   }
 
   /// Runs `work` on the page this scrape cleaned last.
@@ -972,5 +1555,70 @@ mod tests {
       InternalOptions::default(),
     );
     assert!(missing.mock.is_none());
+  }
+
+  #[test]
+  fn feature_flag_metadata_matches_upstream_priorities() {
+    let expected = [
+      (FeatureFlag::Actions, "actions", 20),
+      (FeatureFlag::Screenshot, "screenshot", 10),
+      (
+        FeatureFlag::ScreenshotFullScreen,
+        "screenshot@fullScreen",
+        10,
+      ),
+      (FeatureFlag::WaitFor, "waitFor", 1),
+      (FeatureFlag::WaitForSelector, "waitForSelector", 10),
+      (FeatureFlag::Viewport, "viewport", 10),
+      (FeatureFlag::ColorScheme, "colorScheme", 10),
+      (FeatureFlag::DismissOverlays, "dismissOverlays", 10),
+      (FeatureFlag::IncludeFrames, "includeFrames", 10),
+      (FeatureFlag::Network, "network", 25),
+      (FeatureFlag::Atsv, "atsv", 90),
+      (FeatureFlag::Location, "location", 10),
+      (FeatureFlag::Mobile, "mobile", 10),
+      (FeatureFlag::SkipTlsVerification, "skipTlsVerification", 10),
+      (FeatureFlag::UseFastMode, "useFastMode", 90),
+      (FeatureFlag::StealthProxy, "stealthProxy", 20),
+      (FeatureFlag::Pdf, "pdf", 100),
+      (FeatureFlag::Document, "document", 100),
+      (FeatureFlag::Image, "image", 100),
+      (FeatureFlag::DisableAdblock, "disableAdblock", 10),
+    ];
+    assert_eq!(FeatureFlag::ALL_FLAGS.len(), expected.len());
+    for (flag, name, priority) in expected {
+      assert_eq!(flag.as_str(), name);
+      assert_eq!(flag.priority(), priority);
+      assert!(FeatureFlag::ALL_FLAGS.contains(&flag));
+    }
+  }
+
+  #[test]
+  fn engine_descriptors_expose_capability_and_cache_metadata() {
+    let fetch = Engine::Fetch.descriptor(false);
+    assert_eq!(fetch.name, "fetch");
+    assert_eq!(fetch.quality, 5);
+    assert!(!fetch.cache);
+    assert!(!fetch.explicit_only);
+    assert!(!fetch.file_only);
+    assert_eq!(fetch.method, "scrapeURLWithFetch");
+    assert!(fetch.features.contains(&FeatureFlag::UseFastMode));
+
+    let pdf = Engine::Pdf.descriptor(false);
+    assert!(pdf.file_only);
+    assert!(pdf.prefetches_files);
+    assert!(pdf.features.contains(&FeatureFlag::Pdf));
+    assert_eq!(pdf.method, "scrapePDF");
+
+    let microservice = Engine::Playwright.descriptor(false);
+    assert!(!microservice.features.contains(&FeatureFlag::Actions));
+    let built_in = Engine::Playwright.descriptor(true);
+    assert!(built_in.features.contains(&FeatureFlag::Actions));
+    assert!(
+      built_in
+        .features
+        .contains(&FeatureFlag::ScreenshotFullScreen)
+    );
+    assert!(built_in.features.contains(&FeatureFlag::WaitForSelector));
   }
 }
