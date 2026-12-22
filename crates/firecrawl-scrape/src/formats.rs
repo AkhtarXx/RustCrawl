@@ -154,9 +154,91 @@ pub fn image_extension_from_url_path(lower_path: &str) -> Option<&'static str> {
     .find(|extension| lower_path.ends_with(extension))
 }
 
+/// File signatures take precedence over server-provided MIME types and names.
+pub fn sniff_image_content_type(data: &[u8]) -> Option<&'static str> {
+  if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+    Some("image/png")
+  } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+    Some("image/jpeg")
+  } else if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
+    Some("image/tiff")
+  } else if data.starts_with(b"GIF8") {
+    Some("image/gif")
+  } else if data.starts_with(b"BM") {
+    Some("image/bmp")
+  } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+    Some("image/webp")
+  } else if data.starts_with(b"\x00\x00\x00\x0cjP  \r\n\x87\n")
+    || data.starts_with(&[0xff, 0x4f, 0xff, 0x51])
+  {
+    Some("image/jp2")
+  } else if data.get(4..8) == Some(b"ftyp") && matches!(data.get(8..12), Some(b"avif" | b"avis")) {
+    Some("image/avif")
+  } else {
+    None
+  }
+}
+
+/// Inspect only the first 16 Base64 code units, enough for the longest
+/// supported 12-byte signature. Match Node's handling of incomplete groups,
+/// ignored nonalphabet characters, and the URL-safe alphabet.
+pub fn sniff_image_content_type_from_base64(encoded: &str) -> Option<&'static str> {
+  let mut bytes = [0; 12];
+  let mut length = 0;
+  let mut bits = 0u32;
+  let mut carry = 0u16;
+  for unit in encoded.encode_utf16().take(16) {
+    // Buffer.from uses the low byte of each UTF-16 code unit.
+    let byte = unit as u8;
+    let sextet = match byte {
+      b'A'..=b'Z' => byte - b'A',
+      b'a'..=b'z' => byte - b'a' + 26,
+      b'0'..=b'9' => byte - b'0' + 52,
+      b'+' | b'-' => 62,
+      b'/' | b'_' => 63,
+      b'=' => break,
+      _ => continue,
+    };
+    carry = (carry << 6) | u16::from(sextet);
+    bits += 6;
+    if bits >= 8 {
+      bits -= 8;
+      bytes[length] = (carry >> bits) as u8;
+      length += 1;
+      carry &= (1 << bits) - 1;
+    }
+  }
+  sniff_image_content_type(&bytes[..length])
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn image_base64_prefix_matches_node_buffer_examples() {
+    for (encoded, expected) in [
+      ("iVBORw0KGgo=", Some("image/png")),
+      ("iVBORw0KGg", None),
+      ("iVBORw0KGgo====trailing", Some("image/png")),
+      ("\n/9j_P!", Some("image/jpeg")),
+      ("/9j\u{015f}P", Some("image/jpeg")),
+      ("/9j\u{013d}P", None),
+      ("R0lGOD", Some("image/gif")),
+      ("UklGRgAAAABXRUJQ", Some("image/webp")),
+      (" UklGRgAAAABXRUJQ", None),
+      ("AAAAFGZ0eXBhdmlm", Some("image/avif")),
+      ("AAAADGpQICANCocK", Some("image/jp2")),
+      ("PGh0bWw+", None),
+      ("", None),
+    ] {
+      assert_eq!(
+        sniff_image_content_type_from_base64(encoded),
+        expected,
+        "{encoded:?}"
+      );
+    }
+  }
 
   #[test]
   fn document_content_types() {

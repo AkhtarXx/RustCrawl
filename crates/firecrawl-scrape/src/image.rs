@@ -4,35 +4,11 @@
 use firecrawl_types::{ProxyUsed, ScrapeFailure};
 
 use crate::download;
+use crate::formats::sniff_image_content_type;
 use crate::meta::ScrapeMeta;
 use crate::{EngineScrapeResult, md_html};
 
 pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
-
-/// File signatures take precedence over server-provided MIME types and names.
-pub(crate) fn image_content_type(data: &[u8]) -> Option<&'static str> {
-  if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-    Some("image/png")
-  } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
-    Some("image/jpeg")
-  } else if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
-    Some("image/tiff")
-  } else if data.starts_with(b"GIF8") {
-    Some("image/gif")
-  } else if data.starts_with(b"BM") {
-    Some("image/bmp")
-  } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-    Some("image/webp")
-  } else if data.starts_with(b"\x00\x00\x00\x0cjP  \r\n\x87\n")
-    || data.starts_with(&[0xff, 0x4f, 0xff, 0x51])
-  {
-    Some("image/jp2")
-  } else if data.get(4..8) == Some(b"ftyp") && matches!(data.get(8..12), Some(b"avif" | b"avis")) {
-    Some("image/avif")
-  } else {
-    None
-  }
-}
 
 struct TemporaryImage(std::path::PathBuf);
 
@@ -53,7 +29,7 @@ pub(crate) async fn recognize_image(
       "image exceeds the 50 MiB file size limit",
     ));
   }
-  let content_type = image_content_type(data)
+  let content_type = sniff_image_content_type(data)
     .ok_or_else(|| ScrapeFailure::unsupported_file("unrecognized raster image signature"))?;
   let extension =
     crate::formats::image_extension_from_content_type(Some(content_type)).unwrap_or(".image");
@@ -106,12 +82,18 @@ mod tests {
 
   #[test]
   fn detects_raster_signatures_without_trusting_headers() {
-    assert_eq!(image_content_type(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
     assert_eq!(
-      image_content_type(b"RIFF\x00\x00\x00\x00WEBP"),
+      sniff_image_content_type(b"\x89PNG\r\n\x1a\n"),
+      Some("image/png")
+    );
+    assert_eq!(
+      sniff_image_content_type(b"RIFF\x00\x00\x00\x00WEBP"),
       Some("image/webp")
     );
-    assert_eq!(image_content_type(b"<html>invalid image</html>"), None);
-    assert_eq!(image_content_type(b"RIFF"), None);
+    assert_eq!(
+      sniff_image_content_type(b"<html>invalid image</html>"),
+      None
+    );
+    assert_eq!(sniff_image_content_type(b"RIFF"), None);
   }
 }

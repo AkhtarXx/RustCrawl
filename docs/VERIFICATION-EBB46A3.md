@@ -1,6 +1,6 @@
 # RustCrawl ebb46a3 paired release candidate
 
-The Linux release was built from [ebb46a3](https://github.com/AkhtarXx/RustCrawl/commit/ebb46a37e9b3a1ef07915983646834fe42727251) with the corrected SearXNG deadline behavior and external staged-upload support. The published Firecrawl Linux amd64 image was pinned by digest. The registry image has no source revision label. The [raw replay and load reports](benchmarks/cloudflare-ebb46a3-release.json) contain the exact image digests, archive digest and Rust binary checksums.
+The Linux release was built from [ebb46a3](https://github.com/AkhtarXx/RustCrawl/commit/ebb46a37e9b3a1ef07915983646834fe42727251) with the corrected SearXNG deadline behavior and external staged-upload support. The published Firecrawl Linux amd64 image was pinned by digest. Inspection of the pinned image's embedded BUILD_SHA identifies [Firecrawl 16d94e5](https://github.com/firecrawl/firecrawl/commit/16d94e5b2d984ff905b1bc32662c96d380799db0). The [raw replay and load reports](benchmarks/cloudflare-ebb46a3-release.json) contain the exact image digests, archive digest and Rust binary checksums.
 
 The later f626056 commit changes the separately built FoundationDB diagnostic executable and test tooling. The production API, worker and browser implementation measured here is the ebb46a3 candidate. This paired run exercises the Redis-based deployment.
 

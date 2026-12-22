@@ -1,6 +1,6 @@
 # RustCrawl candidate verification, 22 December 2026
 
-Runtime [57438ce](https://github.com/AkhtarXx/RustCrawl/commit/57438ce8a87e2ded8c92a9ce541a2277a98bb00e) was compared with the published Firecrawl Linux amd64 API image under the latest tag at test time. The API and Playwright manifest digests and the Rust binary checksums are in the reports. Firecrawl HEAD was 25528c1. A source-tagged image for that exact commit was unavailable, so this comparison identifies the upstream runtime by registry digest.
+Runtime [57438ce](https://github.com/AkhtarXx/RustCrawl/commit/57438ce8a87e2ded8c92a9ce541a2277a98bb00e) was compared with the published Firecrawl Linux amd64 API image under the latest tag at test time. The API and Playwright manifest digests and the Rust binary checksums are in the reports. The upstream checkout was at 25528c1. The pinned image's embedded BUILD_SHA identifies the measured upstream runtime as [Firecrawl 16d94e5](https://github.com/firecrawl/firecrawl/commit/16d94e5b2d984ff905b1bc32662c96d380799db0).
 
 The benchmarked Rust binary precedes [a3df1b1](https://github.com/AkhtarXx/RustCrawl/commit/a3df1b1f93643616f75d39b2ec6ce95e5406db3f), which corrects a Linux CI regression where the outer search deadline could discard partial SearXNG results. Repeating the paired verification on a3df1b1 or a later release candidate is still required before attributing these figures to that build.
 

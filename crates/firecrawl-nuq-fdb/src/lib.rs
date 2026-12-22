@@ -1,4 +1,4 @@
-//! Read-only NuQ FoundationDB diagnostics. Queue production and consumption
+//! Native NuQ FoundationDB diagnostics and lease operations. Queue production and consumption
 //! continue to use the separately configured Redis runtime.
 #![forbid(unsafe_code)]
 
@@ -6,4 +6,4 @@
 mod database;
 
 #[cfg(feature = "native")]
-pub use database::{Client, Error, JobSnapshot};
+pub use database::{ClaimedJob, Client, Error, JobSnapshot, NewStandaloneJob, Outcome};

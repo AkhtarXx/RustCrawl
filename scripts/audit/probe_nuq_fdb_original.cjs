@@ -1,0 +1,41 @@
+// Runs inside the pinned Firecrawl image alongside the disposable FDB probe.
+const assert = require("node:assert/strict");
+const { TypedNuQFdbQueue } = require("./dist/src/services/worker/nuq-fdb/queue.js");
+
+async function run() {
+  const [action, namespace] = process.argv.slice(2);
+  const queue = new TypedNuQFdbQueue(namespace, {
+    hasGroups: false,
+    decodeData: value => value,
+    decodeReturnvalue: value => value,
+  });
+  if (action === "produce") {
+    const job = await queue.addJob(
+      "original-producer", { marker: "upstream payload" },
+      { ownerId: "test-owner", priority: 2, bypassGate: true },
+      { teamLimit: null, queueCap: 100 },
+    );
+    assert.equal(job.status, "queued");
+  } else if (action === "read-rust-result") {
+    const job = await queue.getJob("original-producer");
+    assert.equal(job?.status, "completed");
+    assert.deepEqual(job.data, { marker: "upstream payload" });
+    assert.deepEqual(job.returnvalue, { marker: "rust result" });
+  } else if (action === "consume") {
+    const job = await queue.getJobToProcess();
+    assert.equal(job?.id, "rust-for-original");
+    assert.deepEqual(job.data, { marker: "rust payload" });
+    assert.equal(await queue.jobFinish(job.id, job.lock, { marker: "upstream result" }), true);
+    const completed = await queue.getJob(job.id);
+    assert.equal(completed?.status, "completed");
+    assert.deepEqual(completed.returnvalue, { marker: "upstream result" });
+  } else {
+    throw new Error("Unknown probe action");
+  }
+  process.stdout.write(JSON.stringify({ passed: action }) + "\n");
+}
+
+run().then(() => process.exit(0), error => {
+  console.error(error);
+  process.exit(1);
+});

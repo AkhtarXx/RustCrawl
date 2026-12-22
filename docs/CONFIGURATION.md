@@ -143,13 +143,19 @@ supplies the upload target, reads the staged object with the specified byte
 bound and deletes it after parsing. The driver must enforce object expiry and
 make deletion idempotent. The API applies a ten-second deadline to each driver
 operation. The standalone API provides the `local` driver by default.
+Server startup rejects an explicitly selected external driver if it has not
+been registered.
 
 ### FoundationDB diagnostics
 
 The optional native diagnostic executable can check readiness and inspect a
 NuQ job's metadata and status at one snapshot. It requires the FoundationDB
 client library and a cluster file. The API and worker continue to use Redis.
-The diagnostics executable does not produce, claim or mutate jobs.
+The executable can enqueue, claim, renew and finish ungated standalone jobs
+in inline-results queues. It can also requeue a known expired standalone job
+below the stall limit. The write commands change the selected database. Use
+the queue's configured shard and time bucket counts. The diagnostic deadline
+defaults to two seconds and can be set with NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS.
 
 ```sh
 docker build --platform linux/amd64 -f crates/firecrawl-nuq-fdb/Dockerfile -t rustcrawl-nuq-diagnostics:local .
@@ -157,3 +163,5 @@ python scripts/audit/probe_nuq_fdb.py
 ```
 
 The probe creates a disposable FoundationDB cluster and stops it when it exits.
+Add `--with-original` after pulling the pinned image in the probe to exercise
+original-to-Rust and Rust-to-original queue interoperability.

@@ -46,7 +46,7 @@ apps/api/src/lib/error-serde.ts;apps/api/src/lib/error.ts;apps/api/src/lib/queue
 apps/api/src/lib/highlight-spans.ts	reimplemented	llm:query.rs	Rust implements candidate spans and structure-aware answer assembly.
 apps/api/src/lib/html-to-markdown.ts;apps/api/src/lib/html-to-markdown-client.ts	replaced	scrape:markdown.rs;services:bin/firecrawl-html-to-markdown.rs	The Rust API uses an in-process converter and provides a Rust HTTP conversion service.
 apps/api/src/lib/idempotency.ts	reimplemented	queue:idempotency.rs;api:middleware.rs	Requests can claim idempotency keys in Redis.
-apps/api/src/lib/image-formats.ts	partial	scrape:formats.rs;scrape:image.rs	MIME, alias, extension and byte signatures. The upstream bounded Base64 prefix helper has no standalone counterpart.
+apps/api/src/lib/image-formats.ts	reimplemented	scrape:formats.rs	Image MIME, aliases, URL suffixes and signatures, including the bounded Base64 helper tested against Node Buffer behavior.
 apps/api/src/lib/image-ocr-gate.ts	partial	scrape:formats.rs;scrape:image.rs;scrape:ocr.rs;scrape:meta.rs;api:parse.rs	Opt-in image OCR supports URL scrapes and direct and staged uploads with signature checks; decoder coverage depends on Tesseract and its libraries.
 apps/api/src/lib/limits.ts	partial	queue:priority.rs;queue:queue.rs	Installed priority resolver, bounded override and fallback on failure. Context and asynchronous limits callbacks differ.
 apps/api/src/lib/owner-id.ts	reimplemented	queue:nuq_wire.rs	Optional NuQ wire helpers preserve RFC UUIDs and normalize other owner names with the upstream v5 namespace. Redis IDs are unchanged.
@@ -94,10 +94,12 @@ apps/api/src/service/defaults.ts;apps/api/src/service/core-parts.ts;apps/api/src
 apps/api/src/service/testing.ts;apps/api/src/utils/integration.ts	supporting file	scripts/parity/hardening.py	Rust has its own integration fixtures and harness.
 apps/api/src/services/queue-jobs.ts;apps/api/src/services/queue-service.ts;apps/api/src/services/queue-worker.ts;apps/api/src/services/worker/scrape-worker.ts	replaced	queue:queue.rs;worker:lib.rs;worker:scrape_job.rs	Jobs and workers run on Rust BullMQ and Redis.
 apps/api/src/services/webhook/*.ts	reimplemented	worker:webhook.rs	Native webhook configuration, filtering and delivery.
-apps/api/src/services/worker/nuq-fdb/keyspace.ts	partial	queue:nuq_wire.rs	Optional NuQ wire helpers. All 63 keys and ranges tested against upstream Node tuples. Record decoding uses integer scheduling fields. No live database backend.
+apps/api/src/services/worker/nuq-fdb/keyspace.ts	partial	queue:nuq_wire.rs	Optional NuQ wire helpers. All 63 keys and ranges tested against upstream Node tuples. Record decoding uses integer scheduling fields. Native standalone transactions use this keyspace. Full backend wiring remains open.
 apps/api/src/services/worker/nuq-fdb/slots.ts	partial	queue:nuq_slots.rs	External slot admission, renewal, expiry and release transaction logic. Live FoundationDB and pending job promotion require a database adapter.
-apps/api/src/services/worker/nuq-fdb/client.ts	partial	crates/firecrawl-nuq-fdb/src/database.rs;crates/firecrawl-nuq-fdb/src/main.rs	Native Linux client opens an FDB cluster and reads bounded snapshots. Queue transactions, retry policy and worker readiness integration remain open.
-apps/api/src/services/worker/nuq-fdb/*;apps/api/src/services/worker/nuq-fdb-worker.ts	gap		FoundationDB queue, leases and reconciliation are unavailable in Rust.
+apps/api/src/services/worker/nuq-fdb/client.ts	partial	crates/firecrawl-nuq-fdb/src/database.rs;crates/firecrawl-nuq-fdb/src/main.rs	Native Linux client opens a real cluster and runs bounded snapshots and conflict-tracked standalone queue transactions. Worker startup and availability integration remain open.
+apps/api/src/services/worker/nuq-fdb/queue.ts	partial	crates/firecrawl-nuq-fdb/src/database.rs	Native ungated standalone enqueue, claim, renewal and inline finalization passed paired live queue checks. Batch and grouped jobs, gating and external results remain open.
+apps/api/src/services/worker/nuq-fdb/sweeper.ts	partial	crates/firecrawl-nuq-fdb/src/database.rs	Native transaction requeues a known expired standalone lease below the stall limit. Scanning, terminal stall handling and other sweep passes remain open.
+apps/api/src/services/worker/nuq-fdb/*;apps/api/src/services/worker/nuq-fdb-worker.ts	gap		FoundationDB backend registration, worker startup, group accounting and admission or promotion are unavailable.
 apps/api/src/services/worker/nuq*.ts	replaced	queue:queue.rs;worker:lib.rs	The Redis implementation replaces NuQ. Upstream job and worker contracts do not carry across.
 apps/api/Dockerfile;apps/playwright-service-ts/Dockerfile	replaced	Dockerfile;docker-compose.yaml	Rust and Chromium are built through Cargo and separate runtime stages.
 apps/api/.env.example	replaced	.env.example	The port ships a separate environment template.

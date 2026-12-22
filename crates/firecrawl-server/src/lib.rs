@@ -36,6 +36,9 @@ pub enum ServerError {
   /// `RESTRICTED_COUNTRIES` is set but cannot be enforced.
   #[error("{0}")]
   CountryDb(String),
+  /// The selected upload driver was not registered before serving.
+  #[error("PARSE_UPLOAD_STORAGE_DRIVER selects an unregistered upload storage driver")]
+  UploadStorage,
   /// The configured address could not be bound.
   #[error("failed to bind on {host}:{port}: {source}")]
   Bind {
@@ -53,6 +56,9 @@ pub enum ServerError {
 /// in `CONVENTIONS.md`: `pub async fn serve(config: Config) ->
 /// Result<(), ServerError>`.
 pub async fn serve(config: Config) -> Result<(), ServerError> {
+  if !parse::upload_storage_configured(&config) {
+    return Err(ServerError::UploadStorage);
+  }
   let queue = QueueService::connect(&config)
     .await
     .map_err(|error| ServerError::Queue(error.to_string()))?;
@@ -143,6 +149,15 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+  #[tokio::test]
+  async fn server_rejects_unregistered_upload_storage_at_startup() {
+    let mut config = firecrawl_types::Config::from_env();
+    config.parse_upload_storage_driver = Some("missing-driver".to_owned());
+    assert!(matches!(
+      super::serve(config).await,
+      Err(super::ServerError::UploadStorage)
+    ));
+  }
   use super::*;
 
   #[test]

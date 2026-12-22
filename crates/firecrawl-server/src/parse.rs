@@ -556,6 +556,10 @@ fn external_driver(config: &Config) -> Option<&'static dyn ParseUploadDriver> {
   (*name == driver_name(config)).then_some(driver.as_ref())
 }
 
+pub(crate) fn upload_storage_configured(config: &Config) -> bool {
+  local_driver_enabled(config) || external_driver(config).is_some()
+}
+
 const STORAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn storage_result<T>(future: UploadFuture<'_, T>) -> Result<T, String> {
