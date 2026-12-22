@@ -567,7 +567,10 @@ fn classify_fetch_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeFail
     return ScrapeFailure::DnsResolution { hostname };
   }
   if lowered.contains("tls") || lowered.contains("certificate") || lowered.contains("rustls") {
-    return ScrapeFailure::ssl(meta.options.skip_tls_verification, false);
+    return ScrapeFailure::ssl(
+      meta.options.skip_tls_verification,
+      meta.internal.zero_data_retention_active(),
+    );
   }
   if lowered.contains("too many open files")
     || lowered.contains("cannot assign requested address")

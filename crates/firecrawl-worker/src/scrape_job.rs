@@ -208,6 +208,10 @@ fn internal_options(input: &ScrapeJobInput, stored: Option<&Value>) -> InternalO
     agent_index_only: field("agentIndexOnly")
       .and_then(Value::as_bool)
       .unwrap_or(false),
+    zero_data_retention: input.zero_data_retention
+      || field("zeroDataRetention")
+        .and_then(Value::as_bool)
+        .unwrap_or(false),
     atsv: field("atsv").and_then(Value::as_bool).unwrap_or(false),
     is_parse: field("isParse").and_then(Value::as_bool).unwrap_or(false),
     is_pre_crawl: field("isPreCrawl")
@@ -1172,5 +1176,47 @@ mod tests {
         inner: "Crawl not found".to_string()
       })
     );
+  }
+
+  #[test]
+  fn zero_data_retention_flows_into_scrape_internal_options() {
+    let payload = json!({
+      "url": "https://example.com",
+      "internalOptions": { "teamId": "team-1", "zeroDataRetention": true }
+    });
+    let input = ScrapeJobInput::parse(&payload).expect("payload parses");
+    assert!(input.zero_data_retention);
+    let internal = internal_options(&input, None);
+    assert!(internal.zero_data_retention);
+    assert!(internal.zero_data_retention_active());
+
+    let top_level = json!({
+      "url": "https://example.com",
+      "zeroDataRetention": true,
+      "internalOptions": { "teamId": "team-1" }
+    });
+    let input = ScrapeJobInput::parse(&top_level).expect("payload parses");
+    assert!(internal_options(&input, None).zero_data_retention);
+
+    // Stored crawl internalOptions fallback when the job carries none.
+    let plain = json!({
+      "url": "https://example.com",
+      "internalOptions": {}
+    });
+    let input = ScrapeJobInput::parse(&plain).expect("payload parses");
+    assert!(!input.zero_data_retention);
+    let stored = json!({
+      "internalOptions": { "teamId": "team-1", "zeroDataRetention": true }
+    });
+    let internal = internal_options(&input, Some(&stored));
+    assert!(internal.zero_data_retention);
+    assert!(internal.zero_data_retention_active());
+
+    let default_internal = internal_options(
+      &ScrapeJobInput::parse(&json!({ "url": "https://example.com" })).expect("payload parses"),
+      None,
+    );
+    assert!(!default_internal.zero_data_retention);
+    assert!(!default_internal.zero_data_retention_active());
   }
 }

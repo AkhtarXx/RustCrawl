@@ -610,7 +610,10 @@ fn classify_browser_error(error: String, meta: &ScrapeMeta) -> ScrapeFailure {
     return ScrapeFailure::DnsResolution { hostname };
   }
   if lowered.contains("cert") {
-    return ScrapeFailure::ssl(meta.options.skip_tls_verification, false);
+    return ScrapeFailure::ssl(
+      meta.options.skip_tls_verification,
+      meta.internal.zero_data_retention_active(),
+    );
   }
   match site_error_code(&error) {
     // The guard proxy is ours; to the caller the site was unreachable.

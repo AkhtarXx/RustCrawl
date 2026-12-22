@@ -545,6 +545,18 @@ pub struct ScrapeRequest {
   pub options: ScrapeOptions,
 }
 
+/// The scrape pipeline's internal options for a direct `/v2/scrape` request:
+/// the team, the caller's unnormalized URL, and the request's
+/// `zeroDataRetention` flag (upstream `internalOptions.zeroDataRetention`).
+fn scrape_internal_options(request: &ScrapeRequest) -> InternalOptions {
+  InternalOptions {
+    team_id: TEAM_ID.to_string(),
+    unnormalized_source_url: Some(request.url.clone()),
+    zero_data_retention: request.zero_data_retention.unwrap_or(false),
+    ..InternalOptions::default()
+  }
+}
+
 /// `scrapeController`: run the scrape in-process (the original's
 /// `processJobInternal` skip-queue path) and answer with the ScrapeResponse
 /// envelope.
@@ -570,11 +582,7 @@ pub async fn scrape_controller(
   request.options.apply_request_transforms();
 
   let job_id = Uuid::now_v7().to_string();
-  let internal = InternalOptions {
-    team_id: TEAM_ID.to_string(),
-    unnormalized_source_url: Some(request.url.clone()),
-    ..InternalOptions::default()
-  };
+  let internal = scrape_internal_options(&request);
 
   let document = match firecrawl_scrape::scrape(
     job_id.clone(),
@@ -799,6 +807,7 @@ pub async fn crawl_controller(
   }
 
   let id = Uuid::now_v7().to_string();
+  let zero_data_retention = request.zero_data_retention.unwrap_or(false);
 
   // The prompt flow of crawl.ts: enhance the prompt with the site's URL
   // structure (up to 50 links), generate crawler options from it, then hold
@@ -937,6 +946,7 @@ pub async fn crawl_controller(
         "teamId": TEAM_ID,
         "crawlId": &id,
         "disableSmartWaitCache": true,
+        "zeroDataRetention": zero_data_retention,
       },
       "createdAt": now_ms(),
       "cancelled": false,
@@ -944,7 +954,7 @@ pub async fn crawl_controller(
       "webhook": &request.webhook,
       "origin": &request.origin,
       "maxConcurrency": request.max_concurrency,
-      "zeroDataRetention": false,
+      "zeroDataRetention": zero_data_retention,
     }),
     "stored crawl",
   )?;
@@ -964,11 +974,13 @@ pub async fn crawl_controller(
         "teamId": TEAM_ID,
         "crawlId": &id,
         "unnormalizedSourceURL": &request.url,
+        "zeroDataRetention": zero_data_retention,
       },
       "team_id": TEAM_ID,
       "crawl_id": &id,
       "origin": &request.origin,
       "priority": 10,
+      "zeroDataRetention": zero_data_retention,
     }),
     "crawl kickoff job",
   )?;
@@ -1773,6 +1785,7 @@ pub async fn batch_scrape_controller(
   } else {
     BATCH_JOB_PRIORITY
   };
+  let zero_data_retention = request.zero_data_retention.unwrap_or(false);
 
   // The stored crawl this batch runs under: the append target when appending,
   // otherwise a fresh record (`crawlerOptions: null` marks a batch scrape).
@@ -1786,13 +1799,14 @@ pub async fn batch_scrape_controller(
         "teamId": TEAM_ID,
         "crawlId": &id,
         "disableSmartWaitCache": true,
+        "zeroDataRetention": zero_data_retention,
       },
       "createdAt": now_ms(),
       "v1": true,
       "webhook": &request.webhook,
       "origin": &request.origin,
       "maxConcurrency": request.max_concurrency,
-      "zeroDataRetention": false,
+      "zeroDataRetention": zero_data_retention,
     }),
   };
 
@@ -1823,12 +1837,14 @@ pub async fn batch_scrape_controller(
           "teamId": TEAM_ID,
           "crawlId": &id,
           "unnormalizedSourceURL": url,
+          "zeroDataRetention": zero_data_retention,
         },
         "team_id": TEAM_ID,
         "crawl_id": &id,
         "origin": &request.origin,
         "webhook": &request.webhook,
         "priority": priority,
+        "zeroDataRetention": zero_data_retention,
       }),
       "batch scrape job",
     )?;
@@ -2709,6 +2725,33 @@ mod tests {
         && request.origin == "api"
     ));
     assert!(serde_json::from_str::<ScrapeRequest>("{}").is_err());
+  }
+
+  #[test]
+  fn scrape_request_zero_data_retention_reaches_internal_options() {
+    let body: ScrapeRequest =
+      serde_json::from_str(r#"{"url":"https://example.com","zeroDataRetention":true}"#)
+        .expect("request parses");
+    let internal = scrape_internal_options(&body);
+    assert!(internal.zero_data_retention);
+    assert!(internal.zero_data_retention_active());
+    assert_eq!(internal.team_id, TEAM_ID);
+    assert_eq!(
+      internal.unnormalized_source_url.as_deref(),
+      Some("https://example.com")
+    );
+
+    let omitted: ScrapeRequest =
+      serde_json::from_str(r#"{"url":"https://example.com"}"#).expect("request parses");
+    assert!(!scrape_internal_options(&omitted).zero_data_retention);
+
+    // Request-time option transforms keep the parsed flag.
+    let mut transformed: ScrapeRequest = serde_json::from_str(
+      r#"{"url":"https://example.com","zeroDataRetention":true,"timeout":30000,"proxy":"auto"}"#,
+    )
+    .expect("request parses");
+    transformed.options.apply_request_transforms();
+    assert!(scrape_internal_options(&transformed).zero_data_retention);
   }
 
   #[test]

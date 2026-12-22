@@ -240,7 +240,10 @@ fn classify_download_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeF
     return ScrapeFailure::DnsResolution { hostname };
   }
   if lowered.contains("tls") || lowered.contains("certificate") || lowered.contains("rustls") {
-    return ScrapeFailure::ssl(meta.options.skip_tls_verification, false);
+    return ScrapeFailure::ssl(
+      meta.options.skip_tls_verification,
+      meta.internal.zero_data_retention_active(),
+    );
   }
   if lowered.contains("reset")
     || lowered.contains("broken pipe")

@@ -715,6 +715,14 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
     meta_mut.options = plan.options;
     meta_mut.feature_flags = plan.features;
     meta_mut.needs_markdown = plan.needs_markdown;
+    if meta_mut.internal.zero_data_retention_active() {
+      // Hooks cannot re-enable insecure TLS under ZDR (upstream index.ts
+      // lines 1518-1530).
+      meta_mut.options.skip_tls_verification = false;
+      meta_mut
+        .feature_flags
+        .remove(&FeatureFlag::SkipTlsVerification);
+    }
     meta_context::bind_scrape_meta(&meta);
   }
 

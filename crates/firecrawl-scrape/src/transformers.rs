@@ -1138,7 +1138,7 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
     if !keep_details {
       document.image_details = None;
     } else if document.image_details.is_some() {
-      crate::image_details::apply_coercion_warning(options, &mut document);
+      crate::image_details::apply_coercion_warning(meta, &mut document);
     }
   }
 
@@ -1670,5 +1670,34 @@ mod tests {
     let document = coerce_fields_to_formats(&meta, document);
     assert!(document.extract.is_some());
     assert!(document.json.is_none());
+  }
+
+  #[test]
+  fn coerce_fields_to_formats_strips_file_urls_under_zero_data_retention() {
+    let options: ScrapeOptions = serde_json::from_value(serde_json::json!({
+      "formats": [{"type": "images", "enrich": ["file"]}]
+    }))
+    .expect("options");
+    let meta = meta_with_internal(
+      options,
+      InternalOptions {
+        zero_data_retention: true,
+        ..InternalOptions::default()
+      },
+    );
+    let document = Document {
+      image_details: Some(vec![serde_json::json!({
+        "url": "https://example.com/a.png",
+        "alt": null,
+        "fileUrl": "https://storage.example/a.png"
+      })]),
+      ..Document::default()
+    };
+    let document = coerce_fields_to_formats(&meta, document);
+    let details = document.image_details.clone().unwrap_or_default();
+    assert!(details[0].get("fileUrl").is_none());
+    let warning = document.warning.clone().unwrap_or_default();
+    assert!(warning.contains(crate::image_details::IMAGE_FILE_ZDR_WARNING));
+    assert!(!warning.contains(crate::image_details::IMAGE_FILE_UNCONFIGURED_WARNING));
   }
 }
