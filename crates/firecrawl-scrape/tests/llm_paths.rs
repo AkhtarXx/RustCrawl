@@ -524,10 +524,10 @@ async fn public_scrape_timeout_propagates_and_return_partial_preserves_markdown(
     document.markdown
   );
   assert!(document.json.is_none());
-  assert_eq!(document.metadata.custom.get("partial"), Some(&json!(true)));
+  assert_eq!(document.metadata.partial, Some(true));
   assert_eq!(
-    document.metadata.custom.get("timedOutFormats"),
-    Some(&json!(["json"]))
+    document.metadata.timed_out_formats,
+    Some(vec!["json".to_string()])
   );
   assert!(
     document.warning.as_deref().is_some_and(

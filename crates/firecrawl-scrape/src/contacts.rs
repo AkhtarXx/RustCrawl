@@ -102,54 +102,59 @@ static BLOCK_TAGS: &[&str] = &[
 // Visible text
 // ---------------------------------------------------------------------------
 
-fn walk_visible(node: &NodeRef, parts: &mut Vec<String>, last_chunk: &mut String) {
-  if let Some(text) = node.as_text() {
-    let data = text.borrow().clone();
-    if data.is_empty() {
-      return;
-    }
-    if !parts.is_empty()
-      && last_chunk.as_str() != "\n"
-      && !last_chunk.ends_with('@')
-      && !data.starts_with('@')
-      && !last_chunk.chars().last().is_some_and(char::is_whitespace)
-      && !data.chars().next().is_some_and(char::is_whitespace)
-    {
-      parts.push(" ".to_string());
-    }
-    parts.push(data.clone());
-    *last_chunk = data;
-    return;
-  }
-  if let Some(element) = node.as_element() {
-    let tag = element.name.local.as_ref().to_ascii_lowercase();
-    if SVG_TAGS.contains(&tag.as_str()) {
-      return;
-    }
-    let is_block = BLOCK_TAGS.contains(&tag.as_str());
-    if is_block && last_chunk.as_str() != "\n" && !parts.is_empty() {
-      parts.push("\n".to_string());
-      *last_chunk = "\n".to_string();
-    }
-    for child in node.children() {
-      walk_visible(&child, parts, last_chunk);
-    }
-    if is_block && last_chunk.as_str() != "\n" && !parts.is_empty() {
-      parts.push("\n".to_string());
-      *last_chunk = "\n".to_string();
-    }
-    return;
-  }
-  for child in node.children() {
-    walk_visible(&child, parts, last_chunk);
-  }
-}
-
 fn extract_visible_text(root: &NodeRef) -> String {
   let mut parts = Vec::new();
   let mut last_chunk = String::new();
-  for child in root.children() {
-    walk_visible(&child, &mut parts, &mut last_chunk);
+  // Iterative traversal: an explicit stack avoids stack overflow on deeply
+  // nested attacker-controlled HTML. `true` marks a block-element exit.
+  let mut stack: Vec<(NodeRef, bool)> = root.children().rev().map(|child| (child, false)).collect();
+  while let Some((node, exiting)) = stack.pop() {
+    if exiting {
+      if last_chunk.as_str() != "\n" && !parts.is_empty() {
+        parts.push("\n".to_string());
+        last_chunk = "\n".to_string();
+      }
+      continue;
+    }
+    if let Some(text) = node.as_text() {
+      let data = text.borrow().clone();
+      if data.is_empty() {
+        continue;
+      }
+      if !parts.is_empty()
+        && last_chunk.as_str() != "\n"
+        && !last_chunk.ends_with('@')
+        && !data.starts_with('@')
+        && !last_chunk.chars().last().is_some_and(char::is_whitespace)
+        && !data.chars().next().is_some_and(char::is_whitespace)
+      {
+        parts.push(" ".to_string());
+      }
+      parts.push(data.clone());
+      last_chunk = data;
+      continue;
+    }
+    if let Some(element) = node.as_element() {
+      let tag = element.name.local.as_ref().to_ascii_lowercase();
+      if SVG_TAGS.contains(&tag.as_str()) {
+        continue;
+      }
+      let is_block = BLOCK_TAGS.contains(&tag.as_str());
+      if is_block && last_chunk.as_str() != "\n" && !parts.is_empty() {
+        parts.push("\n".to_string());
+        last_chunk = "\n".to_string();
+      }
+      if is_block {
+        stack.push((node.clone(), true));
+      }
+      for child in node.children().rev() {
+        stack.push((child, false));
+      }
+      continue;
+    }
+    for child in node.children().rev() {
+      stack.push((child, false));
+    }
   }
   parts.concat()
 }
@@ -389,6 +394,11 @@ fn extract_emails_from_mailto_href(href: &str, seen: &mut HashSet<String>, out: 
 /// candidate unmatchable (mirroring `EMAIL_RE`'s lookahead).
 fn email_span(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
   let len = bytes.len();
+  // An `@` not preceded by a local-part byte cannot start an email-shaped
+  // span; rejecting it here keeps pathological runs of `@` linear.
+  if at == 0 || !bytes.get(at - 1).is_some_and(|b| is_local_byte(*b)) {
+    return None;
+  }
   let mut start = at;
   while start > 0
     && bytes

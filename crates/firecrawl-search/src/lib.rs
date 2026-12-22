@@ -209,6 +209,10 @@ fn provider_outcome(response: Option<&SearchResponse>) -> SearchOutcome {
       .news
       .as_ref()
       .is_some_and(|items| !items.is_empty()),
+    response
+      .papers
+      .as_ref()
+      .is_some_and(|items| !items.is_empty()),
   ]
   .into_iter()
   .any(|group| group);

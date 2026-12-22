@@ -2460,20 +2460,22 @@ pub async fn parse_local_upload_controller(
     });
   }
 
-  // express.raw's 50mb limit, rendered like the original's 413 handler.
-  let body = axum::body::to_bytes(req.into_body(), PARSE_UPLOAD_MAX_BYTES as usize)
-    .await
-    .map_err(|_| ApiError::Plain {
-      status: StatusCode::PAYLOAD_TOO_LARGE,
-      message: "Request body is too large".to_string(),
-    })?;
-
+  // Verify the signed uploadRef before reading the body, so an unauthenticated
+  // caller cannot force a 50 MB allocation with a garbage ref.
   let upload_ref = query.upload_ref.unwrap_or_default();
   let payload = verify_upload_ref(&upload_ref).map_err(|message| ApiError::Coded {
     status: StatusCode::BAD_REQUEST,
     code: "BAD_REQUEST",
     message,
   })?;
+
+  if payload.team_id != TEAM_ID {
+    return Err(ApiError::Coded {
+      status: StatusCode::FORBIDDEN,
+      code: "FORBIDDEN",
+      message: "uploadRef does not belong to the authenticated team.".to_string(),
+    });
+  }
 
   if payload.driver != driver_name(&state.config) || payload.upload_id != upload_id {
     return Err(ApiError::Coded {
@@ -2482,6 +2484,14 @@ pub async fn parse_local_upload_controller(
       message: "uploadRef does not match this upload URL.".to_string(),
     });
   }
+
+  // express.raw's 50mb limit, rendered like the original's 413 handler.
+  let body = axum::body::to_bytes(req.into_body(), PARSE_UPLOAD_MAX_BYTES as usize)
+    .await
+    .map_err(|_| ApiError::Plain {
+      status: StatusCode::PAYLOAD_TOO_LARGE,
+      message: "Request body is too large".to_string(),
+    })?;
 
   if local {
     receive_local_upload(&payload.upload_id, &payload.team_id, &body)?;

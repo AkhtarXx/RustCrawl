@@ -6,13 +6,13 @@ The [38-commit review](UPSTREAM-REVIEW.md) explains the changes since the previo
 
 ## Claim supported by the inventory
 
-**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **222/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
+**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **205/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
 
 | `apps/api/src` disposition | Paths |
 | --- | ---: |
-| Rust reimplementation | 166 |
+| Rust reimplementation | 149 |
 | Replacement with a corresponding runtime role | 56 |
-| Partial implementation | 4 |
+| Partial implementation | 21 |
 | Identified gap | 0 |
 | **In-scope total** | **226** |
 
@@ -20,15 +20,15 @@ A replacement can change observable behavior. For example, BullMQ on Redis repla
 
 ## Remaining gaps
 
-[Implementation and verification plan for the remaining 4 partial files](REMAINING-GAPS.md)
+[Implementation and verification plan for the remaining 21 partial files](REMAINING-GAPS.md)
 
-The gap-closure pass revisited the 79 open files recorded at revision `fead3eb` (3 gaps and 76 partial files). Of those, 75 moved to `reimplemented` and 4 remain `partial`; the file ledger now records 222/226 in-scope files with a Rust implementation or replacement and no identified gap rows.
+The gap-closure pass revisited the 79 open files recorded at revision `fead3eb` (3 gaps and 76 partial files). Of those, 58 moved to `reimplemented` and 21 remain `partial`; the file ledger now records 205/226 in-scope files with a Rust implementation or replacement and no identified gap rows.
 
 | Earlier status | Current status | Paths | What changed |
 | --- | --- | ---: | --- |
 | Gap | Reimplemented | 3 | FoundationDB transactional admission/promotion, backend registration/worker runtime, and worker loop. |
-| Partial | Reimplemented | 72 | Scrape hooks/engines/transformers, structured extraction and images, PDF/browser/OCR, LLM extraction/metering, search, service registry, errors/validation/limits/DNS, uploads, metrics and NuQ/FDB operations. |
-| Partial | Partial | 4 | `controllers/v2/types.ts`, `lib/validation-error-handler.ts`, `engines/pdf/truncatedHandoff.ts`, `engines/playwright/index.ts`. See the [remaining work ledger](REMAINING-GAPS.md) for each residual difference. |
+| Partial | Reimplemented | 55 | Scrape hooks/engines/transformers, structured extraction and images, PDF/browser/OCR, LLM extraction/metering, search providers/routing, errors/validation/limits/DNS, uploads, metrics and NuQ/FDB operations. |
+| Partial | Partial | 21 | `controllers/v2/types.ts`, `lib/validation-error-handler.ts`, `engines/pdf/truncatedHandoff.ts`, `engines/playwright/index.ts`, `search/scrape.ts`, `lib/request-context.ts`/`service/request-context.ts`, and 14 `service/*` rows whose core-controller wiring is incomplete. See the [remaining work ledger](REMAINING-GAPS.md). |
 
 ### NuQ and FoundationDB
 
@@ -54,9 +54,9 @@ cargo test --locked -p firecrawl-queue --features nuq-wire
 
 | Recorded status | Entries |
 | --- | ---: |
-| Reimplemented | 169 |
+| Reimplemented | 152 |
 | Replaced | 90 |
-| Partial | 4 |
+| Partial | 21 |
 | Gap | 0 |
 | Rust retained | 12 |
 | Rust adapted | 3 |

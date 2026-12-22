@@ -471,10 +471,16 @@ struct HeartbeatGuard {
   task: JoinHandle<()>,
 }
 
+#[derive(Clone, Copy)]
+enum HeartbeatQueue {
+  Scrape,
+  CrawlFinished,
+}
+
 impl HeartbeatGuard {
-  fn spawn(runtime: Arc<FdbRuntime>, job_id: String, token: String) -> Self {
+  fn spawn(runtime: Arc<FdbRuntime>, job_id: String, token: String, queue: HeartbeatQueue) -> Self {
     let (stop, stop_rx) = watch::channel(false);
-    let task = tokio::spawn(run_heartbeat(runtime, job_id, token, stop_rx));
+    let task = tokio::spawn(run_heartbeat(runtime, job_id, token, queue, stop_rx));
     Self { stop, task }
   }
 
@@ -494,6 +500,7 @@ async fn run_heartbeat(
   runtime: Arc<FdbRuntime>,
   job_id: String,
   token: String,
+  queue: HeartbeatQueue,
   mut stop: watch::Receiver<bool>,
 ) {
   let interval = runtime.config.renew_interval;
@@ -508,7 +515,13 @@ async fn run_heartbeat(
         }
       }
       _ = ticker.tick() => {
-        match runtime.scrape.renew(&job_id, &token).await {
+        let renewed = match queue {
+          HeartbeatQueue::Scrape => runtime.scrape.renew(&job_id, &token).await,
+          HeartbeatQueue::CrawlFinished => {
+            runtime.crawl_finished.renew(&job_id, &token).await
+          }
+        };
+        match renewed {
           Ok(true) => {
             runtime.counters.lease_renewals.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(job_id = %job_id, "Renewed NuQ FDB lease");
@@ -622,8 +635,12 @@ impl FdbWorker {
         .fetch_add(1, Ordering::Relaxed);
       tracing::info!(job_id = %job.id, "Acquired NuQ FDB job");
 
-      let heartbeat =
-        HeartbeatGuard::spawn(Arc::clone(&self.runtime), job.id.clone(), token.clone());
+      let heartbeat = HeartbeatGuard::spawn(
+        Arc::clone(&self.runtime),
+        job.id.clone(),
+        token.clone(),
+        HeartbeatQueue::Scrape,
+      );
 
       let outcome: Result<Value, String> = loop {
         match handler(job.clone()).await {
@@ -663,6 +680,7 @@ impl FdbWorker {
             .await,
         ),
       };
+      let terminal_committed = matches!(finish_result, Ok(true));
       match finish_result {
         Ok(true) => {
           if success {
@@ -697,7 +715,7 @@ impl FdbWorker {
         }
       }
 
-      if let Some(observer) = &observer {
+      if terminal_committed && let Some(observer) = &observer {
         observer(&job, success).await;
       }
 
@@ -829,6 +847,7 @@ fn dispatch_fdb_payload(
       .and_then(Value::as_str)
       .unwrap_or("single_urls")
       .to_string();
+    let started = std::time::Instant::now();
     let result = match mode.as_str() {
       "kickoff" => crate::crawl_logic::process_kickoff_job(Arc::clone(&state), job_id, data).await,
       "kickoff_sitemap" => {
@@ -845,18 +864,29 @@ fn dispatch_fdb_payload(
       }
     };
     match result {
-      Ok(value) => Ok(value),
+      Ok(value) => {
+        firecrawl_telemetry::record_job_duration(&mode, "success", started.elapsed().as_secs_f64());
+        Ok(value)
+      }
       Err(bullmq::Error::Delayed) => {
         let until_ms = delay.until_ms.load(Ordering::Relaxed);
         if until_ms > 0 {
           Err(FdbDispatchError::Delayed { until_ms })
         } else {
+          firecrawl_telemetry::record_job_duration(
+            &mode,
+            "failed",
+            started.elapsed().as_secs_f64(),
+          );
           Err(FdbDispatchError::Failed(
             "job delayed without a timestamp".to_string(),
           ))
         }
       }
-      Err(error) => Err(FdbDispatchError::Failed(error.to_string())),
+      Err(error) => {
+        firecrawl_telemetry::record_job_duration(&mode, "failed", started.elapsed().as_secs_f64());
+        Err(FdbDispatchError::Failed(error.to_string()))
+      }
     }
   })
 }
@@ -965,7 +995,12 @@ async fn run_crawl_finished_loop(
       }
     };
     tracing::info!(job_id = %job.id, "Acquired NuQ FDB crawl_finished job");
-    let heartbeat = HeartbeatGuard::spawn(Arc::clone(&runtime), job.id.clone(), token.clone());
+    let heartbeat = HeartbeatGuard::spawn(
+      Arc::clone(&runtime),
+      job.id.clone(),
+      token.clone(),
+      HeartbeatQueue::CrawlFinished,
+    );
     let outcome = match crawl_id_from_finished_job(&job) {
       Some(crawl_id) => crate::crawl_logic::finish_crawl_by_id(&state, &crawl_id)
         .await

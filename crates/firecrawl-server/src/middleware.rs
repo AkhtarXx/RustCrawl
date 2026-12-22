@@ -209,6 +209,21 @@ fn body_error_code(body: &[u8]) -> Option<String> {
 /// middleware from buffering an unexpectedly huge body.
 const MAX_METRIC_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
+/// Bounded HTTP-method label for metrics: arbitrary extension methods must not
+/// create unbounded time series.
+fn http_method_label(method: &axum::http::Method) -> &'static str {
+  match method.as_str() {
+    "GET" => "GET",
+    "POST" => "POST",
+    "PUT" => "PUT",
+    "DELETE" => "DELETE",
+    "PATCH" => "PATCH",
+    "HEAD" => "HEAD",
+    "OPTIONS" => "OPTIONS",
+    _ => "other",
+  }
+}
+
 /// Request timing middleware, ported from
 /// `requestTimingMiddleware("v2")` in `routes/shared.ts`. Records the
 /// `http_request_duration_seconds` histogram for every response and, for
@@ -246,7 +261,7 @@ pub async fn request_timing(req: Request, next: Next) -> Response {
   }
   firecrawl_telemetry::record_http_request(
     "v2",
-    method.as_str(),
+    http_method_label(&method),
     &route,
     status,
     start.elapsed().as_secs_f64(),

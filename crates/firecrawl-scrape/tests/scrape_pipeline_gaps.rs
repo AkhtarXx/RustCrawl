@@ -1974,13 +1974,10 @@ async fn model_timeout_before_after_primary_and_engine_deadline() {
   assert!(document.json.is_none());
   assert!(document.html.is_none());
   assert!(document.raw_html.is_none());
+  assert_eq!(document.metadata.partial, Some(true));
   assert_eq!(
-    document.metadata.custom.get("partial"),
-    Some(&serde_json::json!(true))
-  );
-  assert_eq!(
-    document.metadata.custom.get("timedOutFormats"),
-    Some(&serde_json::json!(["json"]))
+    document.metadata.timed_out_formats,
+    Some(vec!["json".to_string()])
   );
   assert!(
     document
@@ -2014,8 +2011,8 @@ async fn model_timeout_before_after_primary_and_engine_deadline() {
       .is_some_and(|markdown| markdown.contains("Primary content"))
   );
   assert_eq!(
-    document.metadata.custom.get("timedOutFormats"),
-    Some(&serde_json::json!(["json"]))
+    document.metadata.timed_out_formats,
+    Some(vec!["json".to_string()])
   );
   engine_delay_ms.store(0, Ordering::SeqCst);
 

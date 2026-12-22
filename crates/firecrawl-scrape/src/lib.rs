@@ -873,7 +873,7 @@ fn finish_with_winner<'a>(
       }
     }
     if let Some(etag) = winner.result.etag {
-      metadata.custom.insert("etag".into(), etag.into());
+      metadata.etag = Some(etag);
     }
     if let Some(pdf) = winner.result.pdf_metadata.as_ref() {
       metadata.num_pages = pdf.num_pages.map(|p| p.max(0) as u32);

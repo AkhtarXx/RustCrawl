@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{MethodFilter, MethodRouter, get};
@@ -67,12 +67,91 @@ pub fn build_router_with_service(state: AppState, service: &Service) -> Router {
   let shadow = service.routes().shadow_set();
   let state = Arc::new(state);
   let core = core_router(state.clone(), &shadow);
+  let contributed = Arc::new(
+    service
+      .routes()
+      .by_path()
+      .into_values()
+      .flatten()
+      .map(|(_, definition)| (definition.method, definition.path))
+      .collect::<Vec<_>>(),
+  );
   let app = crate::service::http::install_service_http(core, Arc::new(service.clone()));
+  let app = app.layer(from_fn_with_state(
+    (state.clone(), contributed),
+    contributed_route_auth_mw,
+  ));
   app
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
     .layer(from_fn(cors))
     .with_state(state)
+}
+
+/// Enforces the core API/admin auth layer on contributed routes that live
+/// under `/v2` or `/admin`, even when they shadow a core route. The service
+/// auth module still runs afterwards for `RouteAuth::Protected` routes.
+async fn contributed_route_auth_mw(
+  State((state, routes)): State<(Arc<AppState>, Arc<Vec<(RouteMethod, String)>>)>,
+  req: Request,
+  next: Next,
+) -> Response {
+  let path = req.uri().path().to_string();
+  let method = req.method();
+  let is_contributed = routes.iter().any(|(route_method, pattern)| {
+    method_matches(*route_method, method) && path_matches(pattern, &path)
+  });
+  if is_contributed {
+    if path == "/admin" || path.starts_with("/admin/") {
+      let provided = crate::middleware::bearer_token(req.headers());
+      let matched =
+        crate::middleware::secrets_match(provided, state.config.bull_auth_key.as_deref())
+          || crate::middleware::secrets_match(
+            provided,
+            state.config.bull_auth_key_previous.as_deref(),
+          );
+      if !matched {
+        return crate::middleware::ApiError::Plain {
+          status: StatusCode::UNAUTHORIZED,
+          message: "Unauthorized".to_string(),
+        }
+        .into_response();
+      }
+    } else if path.starts_with("/v2/")
+      && !(method == Method::PUT && path.starts_with("/v2/parse/upload/"))
+      && let Err(error) = crate::middleware::check_auth(&state.config, req.headers())
+    {
+      return error.into_response();
+    }
+  }
+  next.run(req).await
+}
+
+fn method_matches(route_method: RouteMethod, method: &Method) -> bool {
+  route_method == RouteMethod::Any
+    || matches!(
+      (route_method, method.as_str()),
+      (RouteMethod::Get, "GET")
+        | (RouteMethod::Post, "POST")
+        | (RouteMethod::Put, "PUT")
+        | (RouteMethod::Delete, "DELETE")
+        | (RouteMethod::Patch, "PATCH")
+        | (RouteMethod::Head, "HEAD")
+        | (RouteMethod::Options, "OPTIONS")
+    )
+}
+
+fn path_matches(pattern: &str, actual: &str) -> bool {
+  let pattern_segments: Vec<&str> = pattern.trim_matches('/').split('/').collect();
+  let actual_segments: Vec<&str> = actual.trim_matches('/').split('/').collect();
+  pattern_segments.len() == actual_segments.len()
+    && pattern_segments
+      .iter()
+      .zip(actual_segments.iter())
+      .all(|(pattern, actual)| {
+        (pattern.starts_with('{') && pattern.ends_with('}') && !actual.is_empty())
+          || pattern == actual
+      })
 }
 
 fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
@@ -405,7 +484,7 @@ fn admin_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState
     return Router::new();
   }
   let keyed = Router::new();
-  let keyed = add_route(keyed, "/admin/ops/redis-health", |m| {
+  let keyed = add_route(keyed, "/ops/redis-health", |m| {
     if shadow.contains("/admin/ops/redis-health", RouteMethod::Get) {
       (m, false)
     } else {
@@ -415,14 +494,14 @@ fn admin_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState
       )
     }
   });
-  let keyed = add_route(keyed, "/admin/ops/concurrency-queue-backfill", |m| {
+  let keyed = add_route(keyed, "/ops/concurrency-queue-backfill", |m| {
     if shadow.contains("/admin/ops/concurrency-queue-backfill", RouteMethod::Post) {
       (m, false)
     } else {
       (m.on(MethodFilter::POST, c::admin_backfill_controller), true)
     }
   });
-  let keyed = add_route(keyed, "/admin/ops/metrics", |m| {
+  let keyed = add_route(keyed, "/ops/metrics", |m| {
     if shadow.contains("/admin/ops/metrics", RouteMethod::Get) {
       (m, false)
     } else {
@@ -432,14 +511,14 @@ fn admin_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState
   // `/ops/nuq-metrics` keeps the Redis queue metrics; `/ops/nuq-fdb-metrics`
   // returns the FDB NuQ gauges when the FDB backend is selected and falls
   // back to the same Redis metrics otherwise.
-  let keyed = add_route(keyed, "/admin/ops/nuq-metrics", |m| {
+  let keyed = add_route(keyed, "/ops/nuq-metrics", |m| {
     if shadow.contains("/admin/ops/nuq-metrics", RouteMethod::Get) {
       (m, false)
     } else {
       (m.on(MethodFilter::GET, c::admin_metrics_controller), true)
     }
   });
-  let keyed = add_route(keyed, "/admin/ops/nuq-fdb-metrics", |m| {
+  let keyed = add_route(keyed, "/ops/nuq-fdb-metrics", |m| {
     if shadow.contains("/admin/ops/nuq-fdb-metrics", RouteMethod::Get) {
       (m, false)
     } else {
@@ -449,14 +528,14 @@ fn admin_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState
       )
     }
   });
-  let keyed = add_route(keyed, "/admin/ops/queues", |m| {
+  let keyed = add_route(keyed, "/ops/queues", |m| {
     if shadow.contains("/admin/ops/queues", RouteMethod::Get) {
       (m, false)
     } else {
       (m.on(MethodFilter::GET, c::admin_queues_controller), true)
     }
   });
-  let keyed = add_route(keyed, "/admin/ops/queue-status", |m| {
+  let keyed = add_route(keyed, "/ops/queue-status", |m| {
     if shadow.contains("/admin/ops/queue-status", RouteMethod::Get) {
       (m, false)
     } else {

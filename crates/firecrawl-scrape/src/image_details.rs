@@ -365,29 +365,54 @@ pub(crate) async fn enrich_images(options: EnrichImagesOptions<'_>) -> EnrichIma
       let Some(fetched) = fetched else {
         continue;
       };
+      if let Some(deadline) = options.deadline
+        && Instant::now() >= deadline
+      {
+        break;
+      }
       let Some(item) = analyzed.get_mut(idx) else {
         continue;
       };
-      item.content_type = Some(fetched.content_type.clone());
-      item.byte_length = Some(fetched.byte_length);
-      if let Some(dims) = extract_image_dimensions(&fetched.bytes, Some(&fetched.content_type)) {
+      let analyze_fingerprint = wants_visual_dedupe || wants_classification;
+      let retain_buffer = buffer_for_visual_classifier;
+      let analysis = tokio::task::spawn_blocking(move || {
+        let dims = extract_image_dimensions(&fetched.bytes, Some(&fetched.content_type));
+        let fingerprint = (analyze_fingerprint && !fetched.is_partial)
+          .then(|| compute_visual_fingerprint(&fetched.bytes, Some(&fetched.content_type)));
+        let retain_buffer_for_classifier = retain_buffer
+          && is_visual_classifier_format(&fetched.content_type)
+          && fetched.bytes.len() <= MAX_CLASSIFIER_BUFFER_BYTES;
+        let buffer = if (can_host_files || retain_buffer_for_classifier) && !fetched.is_partial {
+          Some(FetchedImageFileBuffer {
+            bytes: fetched.bytes,
+            content_type: fetched.content_type.clone(),
+          })
+        } else {
+          None
+        };
+        (
+          dims,
+          fingerprint,
+          buffer,
+          fetched.content_type,
+          fetched.byte_length,
+        )
+      })
+      .await;
+      let Ok((dims, fingerprint, buffer, content_type, byte_length)) = analysis else {
+        continue;
+      };
+      item.content_type = Some(content_type);
+      item.byte_length = Some(byte_length);
+      if let Some(dims) = dims {
         item.width = Some(dims.width);
         item.height = Some(dims.height);
       }
-      if (wants_visual_dedupe || wants_classification) && !fetched.is_partial {
-        item.fingerprint = Some(compute_visual_fingerprint(
-          &fetched.bytes,
-          Some(&fetched.content_type),
-        ));
+      if let Some(fingerprint) = fingerprint {
+        item.fingerprint = Some(fingerprint);
       }
-      let retain_buffer_for_classifier = buffer_for_visual_classifier
-        && is_visual_classifier_format(&fetched.content_type)
-        && fetched.bytes.len() <= MAX_CLASSIFIER_BUFFER_BYTES;
-      if (can_host_files || retain_buffer_for_classifier) && !fetched.is_partial {
-        item.fetched_buffer = Some(FetchedImageFileBuffer {
-          bytes: fetched.bytes,
-          content_type: fetched.content_type,
-        });
+      if let Some(buffer) = buffer {
+        item.fetched_buffer = Some(buffer);
       }
     }
   }
@@ -549,12 +574,13 @@ pub(crate) async fn enrich(meta: &ScrapeMeta, config: &Config, document: &mut Do
   let deadline = meta.started.checked_add(Duration::from_millis(
     meta.options.timeout.unwrap_or(300_000),
   ));
+  let lockdown_only = meta.internal.lockdown || meta.internal.agent_index_only;
   let result = enrich_images(EnrichImagesOptions {
     html: &html,
     base_url: &base_url,
     format: opts,
-    zero_data_retention: false,
-    allow_network_fetch: true,
+    zero_data_retention: lockdown_only,
+    allow_network_fetch: !lockdown_only,
     enable_file_buffering: false,
     skip_tls_verification: meta.options.skip_tls_verification,
     config,

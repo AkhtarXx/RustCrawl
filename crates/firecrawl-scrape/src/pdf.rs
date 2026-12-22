@@ -46,6 +46,7 @@ const FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const PDF_MAGIC: &[u8] = b"%PDF";
 static NATIVE_PDF_SLOTS: Semaphore = Semaphore::const_new(4);
+static FALLBACK_PDF_SLOTS: Semaphore = Semaphore::const_new(2);
 
 /// A temp file survives only as long as its extraction request, including
 /// cancellation or a failed fallback.
@@ -658,9 +659,16 @@ async fn fallback_extract(
 ) -> Result<FallbackPdf, String> {
   let budget = fallback_budget(timeout_ms);
   let lopdf_path = path.to_string();
+  let fallback_permit = FALLBACK_PDF_SLOTS
+    .acquire()
+    .await
+    .map_err(|error| format!("lopdf fallback unavailable: {error}"))?;
   let lopdf_result = match tokio::time::timeout(
     budget,
-    tokio::task::spawn_blocking(move || lopdf_fallback(&lopdf_path, max_pages)),
+    tokio::task::spawn_blocking(move || {
+      let _permit = fallback_permit;
+      lopdf_fallback(&lopdf_path, max_pages)
+    }),
   )
   .await
   {

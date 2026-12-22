@@ -425,14 +425,9 @@ async fn secondary_steps(
     }
   }
   if !timed_out.is_empty() {
-    document
-      .metadata
-      .custom
-      .insert("partial".into(), true.into());
-    document
-      .metadata
-      .custom
-      .insert("timedOutFormats".into(), serde_json::json!(timed_out));
+    document.metadata.partial = Some(true);
+    document.metadata.timed_out_formats =
+      Some(timed_out.iter().map(|kind| (*kind).to_string()).collect());
     merge_warning(
       document,
       &format!(
@@ -1136,7 +1131,7 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
         let plain = opts.detailed != Some(true)
           && opts.enrich.is_empty()
           && opts.dedupe != Some(firecrawl_types::options::Dedupe::Visual);
-        !plain && opts.detailed != Some(false)
+        !plain && (opts.detailed != Some(false) || !opts.enrich.is_empty())
       }
       _ => false,
     };
@@ -1239,17 +1234,14 @@ mod tests {
       if opt_in && request_primary && have_primary {
         assert!(result.is_ok());
         assert_eq!(doc.markdown.as_deref(), Some("kept"));
+        assert_eq!(doc.metadata.partial, Some(true));
         assert_eq!(
-          doc.metadata.custom.get("partial"),
-          Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-          doc.metadata.custom.get("timedOutFormats"),
-          Some(&serde_json::json!(["summary"]))
+          doc.metadata.timed_out_formats,
+          Some(vec!["summary".to_string()])
         );
       } else {
         assert!(matches!(result, Err(ScrapeFailure::Timeout { .. })));
-        assert!(!doc.metadata.custom.contains_key("partial"));
+        assert!(doc.metadata.partial.is_none());
       }
     }
   }
