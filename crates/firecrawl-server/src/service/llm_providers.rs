@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::request_context::{RequestContext, context_us_only};
+use crate::service::Service;
 
 /// The default OpenAI-compatible base URL.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -330,6 +331,63 @@ pub fn get_model(
   get_model_with_config(providers, &Config::from_env(), name, provider, options)
 }
 
+/// Builds the `firecrawl-llm` task-local model resolver backed by `registry`
+/// and [`get_model_with_config`]. The resolver selects the extraction
+/// provider (`extraction_provider`: OpenAI-compatible first, then Ollama),
+/// matching upstream `getModel(modelName, extractionProvider(service.llmProviders))`
+/// for the scrape extraction, summary and injection-guard paths, and passes
+/// the active request context so US-only/vendor policy checks run inside the
+/// provider.
+pub fn model_resolver(registry: LlmProviderRegistry) -> firecrawl_llm::LlmModelResolver {
+  std::sync::Arc::new(move |config, requested| {
+    let options = crate::request_context::current()
+      .map(|ctx| LlmModelOptions::default().with_ctx(ctx))
+      .unwrap_or_default();
+    let provider = extraction_provider(&registry);
+    let model = get_model_with_config(&registry, config, requested, provider, &options)
+      .map_err(|error| firecrawl_llm::LlmError::Provider(error.to_string()))?;
+    Ok(firecrawl_llm::ResolvedLlmEndpoint {
+      provider: model.provider,
+      model_id: model.model_id,
+      base_url: model
+        .base_url
+        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string()),
+      api_key: model.api_key,
+      headers: model.headers.into_iter().collect(),
+    })
+  })
+}
+
+/// Runs `future` with `service`'s LLM provider registry installed as the
+/// task-local resolver for the core scrape LLM extraction path. `None` leaves
+/// `LlmClient` on its config selection.
+pub async fn scope_llm<F, T>(service: Option<&Service>, future: F) -> T
+where
+  F: std::future::Future<Output = T>,
+{
+  match service {
+    Some(service) => {
+      let resolver = model_resolver(service.llm_providers.clone());
+      firecrawl_llm::scope_model_resolver(resolver, future).await
+    }
+    None => future.await,
+  }
+}
+
+/// [`scope_llm`] using the process-installed service, for core controllers.
+pub async fn scope_installed_llm<F, T>(future: F) -> T
+where
+  F: std::future::Future<Output = T>,
+{
+  match crate::service::installed_service() {
+    Some(service) => {
+      let resolver = model_resolver(service.llm_providers.clone());
+      firecrawl_llm::scope_model_resolver(resolver, future).await
+    }
+    None => future.await,
+  }
+}
+
 fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
   value
     .map(str::trim)
@@ -412,6 +470,7 @@ pub fn core_llm_providers() -> Vec<LlmProvider> {
 mod tests {
   use super::*;
   use crate::request_context::{DataPolicy, Region};
+  use crate::service::{CoreParts, Extension, ServiceConfig, create_service};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
   fn base_config() -> Config {
@@ -690,6 +749,401 @@ mod tests {
         vec!["vertex", "ollama", "vertex"]
       );
     }
+  }
+
+  fn endpoint_provider(
+    name: &'static str,
+    enabled: Arc<AtomicBool>,
+    endpoint: impl Into<String>,
+    model_prefix: &'static str,
+    headers: BTreeMap<String, String>,
+  ) -> LlmProvider {
+    let endpoint = endpoint.into();
+    LlmProvider::new(
+      name,
+      move || enabled.load(Ordering::SeqCst),
+      move |id, _options| {
+        Ok(LlmModel {
+          provider: name.to_string(),
+          model_id: format!("{model_prefix}:{id}"),
+          base_url: Some(endpoint.clone()),
+          api_key: Some("custom-key".into()),
+          headers: headers.clone(),
+        })
+      },
+    )
+  }
+
+  #[test]
+  fn model_resolver_selects_custom_provider_and_falls_back_to_ollama() {
+    let on = Arc::new(AtomicBool::new(true));
+    let off = Arc::new(AtomicBool::new(false));
+    let config = base_config();
+    let headers = BTreeMap::from([("x-acme".to_string(), "1".to_string())]);
+
+    // Custom provider replacing the built-in OpenAI provider is selected by
+    // extraction_provider and mapped into the LLM client endpoint.
+    let registry = LlmProviderRegistry::build(vec![LlmProviderSource {
+      owner: "mine".into(),
+      llm_providers: vec![endpoint_provider(
+        "openai",
+        Arc::clone(&on),
+        "https://acme.test/v1",
+        "acme",
+        headers.clone(),
+      )],
+    }])
+    .ok();
+    let Some(registry) = registry else {
+      return;
+    };
+    let resolver = model_resolver(registry);
+    let resolved = resolver(&config, "gpt-4o-mini").ok();
+    assert_eq!(
+      resolved,
+      Some(firecrawl_llm::ResolvedLlmEndpoint {
+        provider: "openai".into(),
+        model_id: "acme:gpt-4o-mini".into(),
+        base_url: "https://acme.test/v1".into(),
+        api_key: Some("custom-key".into()),
+        headers: headers.clone(),
+      })
+    );
+
+    // Unavailable OpenAI falls back to an enabled Ollama provider.
+    let fallback = LlmProviderRegistry::build(vec![LlmProviderSource {
+      owner: "mine".into(),
+      llm_providers: vec![
+        endpoint_provider(
+          "openai",
+          Arc::clone(&off),
+          "https://acme.test/v1",
+          "acme",
+          headers.clone(),
+        ),
+        endpoint_provider(
+          "ollama",
+          Arc::clone(&on),
+          "http://ollama.test",
+          "ollama-custom",
+          BTreeMap::new(),
+        ),
+      ],
+    }])
+    .ok();
+    let Some(fallback) = fallback else {
+      return;
+    };
+    let resolver = model_resolver(fallback);
+    let resolved = resolver(&config, "gpt-4o-mini").ok();
+    assert_eq!(
+      resolved.map(|model| (model.provider, model.model_id, model.base_url)),
+      Some((
+        "ollama".to_string(),
+        "ollama-custom:gpt-4o-mini".to_string(),
+        "http://ollama.test".to_string()
+      ))
+    );
+
+    // All extraction providers disabled: the resolver reports the upstream
+    // getModel refusal text through LlmError::Provider.
+    let disabled = LlmProviderRegistry::build(vec![LlmProviderSource {
+      owner: "mine".into(),
+      llm_providers: vec![endpoint_provider(
+        "openai",
+        Arc::clone(&off),
+        "https://acme.test/v1",
+        "acme",
+        headers,
+      )],
+    }])
+    .ok();
+    let Some(disabled) = disabled else {
+      return;
+    };
+    let resolver = model_resolver(disabled);
+    let error = resolver(&config, "gpt-4o-mini")
+      .err()
+      .map(|error| error.to_string())
+      .unwrap_or_default();
+    assert_eq!(error, "LLM provider \"openai\" is not configured.");
+  }
+
+  struct LlmFixtureRequest {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+  }
+
+  struct LlmFixture {
+    base_url: String,
+    requests: Arc<std::sync::Mutex<Vec<LlmFixtureRequest>>>,
+    handle: tokio::task::JoinHandle<()>,
+  }
+
+  impl Drop for LlmFixture {
+    fn drop(&mut self) {
+      self.handle.abort();
+    }
+  }
+
+  impl LlmFixture {
+    async fn start() -> Self {
+      use tokio::io::{AsyncReadExt, AsyncWriteExt};
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind llm fixture");
+      let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+      let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+      let seen = Arc::clone(&requests);
+      let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+          let seen = Arc::clone(&seen);
+          tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+              let read = stream.read(&mut chunk).await.unwrap_or(0);
+              if read == 0 {
+                return;
+              }
+              buffer.extend_from_slice(&chunk[..read]);
+              if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break position;
+              }
+            };
+            let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+            let mut lines = head.lines();
+            let path = lines
+              .next()
+              .unwrap_or_default()
+              .split_whitespace()
+              .nth(1)
+              .unwrap_or_default()
+              .to_string();
+            let mut headers = BTreeMap::new();
+            for line in lines {
+              if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+              }
+            }
+            let length: usize = headers
+              .get("content-length")
+              .and_then(|value| value.parse().ok())
+              .unwrap_or(0);
+            let body_start = header_end + 4;
+            while buffer.len() < body_start + length {
+              let read = stream.read(&mut chunk).await.unwrap_or(0);
+              if read == 0 {
+                break;
+              }
+              buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body_bytes = buffer
+              .get(body_start..body_start + length)
+              .unwrap_or_default();
+            let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+            seen
+              .lock()
+              .unwrap_or_else(|error| error.into_inner())
+              .push(LlmFixtureRequest {
+                path,
+                headers,
+                body,
+              });
+            let content = r#"{"answer":42}"#;
+            let completion = serde_json::json!({
+              "id": "chatcmpl-fixture",
+              "object": "chat.completion",
+              "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+              }],
+              "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+            })
+            .to_string();
+            let reply = format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{completion}",
+              completion.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+          });
+        }
+      });
+      Self {
+        base_url,
+        requests,
+        handle,
+      }
+    }
+
+    fn requests(&self) -> Vec<LlmFixtureRequest> {
+      self
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|request| LlmFixtureRequest {
+          path: request.path.clone(),
+          headers: request.headers.clone(),
+          body: request.body.clone(),
+        })
+        .collect()
+    }
+  }
+
+  async fn scrape_json_with_service(
+    service: &Service,
+    config: &Config,
+  ) -> Result<serde_json::Value, firecrawl_types::ScrapeFailure> {
+    let options: firecrawl_types::ScrapeOptions = serde_json::from_value(serde_json::json!({
+      "formats": [
+        "markdown",
+        {"type": "json", "schema": {
+          "type": "object",
+          "properties": {"answer": {"type": "number"}},
+          "required": ["answer"]
+        }}
+      ]
+    }))
+    .expect("scrape options");
+    let internal = firecrawl_scrape::internal::InternalOptions {
+      team_id: "bypass".to_string(),
+      is_parse: true,
+      uploaded_file: Some(firecrawl_scrape::internal::UploadedFile {
+        filename: "page.html".to_string(),
+        content_type: Some("text/markdown".to_string()),
+        kind: firecrawl_scrape::internal::UploadedFileKind::Html,
+        data: b"# Title\n\nThe answer is 42.".to_vec(),
+      }),
+      ..Default::default()
+    };
+    let document = scope_llm(
+      Some(service),
+      firecrawl_scrape::scrape(
+        "job-llm-bridge".to_string(),
+        "https://parse.firecrawl.dev/uploads/page.html".to_string(),
+        options,
+        internal,
+        config,
+      ),
+    )
+    .await?;
+    Ok(document.json.unwrap_or(Value::Null))
+  }
+
+  #[tokio::test]
+  async fn core_scrape_llm_extraction_uses_custom_service_provider_and_fallback() {
+    let fixture = LlmFixture::start().await;
+    let mut config = base_config();
+    config.model_name = None;
+
+    // 1. Custom provider replacing openai: extraction goes to its endpoint,
+    // model id and custom header.
+    let on = Arc::new(AtomicBool::new(true));
+    let off = Arc::new(AtomicBool::new(false));
+    let headers = BTreeMap::from([("x-acme".to_string(), "1".to_string())]);
+    let custom = create_service(
+      ServiceConfig::new().extension(Extension::new("custom").llm_provider(endpoint_provider(
+        "openai",
+        Arc::clone(&on),
+        format!("{}/v1", fixture.base_url),
+        "acme",
+        headers,
+      ))),
+      CoreParts::new(Extension::new("core")),
+    )
+    .ok();
+    let Some(custom) = custom else {
+      return;
+    };
+    let value = scrape_json_with_service(&custom, &config)
+      .await
+      .expect("custom provider extraction");
+    assert_eq!(value, serde_json::json!({"answer": 42}));
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(
+      requests[0].body["model"],
+      serde_json::json!("acme:gpt-4o-mini")
+    );
+    assert_eq!(
+      requests[0].headers.get("x-acme").map(String::as_str),
+      Some("1")
+    );
+    assert_eq!(
+      requests[0].headers.get("authorization").map(String::as_str),
+      Some("Bearer custom-key")
+    );
+
+    // 2. Unavailable openai falls back to the enabled ollama provider, whose
+    // endpoint gets the /v1 suffix and the custom model id.
+    let fallback = create_service(
+      ServiceConfig::new().extension(
+        Extension::new("custom")
+          .llm_provider(endpoint_provider(
+            "openai",
+            Arc::clone(&off),
+            format!("{}/v1", fixture.base_url),
+            "acme",
+            BTreeMap::new(),
+          ))
+          .llm_provider(endpoint_provider(
+            "ollama",
+            Arc::clone(&on),
+            fixture.base_url.clone(),
+            "ollama-custom",
+            BTreeMap::new(),
+          )),
+      ),
+      CoreParts::new(Extension::new("core")),
+    )
+    .ok();
+    let Some(fallback) = fallback else {
+      return;
+    };
+    let value = scrape_json_with_service(&fallback, &config)
+      .await
+      .expect("fallback provider extraction");
+    assert_eq!(value, serde_json::json!({"answer": 42}));
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/v1/chat/completions");
+    assert_eq!(
+      requests[1].body["model"],
+      serde_json::json!("ollama-custom:gpt-4o-mini")
+    );
+
+    // 3. Admission accepts the custom provider without config credentials and
+    // rejects a disabled registry.
+    let options: firecrawl_types::ScrapeOptions = serde_json::from_value(serde_json::json!({
+      "formats": [{"type": "json", "prompt": "Extract the answer"}]
+    }))
+    .expect("options");
+    assert!(crate::controllers::check_model_with_service(&options, &config, Some(&custom)).is_ok());
+    assert!(
+      crate::controllers::check_model_with_service(&options, &config, Some(&fallback)).is_ok()
+    );
+    let disabled = create_service(
+      ServiceConfig::new().extension(Extension::new("custom").llm_provider(endpoint_provider(
+        "openai",
+        Arc::clone(&off),
+        format!("{}/v1", fixture.base_url),
+        "acme",
+        BTreeMap::new(),
+      ))),
+      CoreParts::new(Extension::new("core")),
+    )
+    .ok();
+    if let Some(disabled) = disabled {
+      assert!(
+        crate::controllers::check_model_with_service(&options, &config, Some(&disabled)).is_err()
+      );
+    }
+    // Without a service the existing config-only admission remains.
+    assert!(crate::controllers::check_model_with_service(&options, &config, None).is_err());
   }
 
   #[test]

@@ -683,7 +683,8 @@ pub async fn answer_question_with_options(
   page_url: &str,
   mut options: QueryExecutionOptions<'_>,
 ) -> Result<Option<String>, ScrapeFailure> {
-  let mut client = LlmClient::new(config).map_err(crate::client::llm_error_to_failure)?;
+  let mut client = LlmClient::for_model(config, DEFAULT_EXTRACT_MODEL)
+    .map_err(crate::client::llm_error_to_failure)?;
   if let Some(delays) = &options.retry_delays {
     client = client.with_retry_delays(delays.clone());
   }

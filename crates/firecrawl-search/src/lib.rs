@@ -18,8 +18,10 @@
 //! `scrapeOptions` is absent. Billing, enterprise modes, US-only routing and
 //! extension-service hooks are also out of scope for the self-hosted path.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use firecrawl_telemetry::{SearchOutcome, record_search_provider_call};
@@ -63,30 +65,82 @@ pub async fn search(
   config: &Config,
   request: &SearchRequest,
 ) -> Result<SearchResponse, ScrapeFailure> {
+  let Some(request) = planned_search_request(request).await else {
+    return Ok(SearchResponse::default());
+  };
+  Ok(
+    execute_search(&request, |query| {
+      provider_dispatch(config, query, &request.sources, None)
+    })
+    .await,
+  )
+}
+
+/// Like [`search`], but consults `source_dispatch` for each requested source
+/// before the built-in provider dispatch. Returning `Some(response)` serves
+/// that source; returning `None` falls back to the built-in providers
+/// (SearXNG, DuckDuckGo and `firecrawl_search::providers` contributions).
+///
+/// The embedding service uses this to route `/v2/search` through its installed
+/// `SearchProviderRegistry` while keeping the built-in dispatch as fallback.
+pub async fn search_with_source_dispatch<F, Fut>(
+  config: &Config,
+  request: &SearchRequest,
+  source_dispatch: F,
+) -> Result<SearchResponse, ScrapeFailure>
+where
+  F: Fn(SearchKind, SearchQuery) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = Option<SearchResponse>> + Send + 'static,
+{
+  let Some(request) = planned_search_request(request).await else {
+    return Ok(SearchResponse::default());
+  };
+  let dispatcher_closure = move |kind: SearchKind, query: SearchQuery| -> SourceDispatchFuture {
+    Box::pin(source_dispatch(kind, query))
+  };
+  let dispatcher: &SourceDispatcher = &dispatcher_closure;
+  Ok(
+    execute_search(&request, |query| {
+      provider_dispatch(config, query, &request.sources, Some(dispatcher))
+    })
+    .await,
+  )
+}
+
+/// Applies the search plan hook and the request timeout budget exactly as the
+/// public search entry points do.
+async fn planned_search_request(request: &SearchRequest) -> Option<Cow<'_, SearchRequest>> {
   let started = Instant::now();
   let budget = Duration::from_millis(request.timeout);
   let Ok(planned) = tokio::time::timeout(budget, plan::current(request)).await else {
-    return Ok(SearchResponse::default());
+    return None;
   };
   let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
   let remaining = request.timeout.saturating_sub(elapsed_ms);
   if remaining == 0 {
-    return Ok(SearchResponse::default());
+    return None;
   }
   let mut planned = planned;
   let request = if planned.is_some() || elapsed_ms > 0 {
-    let next = planned.get_or_insert_with(|| request.clone());
+    let mut next = planned.take().unwrap_or_else(|| request.clone());
     next.timeout = remaining;
-    next
+    Cow::Owned(next)
   } else {
-    request
+    Cow::Borrowed(request)
   };
-  Ok(
-    execute_search(request, |query| {
-      provider_dispatch(config, query, &request.sources)
-    })
-    .await,
-  )
+  Some(request)
+}
+
+/// Applies the contributed-provider result filtering (`filterWebByDomains`,
+/// local date bounds and the empty-result fallthrough) to a response returned
+/// by an external provider dispatcher. `None` means the response produced no
+/// eligible results for `kind` and dispatch should keep falling through.
+pub fn filter_contributed_response(
+  response: SearchResponse,
+  query: &SearchQuery,
+  kind: SearchKind,
+) -> Option<SearchResponse> {
+  contributed_result(response, query, kind)
 }
 
 /// The query handed to the search dispatch, porting the fields of
@@ -111,6 +165,25 @@ pub struct SearchQuery {
   pub page: Option<u32>,
 }
 
+type SourceDispatchFuture = Pin<Box<dyn Future<Output = Option<SearchResponse>> + Send>>;
+type SourceDispatcher = dyn Fn(SearchKind, SearchQuery) -> SourceDispatchFuture + Send + Sync;
+
+/// Dispatches one source through the external dispatcher when it answers,
+/// otherwise through the built-in provider dispatch.
+async fn dispatch_source_with(
+  config: &Config,
+  query: &SearchQuery,
+  kind: SearchKind,
+  source_dispatch: Option<&SourceDispatcher>,
+) -> SearchResponse {
+  if let Some(dispatch) = source_dispatch
+    && let Some(response) = dispatch(kind, query.clone()).await
+  {
+    return response;
+  }
+  dispatch_source(config, query, kind).await
+}
+
 /// The provider dispatch, ported from `search/v2/index.ts` with the two
 /// built-in providers of `search/providers.ts` in `coreSearchProviderSpecs`
 /// order: searxng (priority 50, enabled iff `SEARXNG_ENDPOINT`) before
@@ -122,6 +195,7 @@ async fn provider_dispatch(
   config: &Config,
   query: SearchQuery,
   sources: &[SearchSource],
+  source_dispatch: Option<&SourceDispatcher>,
 ) -> SearchResponse {
   let web = async {
     if !sources
@@ -130,7 +204,9 @@ async fn provider_dispatch(
     {
       return None;
     }
-    dispatch_source(config, &query, SearchKind::Web).await.web
+    dispatch_source_with(config, &query, SearchKind::Web, source_dispatch)
+      .await
+      .web
   };
   let images = async {
     if !sources
@@ -140,7 +216,7 @@ async fn provider_dispatch(
       return None;
     }
     Some(
-      dispatch_source(config, &query, SearchKind::Images)
+      dispatch_source_with(config, &query, SearchKind::Images, source_dispatch)
         .await
         .images
         .unwrap_or_default(),
@@ -154,7 +230,7 @@ async fn provider_dispatch(
       return None;
     }
     Some(
-      dispatch_source(config, &query, SearchKind::News)
+      dispatch_source_with(config, &query, SearchKind::News, source_dispatch)
         .await
         .news
         .unwrap_or_default(),
@@ -168,7 +244,7 @@ async fn provider_dispatch(
       return None;
     }
     Some(
-      dispatch_source(config, &query, SearchKind::Papers)
+      dispatch_source_with(config, &query, SearchKind::Papers, source_dispatch)
         .await
         .papers
         .unwrap_or_default(),
