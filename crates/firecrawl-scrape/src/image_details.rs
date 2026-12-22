@@ -4,7 +4,7 @@
 //! policy (`enrich: ["file"]`).
 use crate::meta::ScrapeMeta;
 use firecrawl_types::{
-  Config, Document, ScrapeOptions,
+  Config, Document,
   net::GuardedClient,
   options::{Dedupe, Enrichment, Format, ImagesOptions},
 };
@@ -61,25 +61,39 @@ pub(crate) fn append_warning(document: &mut Document, message: &str) {
   }
 }
 
-/// `coerceFieldsToFormats`'s image warning: `enrich: ["file"]` with no hosted
-/// file URL and no file-hosting hook configured on this instance.
-pub(crate) fn apply_coercion_warning(options: &ScrapeOptions, document: &mut Document) {
+/// `coerceFieldsToFormats`'s image file-hosting gate. Under zero data
+/// retention (or restricted scrape modes) any `fileUrl` is stripped and the
+/// ZDR warning is emitted; otherwise `enrich: ["file"]` with no hosted file
+/// URL and no file-hosting hook configured on this instance warns that file
+/// hosting is unconfigured.
+pub(crate) fn apply_coercion_warning(meta: &ScrapeMeta, document: &mut Document) {
+  let options = &meta.options;
   let Some(Format::Images(format)) = options.format_of_type("images") else {
     return;
   };
-  if !format.enrich.contains(&Enrichment::File) {
-    return;
-  }
-  let Some(details) = document.image_details.as_ref() else {
+  let wants_file = format.enrich.contains(&Enrichment::File);
+  let zero_data_retention = meta.internal.zero_data_retention_active();
+  let Some(details) = document.image_details.as_mut() else {
     return;
   };
-  if details.is_empty() {
-    return;
+  let has_details = !details.is_empty();
+  let mut any_file = false;
+  if zero_data_retention {
+    for detail in details.iter_mut() {
+      if let Some(object) = detail.as_object_mut() {
+        object.remove("fileUrl");
+      }
+    }
+  } else if has_details {
+    any_file = details
+      .iter()
+      .any(|detail| detail.get("fileUrl").is_some_and(|value| !value.is_null()));
   }
-  let any_file = details
-    .iter()
-    .any(|detail| detail.get("fileUrl").is_some_and(|value| !value.is_null()));
-  if !any_file {
+  if zero_data_retention {
+    if wants_file {
+      append_warning(document, IMAGE_FILE_ZDR_WARNING);
+    }
+  } else if wants_file && has_details && !any_file {
     append_warning(document, IMAGE_FILE_UNCONFIGURED_WARNING);
   }
 }
@@ -580,7 +594,7 @@ pub(crate) async fn enrich(meta: &ScrapeMeta, config: &Config, document: &mut Do
     html: &html,
     base_url: &base_url,
     format: opts,
-    zero_data_retention: lockdown_only,
+    zero_data_retention: meta.internal.zero_data_retention_active(),
     allow_network_fetch: !lockdown_only,
     enable_file_buffering: false,
     skip_tls_verification: meta.options.skip_tls_verification,
@@ -853,6 +867,193 @@ mod tests {
         "height": 64
       })])
     );
+  }
+
+  #[test]
+  fn coercion_under_zdr_strips_file_url_and_prefers_zdr_warning() {
+    let options: ScrapeOptions = serde_json::from_value(json!({
+      "formats": [{"type": "images", "enrich": ["file"]}]
+    }))
+    .expect("options");
+    let meta = ScrapeMeta::new(
+      "test".to_string(),
+      "https://example.com/page".to_string(),
+      options.clone(),
+      InternalOptions {
+        zero_data_retention: true,
+        ..InternalOptions::default()
+      },
+    );
+    let mut document = Document {
+      image_details: Some(vec![json!({
+        "url": "https://example.com/a.png",
+        "alt": null,
+        "fileUrl": "https://storage.example/a.png"
+      })]),
+      ..Document::default()
+    };
+    apply_coercion_warning(&meta, &mut document);
+    let details = document.image_details.clone().unwrap_or_default();
+    assert!(details[0].get("fileUrl").is_none());
+    let warning = document.warning.clone().unwrap_or_default();
+    assert!(warning.contains(IMAGE_FILE_ZDR_WARNING));
+    assert!(!warning.contains(IMAGE_FILE_UNCONFIGURED_WARNING));
+
+    // Without ZDR a hosted fileUrl is kept and no warning is emitted.
+    let plain_meta = ScrapeMeta::new(
+      "test".to_string(),
+      "https://example.com/page".to_string(),
+      options,
+      InternalOptions::default(),
+    );
+    let mut plain_document = Document {
+      image_details: Some(vec![json!({
+        "url": "https://example.com/a.png",
+        "alt": null,
+        "fileUrl": "https://storage.example/a.png"
+      })]),
+      ..Document::default()
+    };
+    apply_coercion_warning(&plain_meta, &mut plain_document);
+    assert_eq!(
+      plain_document.image_details.as_ref().unwrap()[0].get("fileUrl"),
+      Some(&json!("https://storage.example/a.png"))
+    );
+    assert!(plain_document.warning.is_none());
+  }
+
+  #[tokio::test]
+  async fn execute_transformers_under_zdr_warns_zdr_not_unconfigured() {
+    let logo = png(32, 24, |_, _| [100, 150, 200, 255]);
+    let data_uri = format!(
+      "data:image/png;base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&logo)
+    );
+    let options: ScrapeOptions = serde_json::from_value(json!({
+      "onlyMainContent": false,
+      "formats": [{"type": "images", "enrich": ["dimensions", "file"]}]
+    }))
+    .expect("options");
+    let meta = ScrapeMeta::new(
+      "test".to_string(),
+      "https://example.com/page".to_string(),
+      options,
+      InternalOptions {
+        zero_data_retention: true,
+        ..InternalOptions::default()
+      },
+    );
+    let document = Document {
+      raw_html: Some(format!(
+        r#"<html><body><img src="{data_uri}" alt="Sample" /></body></html>"#
+      )),
+      metadata: firecrawl_types::DocumentMetadata::from_engine(
+        "https://example.com/page",
+        "https://example.com/page",
+        200,
+      ),
+      ..Document::default()
+    };
+    let document = crate::transformers::execute_transformers(&meta, &config(), document)
+      .await
+      .expect("transformers");
+    let details = document.image_details.clone().unwrap_or_default();
+    assert_eq!(details.len(), 1);
+    assert!(details[0].get("fileUrl").is_none());
+    assert_eq!(details[0]["width"], json!(32));
+    assert_eq!(details[0]["height"], json!(24));
+    let warning = document.warning.clone().unwrap_or_default();
+    assert!(warning.contains(IMAGE_FILE_ZDR_WARNING));
+    assert!(!warning.contains(IMAGE_FILE_UNCONFIGURED_WARNING));
+  }
+
+  #[tokio::test]
+  async fn public_scrape_with_zdr_blocks_file_hosting_and_warns()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let logo = png(32, 24, |_, _| [10, 20, 30, 255]);
+    let data_uri = format!(
+      "data:image/png;base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&logo)
+    );
+    let html =
+      format!(r#"<html><body><main><img src="{data_uri}" alt="Sample"></main></body></html>"#);
+    let mut routes = HashMap::new();
+    routes.insert(
+      "/page.html".to_string(),
+      ("text/html; charset=utf-8".to_string(), html.into_bytes()),
+    );
+    let (base, server) = fixture_server(routes).await?;
+    let options: ScrapeOptions = serde_json::from_value(json!({
+      "onlyMainContent": false,
+      "formats": [{"type": "images", "enrich": ["dimensions", "file"]}]
+    }))?;
+    let document = crate::scrape(
+      "zdr-public-scrape".to_string(),
+      format!("{base}/page.html"),
+      options,
+      InternalOptions {
+        team_id: "bypass".to_string(),
+        zero_data_retention: true,
+        ..InternalOptions::default()
+      },
+      &config(),
+    )
+    .await?;
+    server.abort();
+    let details = document.image_details.clone().unwrap_or_default();
+    assert_eq!(details.len(), 1);
+    assert!(details[0].get("fileUrl").is_none());
+    assert_eq!(details[0]["width"], json!(32));
+    assert_eq!(details[0]["height"], json!(24));
+    let warning = document.warning.clone().unwrap_or_default();
+    assert!(warning.contains(IMAGE_FILE_ZDR_WARNING));
+    assert!(!warning.contains(IMAGE_FILE_UNCONFIGURED_WARNING));
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn public_parse_upload_with_zdr_blocks_file_hosting_and_warns()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let logo = png(32, 24, |_, _| [40, 50, 60, 255]);
+    let data_uri = format!(
+      "data:image/png;base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&logo)
+    );
+    let html =
+      format!(r#"<html><body><main><img src="{data_uri}" alt="Uploaded"></main></body></html>"#);
+    let options: ScrapeOptions = serde_json::from_value(json!({
+      "onlyMainContent": false,
+      "formats": [{"type": "images", "enrich": ["dimensions", "file"]}]
+    }))?;
+    let internal = InternalOptions {
+      team_id: "bypass".to_string(),
+      is_parse: true,
+      zero_data_retention: true,
+      unnormalized_source_url: Some("page.html".to_string()),
+      uploaded_file: Some(crate::internal::UploadedFile {
+        filename: "page.html".to_string(),
+        content_type: Some("text/html; charset=utf-8".to_string()),
+        kind: crate::internal::UploadedFileKind::Html,
+        data: html.into_bytes(),
+      }),
+      ..InternalOptions::default()
+    };
+    let document = crate::scrape(
+      "zdr-public-parse".to_string(),
+      "https://parse.firecrawl.dev/uploads/page.html".to_string(),
+      options,
+      internal,
+      &config(),
+    )
+    .await?;
+    let details = document.image_details.clone().unwrap_or_default();
+    assert_eq!(details.len(), 1);
+    assert!(details[0].get("fileUrl").is_none());
+    assert_eq!(details[0]["alt"], json!("Uploaded"));
+    let warning = document.warning.clone().unwrap_or_default();
+    assert!(warning.contains(IMAGE_FILE_ZDR_WARNING));
+    assert!(!warning.contains(IMAGE_FILE_UNCONFIGURED_WARNING));
+    Ok(())
   }
 
   #[tokio::test]

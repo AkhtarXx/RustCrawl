@@ -34,6 +34,12 @@ pub struct InternalOptions {
   pub lockdown: bool,
   /// `agentIndexOnly`: serve only from cache-backed engines.
   pub agent_index_only: bool,
+  /// `zeroDataRetention`: disable data-retaining side effects for this job.
+  /// Mirrors upstream `internalOptions.zeroDataRetention` (and
+  /// `ctx.zeroDataRetention`): image file hosting is blocked with a warning,
+  /// TLS verification cannot be skipped, and SSL error hints stop suggesting
+  /// `skipTlsVerification`.
+  pub zero_data_retention: bool,
   /// Anti-bot solver flag (beta).
   pub atsv: bool,
   /// Whether this scrape originated from the parse endpoint.
@@ -113,5 +119,13 @@ impl InternalOptions {
   /// Whether the scrape is a standalone request (not part of a crawl).
   pub fn is_standalone(&self) -> bool {
     self.crawl_id.is_none()
+  }
+
+  /// Effective zero-data-retention mode: the explicit `zeroDataRetention`
+  /// flag, Safe Mode lockdown, or the cache-only agent index. Upstream reads
+  /// `isLockdownOrIndexOnly(meta) || internalOptions.zeroDataRetention ||
+  /// ctx.zeroDataRetention` at every ZDR-sensitive point.
+  pub fn zero_data_retention_active(&self) -> bool {
+    self.zero_data_retention || self.lockdown || self.agent_index_only
   }
 }

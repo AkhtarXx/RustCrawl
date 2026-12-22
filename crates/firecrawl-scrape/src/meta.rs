@@ -1081,6 +1081,14 @@ impl ScrapeMeta {
     config: &firecrawl_types::Config,
   ) -> Self {
     let mut options = options;
+    let mut internal = internal;
+    // ZDR always verifies TLS, for every engine, even when the request asks to
+    // skip verification; restricted modes normalize the explicit flag so every
+    // downstream check reads the same state (upstream scrapeURL lines 1452-1460).
+    if internal.zero_data_retention_active() {
+      internal.zero_data_retention = true;
+      options.skip_tls_verification = false;
+    }
     let negotiated_headers = crate::markdown_options::with_markdown_negotiation_headers(
       options.headers.as_ref(),
       &options.formats,
@@ -1508,6 +1516,73 @@ mod tests {
     assert!(!meta.local_browser);
     let cloned = meta.clone();
     assert_eq!(cloned.rewritten_url_or_url(), meta.rewritten_url_or_url());
+  }
+
+  #[test]
+  fn zero_data_retention_forces_tls_verification_and_normalizes_flag() {
+    let options = ScrapeOptions {
+      skip_tls_verification: true,
+      ..ScrapeOptions::default()
+    };
+    let meta = ScrapeMeta::new(
+      "zdr".to_string(),
+      "https://example.com".to_string(),
+      options.clone(),
+      InternalOptions {
+        zero_data_retention: true,
+        ..InternalOptions::default()
+      },
+    );
+    assert!(meta.internal.zero_data_retention);
+    assert!(meta.internal.zero_data_retention_active());
+    assert!(!meta.options.skip_tls_verification);
+    assert!(
+      !meta
+        .feature_flags
+        .contains(&FeatureFlag::SkipTlsVerification)
+    );
+
+    // Restricted modes normalize the explicit flag too so every downstream
+    // check agrees with upstream's ctx/internalOptions pair.
+    for internal in [
+      InternalOptions {
+        lockdown: true,
+        ..InternalOptions::default()
+      },
+      InternalOptions {
+        agent_index_only: true,
+        ..InternalOptions::default()
+      },
+    ] {
+      let restricted = ScrapeMeta::new(
+        "restricted".to_string(),
+        "https://example.com".to_string(),
+        options.clone(),
+        internal,
+      );
+      assert!(restricted.internal.zero_data_retention);
+      assert!(restricted.internal.zero_data_retention_active());
+      assert!(!restricted.options.skip_tls_verification);
+      assert!(
+        !restricted
+          .feature_flags
+          .contains(&FeatureFlag::SkipTlsVerification)
+      );
+    }
+
+    let plain = ScrapeMeta::new(
+      "plain".to_string(),
+      "https://example.com".to_string(),
+      options,
+      InternalOptions::default(),
+    );
+    assert!(!plain.internal.zero_data_retention_active());
+    assert!(plain.options.skip_tls_verification);
+    assert!(
+      plain
+        .feature_flags
+        .contains(&FeatureFlag::SkipTlsVerification)
+    );
   }
 
   #[test]
