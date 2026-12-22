@@ -33,7 +33,7 @@ use firecrawl_types::document::{False, True};
 use firecrawl_types::url::{
   check_and_update_url_for_map, is_same_domain, is_same_subdomain, validate_request_url,
 };
-use firecrawl_types::{Document, ScrapeFailure, ScrapeOptions};
+use firecrawl_types::{Config, Document, ScrapeFailure, ScrapeOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -125,16 +125,70 @@ fn count_i64(value: u64) -> i64 {
   i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The original's request base (`${req.protocol}://${req.host}`), preferring
-/// `X-Forwarded-Proto` like express behind a proxy.
-pub(crate) fn request_base(headers: &HeaderMap) -> String {
-  let protocol = headers
-    .get("x-forwarded-proto")
-    .and_then(|value| value.to_str().ok())
-    .unwrap_or("http");
-  let host = headers
-    .get(header::HOST)
-    .and_then(|value| value.to_str().ok())
+/// The original's request base (`${req.protocol}://${req.host}`). Forwarded
+/// headers are trusted only when `EXPRESS_TRUST_PROXY` is non-zero, and a
+/// configured public base URL (`PARSE_UPLOAD_PUBLIC_BASE_URL`) wins outright
+/// so generated links cannot be poisoned through `Host` behind a proxy.
+pub(crate) fn request_base(config: &Config, headers: &HeaderMap) -> String {
+  let public_base = std::env::var("PARSE_UPLOAD_PUBLIC_BASE_URL")
+    .ok()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+  request_base_with(headers, config.express_trust_proxy, public_base.as_deref())
+}
+
+fn valid_host_header(host: &str) -> bool {
+  !host.is_empty()
+    && host.len() <= 255
+    && host.bytes().all(|byte| {
+      byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']' | b'_')
+    })
+}
+
+pub(crate) fn request_base_with(
+  headers: &HeaderMap,
+  trust_proxy: usize,
+  public_base_url: Option<&str>,
+) -> String {
+  if let Some(base) = public_base_url
+    .map(str::trim)
+    .filter(|base| !base.is_empty())
+  {
+    return base.trim_end_matches('/').to_string();
+  }
+  let protocol = if trust_proxy > 0 {
+    match headers
+      .get("x-forwarded-proto")
+      .and_then(|value| value.to_str().ok())
+      .and_then(|value| value.split(',').next())
+      .map(|value| value.trim().to_ascii_lowercase())
+      .as_deref()
+    {
+      Some("https") => "https",
+      Some("http") => "http",
+      _ => "http",
+    }
+  } else {
+    "http"
+  };
+  let forwarded_host = if trust_proxy > 0 {
+    headers
+      .get("x-forwarded-host")
+      .and_then(|value| value.to_str().ok())
+      .and_then(|value| value.split(',').next())
+      .map(str::trim)
+      .filter(|host| valid_host_header(host))
+  } else {
+    None
+  };
+  let host = forwarded_host
+    .or_else(|| {
+      headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| valid_host_header(host))
+    })
     .unwrap_or("localhost");
   format!("{protocol}://{host}")
 }
@@ -1016,7 +1070,7 @@ pub async fn crawl_controller(
 
   Ok(Json(CrawlResponse {
     success: True,
-    url: format!("{}/v2/crawl/{}", request_base(&headers), id),
+    url: format!("{}/v2/crawl/{}", request_base(&state.config, &headers), id),
     id,
     prompt_generated_options: (!prompt_generated_value.is_null()).then_some(prompt_generated_value),
     final_crawler_options: (!final_crawler_options_value.is_null())
@@ -1445,7 +1499,7 @@ pub(crate) async fn assemble_crawl_status(
   let next = show_next.then(|| {
     format!(
       "{}/v2/{}/{}?skip={}{}",
-      request_base(headers),
+      request_base(&state.config, headers),
       if is_batch { "batch/scrape" } else { "crawl" },
       id,
       next_skip,
@@ -1881,7 +1935,11 @@ pub async fn batch_scrape_controller(
 
   Ok(Json(BatchScrapeResponse {
     success: True,
-    url: format!("{}/v2/batch/scrape/{}", request_base(&headers), id),
+    url: format!(
+      "{}/v2/batch/scrape/{}",
+      request_base(&state.config, &headers),
+      id
+    ),
     id,
     invalid_urls,
   }))
@@ -3038,12 +3096,50 @@ mod tests {
       header::HOST,
       axum::http::HeaderValue::from_static("api.example.com"),
     );
-    assert_eq!(request_base(&headers), "http://api.example.com");
+    assert_eq!(
+      request_base_with(&headers, 0, None),
+      "http://api.example.com"
+    );
     headers.insert(
       axum::http::HeaderName::from_static("x-forwarded-proto"),
       axum::http::HeaderValue::from_static("https"),
     );
-    assert_eq!(request_base(&headers), "https://api.example.com");
+    headers.insert(
+      axum::http::HeaderName::from_static("x-forwarded-host"),
+      axum::http::HeaderValue::from_static("public.example.com"),
+    );
+    // Without EXPRESS_TRUST_PROXY forwarded headers are ignored.
+    assert_eq!(
+      request_base_with(&headers, 0, None),
+      "http://api.example.com"
+    );
+    assert_eq!(
+      request_base_with(&headers, 1, None),
+      "https://public.example.com"
+    );
+    // A configured public base URL wins over request headers.
+    assert_eq!(
+      request_base_with(&headers, 1, Some("https://public.example.com/")),
+      "https://public.example.com"
+    );
+    // Malformed Host values fall back instead of being echoed into links.
+    let mut bad = HeaderMap::new();
+    bad.insert(
+      header::HOST,
+      axum::http::HeaderValue::from_static("evil.example/path?x=1"),
+    );
+    assert_eq!(request_base_with(&bad, 0, None), "http://localhost");
+    // Forwarded proto is restricted to http/https.
+    let mut weird = HeaderMap::new();
+    weird.insert(
+      axum::http::HeaderName::from_static("x-forwarded-proto"),
+      axum::http::HeaderValue::from_static("javascript"),
+    );
+    weird.insert(
+      header::HOST,
+      axum::http::HeaderValue::from_static("api.example.com"),
+    );
+    assert_eq!(request_base_with(&weird, 1, None), "http://api.example.com");
   }
 
   #[test]

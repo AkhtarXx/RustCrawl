@@ -99,8 +99,7 @@ impl Default for FdbRuntimeConfig {
 
 impl FdbRuntimeConfig {
   /// Reads `NUQ_FDB_READY_SHARDS`, `NUQ_FDB_TIME_BUCKETS`,
-  /// `NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS`/`NUQ_FDB_TIMEOUT_MS` and
-  /// `FDB_CLUSTER_FILE`.
+  /// `NUQ_FDB_TIMEOUT_MS` and `FDB_CLUSTER_FILE`.
   pub fn from_env() -> Self {
     let mut config = Self::default();
     config.queue.ready_shards = env_nonzero("NUQ_FDB_READY_SHARDS", DEFAULT_READY_SHARDS);
@@ -642,6 +641,7 @@ impl FdbWorker {
         HeartbeatQueue::Scrape,
       );
 
+      let mut deferred_shutdown = false;
       let outcome: Result<Value, String> = loop {
         match handler(job.clone()).await {
           FdbProcessOutcome::Completed(value) => break Ok(value),
@@ -650,13 +650,30 @@ impl FdbWorker {
             let wait_ms = until_ms.saturating_sub(now_ms()).min(MAX_DELAY_MS);
             tracing::debug!(job_id = %job.id, wait_ms, "NuQ FDB job deferred");
             if wait_ms > 0 {
-              tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+              tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                  shutting_down = true;
+                  deferred_shutdown = true;
+                  break Err("worker shutting down while job was deferred".to_string());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+              }
             }
           }
         }
       };
 
       heartbeat.stop().await;
+      if deferred_shutdown {
+        // Leave the job leased: the heartbeat has stopped, so the sweeper
+        // requeues it after lease expiry instead of recording a false failure.
+        tracing::info!(
+          job_id = %job.id,
+          "Worker shutting down during a deferred wait; leaving job to lease expiry"
+        );
+        break;
+      }
 
       let (success, finish_result) = match &outcome {
         Ok(value) => (
@@ -729,9 +746,26 @@ impl FdbWorker {
   }
 }
 
+/// How long rendered `/metrics` text is cached. The FDB queue counts scan is
+/// comparatively expensive, so repeated scrapes share one backend read.
+const FDB_METRICS_CACHE_TTL: Duration = Duration::from_secs(2);
+
 struct FdbHealthServerState {
   runtime: Arc<FdbRuntime>,
   counters: Arc<FdbRuntimeCounters>,
+  token: Option<String>,
+  metrics_cache: tokio::sync::Mutex<Option<(Instant, String)>>,
+}
+
+fn fdb_metrics_response(text: String) -> Response {
+  (
+    [(
+      header::CONTENT_TYPE,
+      "text/plain; version=0.0.4; charset=utf-8",
+    )],
+    text,
+  )
+    .into_response()
 }
 
 async fn health_handler(
@@ -744,19 +778,25 @@ async fn health_handler(
   }
 }
 
-async fn metrics_handler(State(state): State<Arc<FdbHealthServerState>>) -> Response {
+async fn metrics_handler(
+  State(state): State<Arc<FdbHealthServerState>>,
+  headers: axum::http::HeaderMap,
+) -> Response {
+  if let Err((status, message)) = crate::health::authorize_ops(&headers, state.token.as_deref()) {
+    return (status, message).into_response();
+  }
+  let mut cache = state.metrics_cache.lock().await;
+  if let Some((cached_at, text)) = cache.as_ref()
+    && cached_at.elapsed() < FDB_METRICS_CACHE_TTL
+  {
+    return fdb_metrics_response(text.clone());
+  }
   match state.runtime.metrics().await {
     Ok(mut text) => {
       text.push_str(&state.counters.render_prometheus());
       text.push_str(&firecrawl_telemetry::render_prometheus());
-      (
-        [(
-          header::CONTENT_TYPE,
-          "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        text,
-      )
-        .into_response()
+      *cache = Some((Instant::now(), text.clone()));
+      fdb_metrics_response(text)
     }
     Err(error) => {
       tracing::error!(%error, "Failed to collect NuQ FDB metrics");
@@ -771,14 +811,22 @@ async fn metrics_handler(State(state): State<Arc<FdbHealthServerState>>) -> Resp
 
 /// Binds the FDB worker's `/health`, `/liveness` and `/metrics` endpoints.
 /// `/health` answers 200 `OK` when the cached read-version check succeeds and
-/// 500 `Not OK` otherwise, matching `runNuqWorker`.
-pub async fn bind_fdb_health_server(
+/// 500 `Not OK` otherwise, matching `runNuqWorker`. `/metrics` requires
+/// `Authorization: Bearer <token>` when `token` is set and is cached briefly.
+pub async fn bind_fdb_health_server_with_token(
   runtime: Arc<FdbRuntime>,
   counters: Arc<FdbRuntimeCounters>,
   host: &str,
   port: u16,
+  token: Option<String>,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-  let state = Arc::new(FdbHealthServerState { runtime, counters });
+  crate::health::warn_if_ops_exposed(host, token.as_deref());
+  let state = Arc::new(FdbHealthServerState {
+    runtime,
+    counters,
+    token,
+    metrics_cache: tokio::sync::Mutex::new(None),
+  });
   let router = Router::new()
     .route("/health", get(health_handler))
     .route("/liveness", get(health_handler))
@@ -792,6 +840,16 @@ pub async fn bind_fdb_health_server(
     }
   });
   Ok((address, task))
+}
+
+/// Binds the FDB worker's ops endpoints without a token.
+pub async fn bind_fdb_health_server(
+  runtime: Arc<FdbRuntime>,
+  counters: Arc<FdbRuntimeCounters>,
+  host: &str,
+  port: u16,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+  bind_fdb_health_server_with_token(runtime, counters, host, port, None).await
 }
 
 /// Opens the native FoundationDB client on Linux with the `fdb-native`
@@ -1062,23 +1120,27 @@ pub async fn run_fdb_worker(config: Config) -> Result<(), WorkerError> {
   ));
 
   let sweeper = runtime.start_sweeper();
-  let health_task = match bind_fdb_health_server(
+  let ops = crate::health::OpsEndpointConfig::from_env();
+  let (ops_host, ops_port) = ops.bind_address(config.worker_port);
+  let health_task = match bind_fdb_health_server_with_token(
     Arc::clone(&runtime),
     Arc::clone(worker.counters()),
-    &config.host,
-    config.worker_port,
+    &ops_host,
+    ops_port,
+    ops.token.clone(),
   )
   .await
   {
     Ok((address, task)) => {
       tracing::info!(
+        host = %address.ip(),
         port = address.port(),
         "NuQ FDB worker health endpoint is running"
       );
       Some(task)
     }
     Err(error) => {
-      tracing::error!(%error, port = config.worker_port, "Failed to start NuQ FDB worker health endpoint");
+      tracing::error!(%error, host = %ops_host, port = ops_port, "Failed to start NuQ FDB worker health endpoint");
       None
     }
   };
@@ -1161,6 +1223,7 @@ mod tests {
     finish_calls: AtomicU64,
     claim_calls: AtomicU64,
     sweep_calls: AtomicU64,
+    counts_calls: AtomicU64,
   }
 
   impl MockFdbClient {
@@ -1175,6 +1238,7 @@ mod tests {
         finish_calls: AtomicU64::new(0),
         claim_calls: AtomicU64::new(0),
         sweep_calls: AtomicU64::new(0),
+        counts_calls: AtomicU64::new(0),
       }
     }
 
@@ -1462,6 +1526,7 @@ mod tests {
     fn counts(&self, queue: &str) -> FdbFuture<'_, FdbQueueCounts> {
       let queue = queue.to_string();
       Box::pin(async move {
+        self.counts_calls.fetch_add(1, Ordering::Relaxed);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut counts = FdbQueueCounts::default();
         for ((job_queue, _), job) in &state.jobs {
@@ -2011,6 +2076,70 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn fdb_health_server_token_and_metrics_cache_limit_backend_work() {
+    let client = Arc::new(MockFdbClient::new(8));
+    client.seed(
+      FDB_SCRAPE_QUEUE_NAME,
+      "m1",
+      scrape_payload("https://m.test"),
+      0,
+    );
+    let runtime = Arc::new(FdbRuntime::new(client.clone(), test_config()));
+    let counters = Arc::clone(&runtime.counters);
+    let (address, task) = bind_fdb_health_server_with_token(
+      runtime,
+      counters,
+      "127.0.0.1",
+      0,
+      Some("ops-secret".to_string()),
+    )
+    .await
+    .expect("bind health server");
+    let http = reqwest::Client::new();
+    let base = format!("http://{address}");
+
+    let health = http
+      .get(format!("{base}/health"))
+      .send()
+      .await
+      .expect("health");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    let unauthorized = http
+      .get(format!("{base}/metrics"))
+      .send()
+      .await
+      .expect("metrics without token");
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let wrong = http
+      .get(format!("{base}/metrics"))
+      .bearer_auth("wrong")
+      .send()
+      .await
+      .expect("metrics wrong token");
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(client.counts_calls.load(Ordering::Relaxed), 0);
+
+    for _ in 0..3 {
+      let metrics = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth("ops-secret")
+        .send()
+        .await
+        .expect("metrics");
+      assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+      let text = metrics.text().await.unwrap_or_default();
+      assert!(text.contains("nuq_fdb_queue_scrape_job_count{status=\"queued\"} 1"));
+    }
+    assert_eq!(
+      client.counts_calls.load(Ordering::Relaxed),
+      1,
+      "metrics probes within the cache TTL should share one FDB counts scan"
+    );
+    task.abort();
+  }
+
+  #[tokio::test]
   async fn fdb_worker_graceful_shutdown_finishes_inflight_job_only() {
     let client = Arc::new(MockFdbClient::new(1));
     client.seed(
@@ -2058,6 +2187,62 @@ mod tests {
     assert_eq!(first.returnvalue, Some(serde_json::json!({"done": true})));
     let second = client.job(FDB_SCRAPE_QUEUE_NAME, "job-2").expect("job-2");
     assert_eq!(second.status, FdbJobStatus::Queued);
+  }
+
+  #[tokio::test]
+  async fn fdb_worker_shutdown_interrupts_a_long_deferred_wait() {
+    let client = Arc::new(MockFdbClient::new(8));
+    client.seed(
+      FDB_SCRAPE_QUEUE_NAME,
+      "job-deferred",
+      scrape_payload("https://deferred.test"),
+      0,
+    );
+    let runtime = Arc::new(FdbRuntime::new(client.clone(), test_config()));
+    let worker = FdbWorker::new(Arc::clone(&runtime), "worker-test");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let handler: FdbJobHandler = {
+      let started = Arc::clone(&started);
+      Arc::new(move |_job: FdbClaimedJob| {
+        let started = Arc::clone(&started);
+        Box::pin(async move {
+          started.notify_one();
+          FdbProcessOutcome::Delayed {
+            until_ms: now_ms().saturating_add(MAX_DELAY_MS),
+          }
+        })
+      })
+    };
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+      worker
+        .run(handler, None, async move {
+          let mut rx = rx;
+          let _ = rx.wait_for(|stop| *stop).await;
+        })
+        .await;
+    });
+    started.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let shutdown_at = Instant::now();
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(1), task)
+      .await
+      .expect("shutdown must interrupt the deferred wait")
+      .expect("worker task");
+    assert!(
+      shutdown_at.elapsed() < Duration::from_millis(500),
+      "worker waited {:?} after shutdown",
+      shutdown_at.elapsed()
+    );
+    let job = client
+      .job(FDB_SCRAPE_QUEUE_NAME, "job-deferred")
+      .expect("job");
+    assert_eq!(
+      job.status,
+      FdbJobStatus::Active,
+      "deferred job stays leased for the sweeper instead of being marked failed"
+    );
   }
 
   #[tokio::test]

@@ -12,6 +12,8 @@
 
 use std::time::Instant;
 
+use futures::StreamExt;
+
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -209,6 +211,50 @@ fn body_error_code(body: &[u8]) -> Option<String> {
 /// middleware from buffering an unexpectedly huge body.
 const MAX_METRIC_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
+/// Reads up to `MAX_METRIC_ERROR_BODY_BYTES` of an error response to extract
+/// its metric code, while always returning a body that preserves the complete
+/// original response. Bodies over the cap (or that error mid-stream) are
+/// re-streamed from the buffered prefix plus the remaining chunks instead of
+/// being replaced with an empty body.
+async fn inspect_error_body(body: axum::body::Body) -> (Option<String>, axum::body::Body) {
+  use axum::body::Bytes;
+  let mut stream = Box::pin(body.into_data_stream());
+  let mut prefix: Vec<u8> = Vec::new();
+  let mut overflow: Option<Bytes> = None;
+  let mut failure: Option<axum::Error> = None;
+  while let Some(chunk) = stream.next().await {
+    match chunk {
+      Ok(chunk) => {
+        if prefix.len().saturating_add(chunk.len()) <= MAX_METRIC_ERROR_BODY_BYTES {
+          prefix.extend_from_slice(&chunk);
+        } else {
+          overflow = Some(chunk);
+          break;
+        }
+      }
+      Err(error) => {
+        failure = Some(error);
+        break;
+      }
+    }
+  }
+  let body_code = body_error_code(&prefix);
+  if let Some(error) = failure {
+    let head = futures::stream::once(async move { Ok::<Bytes, axum::Error>(Bytes::from(prefix)) });
+    let tail = futures::stream::once(async move { Err::<Bytes, axum::Error>(error) });
+    return (body_code, axum::body::Body::from_stream(head.chain(tail)));
+  }
+  let Some(chunk) = overflow else {
+    return (body_code, axum::body::Body::from(prefix));
+  };
+  let head = futures::stream::once(async move { Ok::<Bytes, axum::Error>(Bytes::from(prefix)) });
+  let pending = futures::stream::once(async move { Ok::<Bytes, axum::Error>(chunk) });
+  (
+    body_code,
+    axum::body::Body::from_stream(head.chain(pending).chain(stream)),
+  )
+}
+
 /// Bounded HTTP-method label for metrics: arbitrary extension methods must not
 /// create unbounded time series.
 fn http_method_label(method: &axum::http::Method) -> &'static str {
@@ -249,15 +295,12 @@ pub async fn request_timing(req: Request, next: Next) -> Response {
   if status >= 400 {
     let proxy_site_error = response.extensions().get::<ProxySiteError>().is_some();
     let (parts, body) = response.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_METRIC_ERROR_BODY_BYTES)
-      .await
-      .unwrap_or_default();
-    let body_code = body_error_code(&bytes);
+    let (body_code, body) = inspect_error_body(body).await;
     error_code = Some(firecrawl_telemetry::error_metric_code(
       proxy_site_error,
       body_code.as_deref(),
     ));
-    response = Response::from_parts(parts, axum::body::Body::from(bytes));
+    response = Response::from_parts(parts, body);
   }
   firecrawl_telemetry::record_http_request(
     "v2",
@@ -1702,5 +1745,55 @@ mod tests {
         "histogram missing for {uri}"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn request_timing_preserves_error_bodies_larger_than_the_metric_cap() {
+    use axum::middleware::from_fn;
+    use axum::routing::get;
+    use axum::{Router, response::IntoResponse};
+    use tower::ServiceExt;
+
+    let payload = format!(
+      "{{\"success\":false,\"code\":\"BAD_REQUEST\",\"error\":\"{}\"}}",
+      "x".repeat(MAX_METRIC_ERROR_BODY_BYTES + 128 * 1024)
+    );
+    let expected = payload.clone();
+    let app = Router::new()
+      .route(
+        "/v2/__metrics_large_error",
+        get(move || {
+          let payload = payload.clone();
+          async move { (StatusCode::BAD_REQUEST, payload).into_response() }
+        }),
+      )
+      .layer(from_fn(request_timing));
+
+    let before = metric_counter(
+      &firecrawl_telemetry::render_prometheus(),
+      "http_request_errors_total",
+      "version=\"v2\",method=\"GET\",route=\"/v2/__metrics_large_error\",status=\"400\",code=\"none\"",
+    );
+    let request = axum::http::Request::builder()
+      .method("GET")
+      .uri("/v2/__metrics_large_error")
+      .body(axum::body::Body::empty())
+      .expect("request");
+    let response = match app.oneshot(request).await {
+      Ok(response) => response,
+      Err(never) => match never {},
+    };
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+      .await
+      .expect("large error body should stream through");
+    assert_eq!(bytes.len(), expected.len());
+    assert_eq!(bytes.as_ref(), expected.as_bytes());
+    let after = metric_counter(
+      &firecrawl_telemetry::render_prometheus(),
+      "http_request_errors_total",
+      "version=\"v2\",method=\"GET\",route=\"/v2/__metrics_large_error\",status=\"400\",code=\"none\"",
+    );
+    assert_eq!(after - before, 1.0);
   }
 }

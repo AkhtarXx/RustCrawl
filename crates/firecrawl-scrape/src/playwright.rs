@@ -33,7 +33,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::keys::get_key_definition;
 use chromiumoxide::page::ScreenshotParams;
-use firecrawl_types::net::{check_target, check_url_target};
+use firecrawl_types::net::{check_target, check_url_target, redact_url};
 use futures::StreamExt;
 
 use base64::Engine as _;
@@ -161,6 +161,55 @@ impl SidecarCapabilities {
 
 const DEFAULT_SIDECAR_URL: &str = "http://playwright-service:3000/scrape";
 const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Capability health responses are tiny JSON documents.
+const SIDECAR_HEALTH_MAX_BYTES: usize = 64 * 1024;
+/// Upper bound on a `/scrape` sidecar response (HTML plus optional base64
+/// screenshot). Keeps a misbehaving sidecar from exhausting process memory.
+const SIDECAR_SCRAPE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads a sidecar HTTP body while enforcing a byte cap.
+async fn read_sidecar_body(
+  mut response: reqwest::Response,
+  limit: usize,
+) -> Result<String, String> {
+  if let Some(length) = response.content_length()
+    && length > limit as u64
+  {
+    return Err(format!(
+      "Playwright microservice response exceeded {limit} bytes"
+    ));
+  }
+  let mut buffer: Vec<u8> = Vec::new();
+  while let Some(chunk) = response
+    .chunk()
+    .await
+    .map_err(|error| format!("Playwright microservice body read failed: {error}"))?
+  {
+    if buffer.len().saturating_add(chunk.len()) > limit {
+      return Err(format!(
+        "Playwright microservice response exceeded {limit} bytes"
+      ));
+    }
+    buffer.extend_from_slice(&chunk);
+  }
+  Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Bounded, single-line sidecar text for debug logging only; never returned
+/// to API callers.
+fn sidecar_log_excerpt(text: &str, limit: usize) -> String {
+  let cleaned: String = text
+    .chars()
+    .map(|character| {
+      if character.is_control() {
+        ' '
+      } else {
+        character
+      }
+    })
+    .collect();
+  cleaned.chars().take(limit).collect()
+}
 
 fn sidecar_capabilities_cache() -> &'static Mutex<HashMap<String, SidecarCapabilities>> {
   static CACHE: OnceLock<Mutex<HashMap<String, SidecarCapabilities>>> = OnceLock::new();
@@ -240,7 +289,14 @@ async fn probe_sidecar_capabilities(
   if !response.status().is_success() {
     return fallback;
   }
-  match response.json::<serde_json::Value>().await {
+  let body = match read_sidecar_body(response, SIDECAR_HEALTH_MAX_BYTES).await {
+    Ok(body) => body,
+    Err(error) => {
+      tracing::debug!(%error, "Browser sidecar health probe body was rejected");
+      return fallback;
+    }
+  };
+  match serde_json::from_str::<serde_json::Value>(&body) {
     Ok(payload) => capabilities_from_health(&payload),
     Err(_) => fallback,
   }
@@ -276,7 +332,8 @@ fn unsupported_capability(
   if has_actions && !capabilities.actions {
     return Some(ScrapeFailure::ActionsNotSupported {
       message: format!(
-        "Actions are not supported by the browser sidecar at {sidecar_url}. Use a sidecar that advertises the actions capability."
+        "Actions are not supported by the browser sidecar at {}. Use a sidecar that advertises the actions capability.",
+        redact_url(sidecar_url)
       ),
     });
   }
@@ -388,8 +445,13 @@ async fn scrape_url_with_microservice(
     } else if error.is_connect() {
       ScrapeFailure::UpstreamConnection
     } else {
+      tracing::warn!(
+        url = %redact_url(microservice_url),
+        %error,
+        "Playwright microservice request failed"
+      );
       ScrapeFailure::Unknown {
-        inner: format!("Playwright microservice request failed: {error}"),
+        inner: "Playwright microservice request failed".to_string(),
       }
     }
   })?;
@@ -403,32 +465,50 @@ async fn scrape_url_with_microservice(
   if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
     return Err(ScrapeFailure::Timeout { processing: None });
   }
-  let payload = response
-    .text()
+  let payload = read_sidecar_body(response, SIDECAR_SCRAPE_MAX_BYTES)
     .await
-    .map_err(|error| ScrapeFailure::Unknown {
-      inner: format!("Playwright microservice response failed: {error}"),
+    .map_err(|error| {
+      tracing::warn!(
+        url = %redact_url(microservice_url),
+        %error,
+        "Playwright microservice response failed"
+      );
+      ScrapeFailure::Unknown {
+        inner: "Playwright microservice response failed".to_string(),
+      }
     })?;
 
   // `robustFetch` throws on failure statuses and malformed JSON; both are
   // unexpected engine errors the waterfall logs and moves on from. A failed
-  // request that asked for actions is surfaced as the action error.
+  // request that asked for actions is surfaced as the action error. Sidecar
+  // bodies are only logged (bounded) and never echoed to API callers.
   if !status.is_success() {
     if has_actions {
       return Err(ScrapeFailure::Action {
         error_code: "BROWSER_ACTION_FAILED".to_string(),
       });
     }
+    tracing::warn!(
+      url = %redact_url(microservice_url),
+      status = status.as_u16(),
+      body_bytes = payload.len(),
+      body = %sidecar_log_excerpt(&payload, 512),
+      "Playwright microservice returned a failure status"
+    );
     return Err(ScrapeFailure::Unknown {
-      inner: format!("Playwright microservice sent failure status {status}: {payload}"),
+      inner: format!("Playwright microservice sent failure status {status}"),
     });
   }
-  let parsed: PlaywrightScrapeResponse =
-    serde_json::from_str(&payload).map_err(|error| ScrapeFailure::Unknown {
-      inner: format!(
-        "Playwright microservice response does not match the expected schema: {error}"
-      ),
-    })?;
+  let parsed: PlaywrightScrapeResponse = serde_json::from_str(&payload).map_err(|error| {
+    tracing::warn!(
+      url = %redact_url(microservice_url),
+      %error,
+      "Playwright microservice response did not match the expected schema"
+    );
+    ScrapeFailure::Unknown {
+      inner: "Playwright microservice response does not match the expected schema".to_string(),
+    }
+  })?;
 
   // Refresh the negotiated capabilities from the response: an explicit
   // advertisement wins; otherwise any extended output the sidecar returned
@@ -2633,5 +2713,68 @@ mod tests {
       failure,
       ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
     ));
+  }
+
+  #[test]
+  fn unsupported_capability_redacts_sidecar_credentials_and_tokens() {
+    let actions = ScrapeOptions {
+      actions: Some(vec![Action::Click {
+        selector: "#go".into(),
+        all: false,
+      }]),
+      ..ScrapeOptions::default()
+    };
+    let Some(ScrapeFailure::ActionsNotSupported { message }) = unsupported_capability(
+      &actions,
+      SidecarCapabilities::base(),
+      "http://user:pass@sidecar:3000/scrape?token=topsecret",
+    ) else {
+      panic!("expected actions-not-supported failure");
+    };
+    assert!(!message.contains("pass@"), "{message}");
+    assert!(!message.contains("topsecret"), "{message}");
+    assert!(message.contains("***"), "{message}");
+    assert!(message.contains("token=redacted"), "{message}");
+  }
+
+  #[tokio::test]
+  async fn sidecar_response_bodies_are_capped() {
+    let (url, _recorded, server) = sidecar_fixture(
+      (200, "x".repeat(200)),
+      (200, r#"{"content":"ok","pageStatusCode":200}"#.into()),
+    )
+    .await;
+    let health_url = url.replace("/scrape", "/health");
+    let http = reqwest::Client::new();
+    let response = http.get(&health_url).send().await.expect("health response");
+    let error = read_sidecar_body(response, 16)
+      .await
+      .expect_err("oversized sidecar body must be rejected");
+    assert!(error.contains("exceeded 16 bytes"), "{error}");
+    let response = http.get(&health_url).send().await.expect("health response");
+    let body = read_sidecar_body(response, 1_000)
+      .await
+      .expect("bounded body reads");
+    assert_eq!(body.len(), 200);
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn sidecar_failure_body_is_not_echoed_to_callers() {
+    let (url, _recorded, server) = sidecar_fixture(
+      (200, r#"{"status":"healthy"}"#.into()),
+      (500, r#"{"error":"secret-sidecar-detail"}"#.into()),
+    )
+    .await;
+    let failure = scrape_url_with_microservice(&sidecar_meta(ScrapeOptions::default()), &url)
+      .await
+      .expect_err("500 must fail");
+    let ScrapeFailure::Unknown { inner } = failure else {
+      panic!("expected Unknown failure");
+    };
+    assert!(!inner.contains("secret-sidecar-detail"), "{inner}");
+    assert!(!inner.contains("user"), "{inner}");
+    assert!(inner.contains("failure status 500"), "{inner}");
+    server.abort();
   }
 }

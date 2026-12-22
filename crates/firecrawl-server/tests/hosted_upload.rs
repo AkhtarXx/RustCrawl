@@ -337,6 +337,7 @@ fn mock_s3_config(endpoint: String) -> S3UploadConfig {
     request_timeout_ms: 2_000,
     max_attempts: 3,
     retry_base_delay_ms: 1,
+    allow_insecure_http: false,
   }
 }
 
@@ -895,7 +896,7 @@ async fn s3_builtin_env_child() -> Result<(), Box<dyn std::error::Error>> {
   if mode == "startup_missing" {
     let result = serve(Config::from_env()).await;
     assert!(
-      matches!(result, Err(ServerError::UploadStorage)),
+      matches!(result, Err(ServerError::UploadStorage(_))),
       "{result:?}"
     );
     println!("child startup rejection ok");
@@ -952,7 +953,7 @@ async fn startup_rejects_unregistered_upload_storage_drivers() {
     config.parse_upload_storage_driver = Some(driver.to_string());
     let result = serve(config).await;
     assert!(
-      matches!(result, Err(ServerError::UploadStorage)),
+      matches!(result, Err(ServerError::UploadStorage(_))),
       "{driver}: {result:?}"
     );
   }

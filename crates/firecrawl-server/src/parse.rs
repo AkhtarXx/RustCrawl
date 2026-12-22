@@ -510,12 +510,28 @@ pub struct StoredUploadRef {
 }
 
 /// Target returned to the client by a trusted external upload driver.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct UploadTarget {
   pub url: String,
   pub method: String,
   pub headers: std::collections::BTreeMap<String, String>,
   pub fields: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for UploadTarget {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let header_names: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+    let field_names: Option<Vec<&str>> = self
+      .fields
+      .as_ref()
+      .map(|fields| fields.keys().map(String::as_str).collect());
+    f.debug_struct("UploadTarget")
+      .field("url", &firecrawl_types::net::redact_url(&self.url))
+      .field("method", &self.method)
+      .field("headers", &header_names)
+      .field("fields", &field_names)
+      .finish()
+  }
 }
 
 pub type UploadFuture<'a, T> =
@@ -585,22 +601,16 @@ pub fn install_parse_upload_driver(
   Ok(())
 }
 
-static BUILTIN_S3_DRIVER: OnceLock<Option<Arc<S3UploadDriver>>> = OnceLock::new();
+static BUILTIN_S3_DRIVER: OnceLock<Result<Arc<S3UploadDriver>, String>> = OnceLock::new();
 
-fn builtin_s3_driver() -> Option<Arc<S3UploadDriver>> {
+fn builtin_s3_driver() -> Result<Arc<S3UploadDriver>, String> {
   BUILTIN_S3_DRIVER
-    .get_or_init(|| match S3UploadConfig::from_env() {
-      Ok(config) => match S3UploadDriver::new(config) {
-        Ok(driver) => Some(Arc::new(driver)),
-        Err(error) => {
-          tracing::warn!(%error, "Invalid S3 parse upload storage configuration");
-          None
-        }
-      },
-      Err(error) => {
-        tracing::debug!(%error, "S3 parse upload storage is not configured");
-        None
-      }
+    .get_or_init(|| {
+      let config = S3UploadConfig::from_env()
+        .map_err(|error| format!("S3 parse upload storage configuration is invalid: {error}"))?;
+      S3UploadDriver::new(config)
+        .map(Arc::new)
+        .map_err(|error| format!("S3 parse upload storage configuration is invalid: {error}"))
     })
     .clone()
 }
@@ -618,13 +628,43 @@ fn external_driver(config: &Config) -> Option<Arc<dyn ParseUploadDriver>> {
     return Some(Arc::clone(driver));
   }
   if name == "s3" {
-    return builtin_s3_driver().map(|driver| driver as Arc<dyn ParseUploadDriver>);
+    return builtin_s3_driver()
+      .ok()
+      .map(|driver| driver as Arc<dyn ParseUploadDriver>);
   }
   None
 }
 
+#[allow(dead_code)]
 pub(crate) fn upload_storage_configured(config: &Config) -> bool {
   local_driver_enabled(config) || external_driver(config).is_some()
+}
+
+/// The specific startup error for the selected upload storage driver, if any.
+/// Returns the S3 configuration problem instead of the generic
+/// "unregistered driver" message so operators see which variable is wrong.
+pub(crate) fn upload_storage_error(config: &Config) -> Option<String> {
+  let name = driver_name(config);
+  if name == "local" {
+    return None;
+  }
+  if let Ok(drivers) = upload_drivers().lock()
+    && drivers.contains_key(name)
+  {
+    return None;
+  }
+  if name == "s3" {
+    return match builtin_s3_driver() {
+      Ok(_) => None,
+      Err(error) => {
+        tracing::error!(%error, "Invalid S3 parse upload storage configuration");
+        Some(error)
+      }
+    };
+  }
+  Some(format!(
+    "PARSE_UPLOAD_STORAGE_DRIVER selects an unregistered upload storage driver: {name}"
+  ))
 }
 
 const STORAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -798,6 +838,10 @@ pub struct S3UploadConfig {
   pub max_attempts: u32,
   /// Base backoff delay; the nth retry waits `base * 2^(n-1)` ms.
   pub retry_base_delay_ms: u64,
+  /// Explicit opt-in (`PARSE_UPLOAD_S3_ALLOW_INSECURE=true`) for plaintext
+  /// `http` endpoints on non-loopback hosts. Loopback `http` is always
+  /// accepted for local MinIO/mock servers.
+  pub allow_insecure_http: bool,
 }
 
 impl std::fmt::Debug for S3UploadConfig {
@@ -816,6 +860,7 @@ impl std::fmt::Debug for S3UploadConfig {
       .field("request_timeout_ms", &self.request_timeout_ms)
       .field("max_attempts", &self.max_attempts)
       .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+      .field("allow_insecure_http", &self.allow_insecure_http)
       .finish()
   }
 }
@@ -828,6 +873,65 @@ fn parse_env_u64(value: Option<String>, name: &str, default: u64) -> Result<u64,
       .parse::<u64>()
       .map_err(|_| format!("{name} must be a positive integer")),
   }
+}
+
+fn parse_env_bool(value: Option<String>, name: &str) -> Result<bool, String> {
+  match value.as_deref().map(|raw| raw.trim().to_ascii_lowercase()) {
+    None => Ok(false),
+    Some(raw) if matches!(raw.as_str(), "true" | "1" | "yes") => Ok(true),
+    Some(raw) if matches!(raw.as_str(), "false" | "0" | "no") => Ok(false),
+    Some(_) => Err(format!("{name} must be true or false")),
+  }
+}
+
+fn valid_s3_bucket(bucket: &str) -> bool {
+  let bytes = bucket.as_bytes();
+  if !(3..=63).contains(&bytes.len()) {
+    return false;
+  }
+  if !bytes
+    .iter()
+    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-'))
+  {
+    return false;
+  }
+  if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+    || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+  {
+    return false;
+  }
+  if bucket.contains("..") {
+    return false;
+  }
+  bucket.split('.').all(|label| {
+    !label.is_empty()
+      && label
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+      && label
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric)
+  })
+}
+
+fn valid_s3_region(region: &str) -> bool {
+  let bytes = region.as_bytes();
+  (1..=64).contains(&bytes.len())
+    && bytes
+      .iter()
+      .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+    && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn loopback_s3_host(host: &str) -> bool {
+  host.eq_ignore_ascii_case("localhost")
+    || host
+      .trim_matches(|character| character == '[' || character == ']')
+      .parse::<std::net::IpAddr>()
+      .is_ok_and(|address| address.is_loopback())
 }
 
 impl S3UploadConfig {
@@ -875,22 +979,25 @@ impl S3UploadConfig {
         "PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS",
         S3_DEFAULT_RETRY_BASE_DELAY_MS,
       )?,
+      allow_insecure_http: parse_env_bool(
+        get("PARSE_UPLOAD_S3_ALLOW_INSECURE"),
+        "PARSE_UPLOAD_S3_ALLOW_INSECURE",
+      )?,
     };
     config.validate()?;
     Ok(config)
   }
 
   fn validate(&self) -> Result<(), String> {
-    if self.bucket.is_empty()
-      || self.bucket.contains('/')
-      || self.bucket.chars().any(char::is_whitespace)
-    {
+    if !valid_s3_bucket(&self.bucket) {
       return Err(
-        "PARSE_UPLOAD_S3_BUCKET must be a bucket name without slashes or whitespace".to_string(),
+        "PARSE_UPLOAD_S3_BUCKET must be a valid S3 bucket name (3-63 lowercase letters, digits, dots or hyphens, starting and ending with a letter or digit)".to_string(),
       );
     }
-    if self.region.is_empty() || self.region.chars().any(char::is_whitespace) {
-      return Err("PARSE_UPLOAD_S3_REGION must not be empty or contain whitespace".to_string());
+    if !valid_s3_region(&self.region) {
+      return Err(
+        "PARSE_UPLOAD_S3_REGION must be 1-64 lowercase letters, digits or hyphens, starting and ending with a letter or digit".to_string(),
+      );
     }
     if self.access_key_id.is_empty() || self.secret_access_key.is_empty() {
       return Err("S3 credentials must not be empty".to_string());
@@ -927,6 +1034,14 @@ impl S3UploadConfig {
       }
       if url.query().is_some() || url.fragment().is_some() {
         return Err("PARSE_UPLOAD_S3_ENDPOINT must not include a query or fragment".to_string());
+      }
+      if url.scheme() == "http" {
+        let host = url.host_str().unwrap_or_default();
+        if !loopback_s3_host(host) && !self.allow_insecure_http {
+          return Err(
+            "PARSE_UPLOAD_S3_ENDPOINT must use https for non-loopback hosts (set PARSE_UPLOAD_S3_ALLOW_INSECURE=true to allow plaintext http)".to_string(),
+          );
+        }
       }
     }
     Ok(())
@@ -1934,11 +2049,23 @@ async fn resolve_upload_ref_body(
 /// The resolved `/v2/parse` request payload: the classified upload, the
 /// request options, and — for the `uploadRef` flow — the staged reference
 /// to clean up once the response is built.
-#[derive(Debug)]
 pub struct ParseUpload {
   pub file: UploadedFile,
   pub options: Value,
   pub cleanup: Option<StoredUploadRef>,
+}
+
+impl std::fmt::Debug for ParseUpload {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ParseUpload")
+      .field("file.filename", &self.file.filename)
+      .field("file.content_type", &self.file.content_type)
+      .field("file.kind", &self.file.kind)
+      .field("file.bytes", &self.file.data.len())
+      .field("options", &self.options)
+      .field("cleanup", &self.cleanup)
+      .finish()
+  }
 }
 
 impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
@@ -2378,7 +2505,10 @@ pub async fn parse_upload_url_controller(
       }
     }
   } else {
-    let base = build_public_base_url(&headers, &crate::controllers::request_base(&headers));
+    let base = build_public_base_url(
+      &headers,
+      &crate::controllers::request_base(&state.config, &headers),
+    );
     let url = format!(
       "{base}/v2/parse/upload/{upload_id}?uploadRef={}",
       encode_uri_component(&upload_ref)
@@ -3252,6 +3382,7 @@ mod tests {
       request_timeout_ms: 1_000,
       max_attempts: 3,
       retry_base_delay_ms: 1,
+      allow_insecure_http: false,
     }
   }
 
@@ -3604,6 +3735,130 @@ mod tests {
     let debug = format!("{:?}", s3_fixture_config(None));
     assert!(debug.contains("<redacted>"));
     assert!(!debug.contains("wJalrXUtnFEMI"));
+  }
+
+  #[test]
+  fn s3_config_rejects_invalid_bucket_region_and_non_loopback_http() {
+    let mut config = s3_fixture_config(None);
+    for bucket in [
+      "",
+      "ab",
+      "Bucket",
+      "bucket_name",
+      "bucket/path",
+      "-bucket",
+      "bucket-",
+      "bucket..name",
+      "bucket?x",
+      "bucket@evil",
+    ] {
+      config.bucket = bucket.to_string();
+      assert!(
+        config.validate().is_err(),
+        "bucket {bucket:?} should be rejected"
+      );
+    }
+    config.bucket = "valid-bucket.name".to_string();
+    assert!(config.validate().is_ok());
+    for region in [
+      "",
+      "US-EAST-1",
+      "us_east_1",
+      "us@evil",
+      "-us-east-1",
+      "us-east-1-",
+    ] {
+      config.region = region.to_string();
+      assert!(
+        config.validate().is_err(),
+        "region {region:?} should be rejected"
+      );
+    }
+    config.region = "us-east-1".to_string();
+    assert!(config.validate().is_ok());
+
+    config.endpoint = Some("http://minio.example.com:9000".to_string());
+    let error = config.validate().expect_err("plaintext non-loopback http");
+    assert!(error.contains("PARSE_UPLOAD_S3_ALLOW_INSECURE"), "{error}");
+    config.allow_insecure_http = true;
+    assert!(config.validate().is_ok());
+    config.allow_insecure_http = false;
+    for loopback in [
+      "http://127.0.0.1:9000",
+      "http://localhost:9000",
+      "http://[::1]:9000",
+    ] {
+      config.endpoint = Some(loopback.to_string());
+      assert!(config.validate().is_ok(), "{loopback} should be allowed");
+    }
+    config.endpoint = Some("https://minio.example.com".to_string());
+    assert!(config.validate().is_ok());
+
+    let lookup = |name: &str| match name {
+      "PARSE_UPLOAD_S3_BUCKET" => Some("bucket".to_string()),
+      "PARSE_UPLOAD_S3_ACCESS_KEY_ID" => Some("key".to_string()),
+      "PARSE_UPLOAD_S3_SECRET_ACCESS_KEY" => Some("secret".to_string()),
+      "PARSE_UPLOAD_S3_ENDPOINT" => Some("http://minio.example.com".to_string()),
+      "PARSE_UPLOAD_S3_ALLOW_INSECURE" => Some("true".to_string()),
+      _ => None,
+    };
+    let config = S3UploadConfig::from_lookup(lookup).expect("explicit opt-in accepted");
+    assert!(config.allow_insecure_http);
+    let bad_bool = |name: &str| match name {
+      "PARSE_UPLOAD_S3_ALLOW_INSECURE" => Some("maybe".to_string()),
+      _ => lookup(name),
+    };
+    let error = S3UploadConfig::from_lookup(bad_bool).expect_err("bad boolean");
+    assert!(error.contains("PARSE_UPLOAD_S3_ALLOW_INSECURE"));
+  }
+
+  #[test]
+  fn upload_storage_error_names_an_unregistered_driver() {
+    let mut config = Config::from_env();
+    config.parse_upload_storage_driver = Some("missing-driver".to_string());
+    let error = upload_storage_error(&config).expect("unregistered driver error");
+    assert!(error.contains("missing-driver"), "{error}");
+    config.parse_upload_storage_driver = Some("local".to_string());
+    assert!(upload_storage_error(&config).is_none());
+  }
+
+  #[test]
+  fn upload_target_and_parse_upload_debug_redact_secrets_and_bytes() {
+    let target = UploadTarget {
+      url: "https://bucket.s3.amazonaws.com/key?X-Amz-Signature=deadbeef&X-Amz-Security-Token=session-secret".to_string(),
+      method: "PUT".to_string(),
+      headers: std::collections::BTreeMap::from([(
+        "Authorization".to_string(),
+        "Bearer header-secret".to_string(),
+      )]),
+      fields: Some(std::collections::BTreeMap::from([(
+        "policy".to_string(),
+        "form-secret".to_string(),
+      )])),
+    };
+    let debug = format!("{target:?}");
+    assert!(!debug.contains("deadbeef"), "{debug}");
+    assert!(!debug.contains("session-secret"), "{debug}");
+    assert!(!debug.contains("header-secret"), "{debug}");
+    assert!(!debug.contains("form-secret"), "{debug}");
+    assert!(debug.contains("Authorization"), "{debug}");
+    assert!(debug.contains("policy"), "{debug}");
+    assert!(debug.contains("redacted"), "{debug}");
+
+    let upload = ParseUpload {
+      file: UploadedFile {
+        filename: "secret.pdf".to_string(),
+        content_type: Some("application/pdf".to_string()),
+        kind: UploadedFileKind::Pdf,
+        data: b"secret-file-bytes".to_vec(),
+      },
+      options: serde_json::json!({"formats": ["markdown"]}),
+      cleanup: None,
+    };
+    let debug = format!("{upload:?}");
+    assert!(!debug.contains("secret-file-bytes"), "{debug}");
+    assert!(debug.contains("secret.pdf"), "{debug}");
+    assert!(debug.contains("file.bytes: 17"), "{debug}");
   }
 
   #[tokio::test]

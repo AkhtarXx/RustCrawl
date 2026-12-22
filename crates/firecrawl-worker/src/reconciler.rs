@@ -20,11 +20,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use firecrawl_queue::CrawlStore;
@@ -50,6 +50,9 @@ pub const CRAWL_JOB_DONE_REPAIR_MAX: i64 = 10_000;
 pub const RECONCILER_INTERVAL: Duration = Duration::from_secs(60);
 /// Default reconciler HTTP port (`NUQ_RECONCILER_WORKER_PORT`).
 pub const DEFAULT_RECONCILER_PORT: u16 = 3012;
+/// How long a `/ready` probe result is cached so repeated probes do not each
+/// run the backend health check.
+const READY_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// One queued crawl completion marker, byte-compatible with upstream's
 /// `crawlJobDoneRepairEntrySchema`.
@@ -459,20 +462,66 @@ impl ReconcilerBackend for RedisReconcilerBackend {
 struct ReconcilerServerState {
   backend: Arc<dyn ReconcilerBackend>,
   counters: Arc<ReconcilerCounters>,
+  token: Option<String>,
+  ready_cache: Mutex<Option<(Instant, bool)>>,
+}
+
+impl ReconcilerServerState {
+  fn cached_ready(&self) -> Option<bool> {
+    let cache = self
+      .ready_cache
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+      .filter(|(checked_at, _)| checked_at.elapsed() < READY_CACHE_TTL)
+      .map(|(_, ok)| ok)
+  }
+
+  fn store_ready(&self, ok: bool) {
+    *self
+      .ready_cache
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), ok));
+  }
+}
+
+fn ready_response(ok: bool) -> Response {
+  if ok {
+    (StatusCode::OK, "OK").into_response()
+  } else {
+    (StatusCode::SERVICE_UNAVAILABLE, "Not OK").into_response()
+  }
 }
 
 async fn health_handler() -> (StatusCode, &'static str) {
   (StatusCode::OK, "OK")
 }
 
-async fn ready_handler(State(state): State<Arc<ReconcilerServerState>>) -> Response {
-  match tokio::time::timeout(Duration::from_secs(1), state.backend.health()).await {
-    Ok(Ok(())) => (StatusCode::OK, "OK").into_response(),
-    _ => (StatusCode::SERVICE_UNAVAILABLE, "Not OK").into_response(),
+async fn ready_handler(
+  State(state): State<Arc<ReconcilerServerState>>,
+  headers: HeaderMap,
+) -> Response {
+  if let Err((status, message)) = crate::health::authorize_ops(&headers, state.token.as_deref()) {
+    return (status, message).into_response();
   }
+  if let Some(ok) = state.cached_ready() {
+    return ready_response(ok);
+  }
+  let ok = matches!(
+    tokio::time::timeout(Duration::from_secs(1), state.backend.health()).await,
+    Ok(Ok(()))
+  );
+  state.store_ready(ok);
+  ready_response(ok)
 }
 
-async fn metrics_handler(State(state): State<Arc<ReconcilerServerState>>) -> Response {
+async fn metrics_handler(
+  State(state): State<Arc<ReconcilerServerState>>,
+  headers: HeaderMap,
+) -> Response {
+  if let Err((status, message)) = crate::health::authorize_ops(&headers, state.token.as_deref()) {
+    return (status, message).into_response();
+  }
   let text = format!(
     "{}{}",
     state.counters.render_prometheus(),
@@ -489,14 +538,22 @@ async fn metrics_handler(State(state): State<Arc<ReconcilerServerState>>) -> Res
 }
 
 /// Binds the reconciler's HTTP endpoints on `host:port` and returns the bound
-/// address plus the serving task.
-pub async fn bind_reconciler_server(
+/// address plus the serving task. `/ready` and `/metrics` are unauthenticated
+/// unless `token` is set, in which case they require `Authorization: Bearer`.
+pub async fn bind_reconciler_server_with_token(
   backend: Arc<dyn ReconcilerBackend>,
   counters: Arc<ReconcilerCounters>,
   host: &str,
   port: u16,
+  token: Option<String>,
 ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-  let state = Arc::new(ReconcilerServerState { backend, counters });
+  crate::health::warn_if_ops_exposed(host, token.as_deref());
+  let state = Arc::new(ReconcilerServerState {
+    backend,
+    counters,
+    token,
+    ready_cache: Mutex::new(None),
+  });
   let router = Router::new()
     .route("/health", get(health_handler))
     .route("/ready", get(ready_handler))
@@ -510,6 +567,16 @@ pub async fn bind_reconciler_server(
     }
   });
   Ok((address, task))
+}
+
+/// Binds the reconciler's HTTP endpoints without a token.
+pub async fn bind_reconciler_server(
+  backend: Arc<dyn ReconcilerBackend>,
+  counters: Arc<ReconcilerCounters>,
+  host: &str,
+  port: u16,
+) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+  bind_reconciler_server_with_token(backend, counters, host, port, None).await
 }
 
 /// Port from `NUQ_RECONCILER_WORKER_PORT` (default 3012).
@@ -549,19 +616,26 @@ pub async fn run_reconciler(config: Config) -> Result<(), WorkerError> {
   let backend: Arc<dyn ReconcilerBackend> =
     Arc::new(RedisReconcilerBackend::new(store, redis, queue));
   let counters = Arc::new(ReconcilerCounters::default());
-  let host = config.host.clone();
-  let port = reconciler_port_from_env();
-  let server =
-    match bind_reconciler_server(Arc::clone(&backend), Arc::clone(&counters), &host, port).await {
-      Ok((address, task)) => {
-        tracing::info!(%address, "NuQ reconciler worker HTTP endpoints started");
-        Some(task)
-      }
-      Err(error) => {
-        tracing::error!(%error, port, "Failed to start NuQ reconciler worker HTTP server");
-        None
-      }
-    };
+  let ops = crate::health::OpsEndpointConfig::from_env();
+  let (host, port) = ops.bind_address(reconciler_port_from_env());
+  let server = match bind_reconciler_server_with_token(
+    Arc::clone(&backend),
+    Arc::clone(&counters),
+    &host,
+    port,
+    ops.token.clone(),
+  )
+  .await
+  {
+    Ok((address, task)) => {
+      tracing::info!(%address, "NuQ reconciler worker HTTP endpoints started");
+      Some(task)
+    }
+    Err(error) => {
+      tracing::error!(%error, port, "Failed to start NuQ reconciler worker HTTP server");
+      None
+    }
+  };
   let interval = reconciler_interval_from_env();
   run_reconciler_loop(backend, interval, counters, crate::shutdown_signal()).await;
   if let Some(server) = server {
@@ -592,6 +666,7 @@ mod tests {
   struct FakeReconcilerBackend {
     state: Mutex<FakeState>,
     crawl_repair_fail: std::sync::atomic::AtomicBool,
+    health_calls: AtomicU64,
   }
 
   impl FakeReconcilerBackend {
@@ -602,6 +677,7 @@ mod tests {
           ..FakeState::default()
         }),
         crawl_repair_fail: std::sync::atomic::AtomicBool::new(false),
+        health_calls: AtomicU64::new(0),
       }
     }
 
@@ -718,6 +794,7 @@ mod tests {
 
     fn health(&self) -> ReconcileFuture<'_, ()> {
       Box::pin(async move {
+        self.health_calls.fetch_add(1, Ordering::Relaxed);
         if self.state.lock().unwrap_or_else(|e| e.into_inner()).healthy {
           Ok(())
         } else {
@@ -858,6 +935,9 @@ mod tests {
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .healthy = false;
+    // The ready result is cached for READY_CACHE_TTL; wait it out so the
+    // backend's new state is observed.
+    tokio::time::sleep(READY_CACHE_TTL + Duration::from_millis(50)).await;
     let ready = client
       .get(format!("{base}/ready"))
       .send()
@@ -874,6 +954,80 @@ mod tests {
       .await
       .unwrap_or_default();
     assert!(metrics.contains("concurrency_queue_reconciler_runs_total 3"));
+    task.abort();
+  }
+
+  #[tokio::test]
+  async fn reconciler_ops_token_and_ready_cache_limit_backend_work() {
+    let backend = Arc::new(FakeReconcilerBackend::new());
+    let counters = Arc::new(ReconcilerCounters::default());
+    let (address, task) = bind_reconciler_server_with_token(
+      backend.clone(),
+      counters,
+      "127.0.0.1",
+      0,
+      Some("ops-secret".to_string()),
+    )
+    .await
+    .expect("bind reconciler server");
+    let client = reqwest::Client::new();
+    let base = format!("http://{address}");
+
+    // Liveness stays unauthenticated and cheap.
+    let health = client
+      .get(format!("{base}/health"))
+      .send()
+      .await
+      .expect("health request");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    for path in ["/metrics", "/ready"] {
+      let response = client
+        .get(format!("{base}{path}"))
+        .send()
+        .await
+        .expect("unauthenticated request");
+      assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "{path}"
+      );
+      let response = client
+        .get(format!("{base}{path}"))
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .expect("wrong token request");
+      assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "{path}"
+      );
+    }
+    assert_eq!(backend.health_calls.load(Ordering::Relaxed), 0);
+
+    let metrics = client
+      .get(format!("{base}/metrics"))
+      .bearer_auth("ops-secret")
+      .send()
+      .await
+      .expect("metrics request");
+    assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+
+    for _ in 0..3 {
+      let ready = client
+        .get(format!("{base}/ready"))
+        .bearer_auth("ops-secret")
+        .send()
+        .await
+        .expect("ready request");
+      assert_eq!(ready.status(), reqwest::StatusCode::OK);
+    }
+    assert_eq!(
+      backend.health_calls.load(Ordering::Relaxed),
+      1,
+      "ready probes within the cache TTL should share one backend health check"
+    );
     task.abort();
   }
 
