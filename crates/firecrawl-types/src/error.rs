@@ -13,6 +13,12 @@ use std::fmt;
 /// Every user-facing error code, ported verbatim from `lib/error.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
+  ThirdPartyDataTermsRequired,
+  ThirdPartyDataNotFound,
+  ThirdPartyDataUnsupportedUrl,
+  ThirdPartyDataUnsupportedOption,
+  ThirdPartyDataNotEnabled,
+  ThirdPartyDataEnrichmentNotEnabled,
   ScrapeCapacityExceeded,
   ScrapeUpstreamConnection,
   ScrapeTimeout,
@@ -43,23 +49,52 @@ pub enum ErrorCode {
   ScrapeMarkdownNotAvailable,
   ScrapeActionsNotSupported,
   AgentIndexOnly,
+  IndexDailyLimit,
+  ToolDiscoveryUnavailable,
   ScrapePromptInjectionDetected,
   ScrapePaywalledContent,
   ScrapeJsonContentTooLarge,
+  LlmNotConfigured,
+  UsOnlyUnavailable,
+  ZdrUnavailable,
+  SearchModeUnavailable,
+  ReservedCapacityUnavailable,
+  ParseUnsupportedOptions,
   UnsupportedFileType,
   CrawlDenial,
   UnsupportedSite,
   MapFailed,
   BadRequestInvalidJson,
   BadRequest,
+  CategoryRemoved,
   ConcurrencyQueueTimeout,
+  SafeModeBlocked,
   ScrapeSiteRestrictionBlocked,
+  UnsafeDomainBlocked,
+  ThreadNotFound,
+  ThreadBusy,
+  ThreadExpired,
+  ThreadsDisabled,
+  ExchangeNotEnabled,
+  AgentNotFound,
+  AgentStatusUnavailable,
+  ZdrThreadsUnsupported,
+  ZdrExpired,
+  ZdrNoSnapshots,
+  ZdrNotEnabled,
+  ZdrRetentionMisconfigured,
 }
 
 impl ErrorCode {
   /// The wire string, matching the original TypeScript constants exactly.
   pub const fn as_str(self) -> &'static str {
     match self {
+      Self::ThirdPartyDataTermsRequired => "THIRD_PARTY_DATA_TERMS_REQUIRED",
+      Self::ThirdPartyDataNotFound => "THIRD_PARTY_DATA_NOT_FOUND",
+      Self::ThirdPartyDataUnsupportedUrl => "THIRD_PARTY_DATA_UNSUPPORTED_URL",
+      Self::ThirdPartyDataUnsupportedOption => "THIRD_PARTY_DATA_UNSUPPORTED_OPTION",
+      Self::ThirdPartyDataNotEnabled => "THIRD_PARTY_DATA_NOT_ENABLED",
+      Self::ThirdPartyDataEnrichmentNotEnabled => "THIRD_PARTY_DATA_ENRICHMENT_NOT_ENABLED",
       Self::ScrapeCapacityExceeded => "SCRAPE_CAPACITY_EXCEEDED",
       Self::ScrapeUpstreamConnection => "SCRAPE_UPSTREAM_CONNECTION",
       Self::ScrapeTimeout => "SCRAPE_TIMEOUT",
@@ -90,17 +125,40 @@ impl ErrorCode {
       Self::ScrapeMarkdownNotAvailable => "SCRAPE_MARKDOWN_NOT_AVAILABLE",
       Self::ScrapeActionsNotSupported => "SCRAPE_ACTIONS_NOT_SUPPORTED",
       Self::AgentIndexOnly => "AGENT_INDEX_ONLY",
+      Self::IndexDailyLimit => "INDEX_DAILY_LIMIT",
+      Self::ToolDiscoveryUnavailable => "TOOL_DISCOVERY_UNAVAILABLE",
       Self::ScrapePromptInjectionDetected => "SCRAPE_PROMPT_INJECTION_DETECTED",
       Self::ScrapePaywalledContent => "SCRAPE_PAYWALLED_CONTENT",
       Self::ScrapeJsonContentTooLarge => "SCRAPE_JSON_CONTENT_TOO_LARGE",
+      Self::LlmNotConfigured => "LLM_NOT_CONFIGURED",
+      Self::UsOnlyUnavailable => "US_ONLY_UNAVAILABLE",
+      Self::ZdrUnavailable => "ZDR_UNAVAILABLE",
+      Self::SearchModeUnavailable => "SEARCH_MODE_UNAVAILABLE",
+      Self::ReservedCapacityUnavailable => "RESERVED_CAPACITY_UNAVAILABLE",
+      Self::ParseUnsupportedOptions => "PARSE_UNSUPPORTED_OPTIONS",
       Self::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
       Self::CrawlDenial => "CRAWL_DENIAL",
       Self::UnsupportedSite => "UNSUPPORTED_SITE",
       Self::MapFailed => "MAP_FAILED",
       Self::BadRequestInvalidJson => "BAD_REQUEST_INVALID_JSON",
       Self::BadRequest => "BAD_REQUEST",
+      Self::CategoryRemoved => "CATEGORY_REMOVED",
       Self::ConcurrencyQueueTimeout => "CONCURRENCY_QUEUE_TIMEOUT",
+      Self::SafeModeBlocked => "SAFE_MODE_BLOCKED",
       Self::ScrapeSiteRestrictionBlocked => "SCRAPE_SITE_RESTRICTION_BLOCKED",
+      Self::UnsafeDomainBlocked => "unsafe_domain_blocked",
+      Self::ThreadNotFound => "thread_not_found",
+      Self::ThreadBusy => "thread_busy",
+      Self::ThreadExpired => "thread_expired",
+      Self::ThreadsDisabled => "threads_disabled",
+      Self::ExchangeNotEnabled => "exchange_not_enabled",
+      Self::AgentNotFound => "agent_not_found",
+      Self::AgentStatusUnavailable => "agent_status_unavailable",
+      Self::ZdrThreadsUnsupported => "zdr_threads_unsupported",
+      Self::ZdrExpired => "zdr_expired",
+      Self::ZdrNoSnapshots => "zdr_no_snapshots",
+      Self::ZdrNotEnabled => "zdr_not_enabled",
+      Self::ZdrRetentionMisconfigured => "zdr_retention_misconfigured",
     }
   }
 
@@ -119,7 +177,46 @@ impl ErrorCode {
       | ScrapeDocumentFetchProxyError
       | ScrapeRacedRedirectError
       | MapFailed
-      | ConcurrencyQueueTimeout => FaultDomain::Platform,
+      | ConcurrencyQueueTimeout
+      | ToolDiscoveryUnavailable
+      | SearchModeUnavailable
+      | ReservedCapacityUnavailable
+      | AgentStatusUnavailable
+      | ZdrRetentionMisconfigured => FaultDomain::Platform,
+      ThirdPartyDataTermsRequired
+      | ThirdPartyDataNotFound
+      | ThirdPartyDataUnsupportedUrl
+      | ThirdPartyDataUnsupportedOption
+      | ThirdPartyDataNotEnabled
+      | ThirdPartyDataEnrichmentNotEnabled
+      | ScrapeJobCancelled
+      | ScrapeActionError
+      | ScrapeNoCachedData
+      | ScrapeLockdownCacheMiss
+      | ScrapeMarkdownNotAvailable
+      | ScrapeActionsNotSupported
+      | AgentIndexOnly
+      | IndexDailyLimit
+      | ScrapeJsonContentTooLarge
+      | LlmNotConfigured
+      | UsOnlyUnavailable
+      | ZdrUnavailable
+      | ParseUnsupportedOptions
+      | UnsupportedFileType
+      | BadRequestInvalidJson
+      | BadRequest
+      | CategoryRemoved
+      | UnsafeDomainBlocked
+      | ThreadNotFound
+      | ThreadBusy
+      | ThreadExpired
+      | ThreadsDisabled
+      | ExchangeNotEnabled
+      | AgentNotFound
+      | ZdrThreadsUnsupported
+      | ZdrExpired
+      | ZdrNoSnapshots
+      | ZdrNotEnabled => FaultDomain::Client,
       ScrapeUpstreamConnection
       | ScrapeAllEnginesFailed
       | ScrapeSslError
@@ -137,18 +234,8 @@ impl ErrorCode {
       | ScrapePaywalledContent
       | CrawlDenial
       | UnsupportedSite
+      | SafeModeBlocked
       | ScrapeSiteRestrictionBlocked => FaultDomain::TargetBlocked,
-      ScrapeJobCancelled
-      | ScrapeActionError
-      | ScrapeNoCachedData
-      | ScrapeLockdownCacheMiss
-      | ScrapeMarkdownNotAvailable
-      | ScrapeActionsNotSupported
-      | AgentIndexOnly
-      | ScrapeJsonContentTooLarge
-      | UnsupportedFileType
-      | BadRequestInvalidJson
-      | BadRequest => FaultDomain::Client,
     }
   }
 }
@@ -171,12 +258,15 @@ impl fmt::Display for ErrorCode {
 /// large-PDF job keeps processing server-side past the request's window.
 /// Ported from `scrapeTimeoutProcessingDetailsSchema`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TimeoutProcessing {
   pub state: TimeoutProcessingState,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub document_pages: Option<u32>,
   pub job_status: JobProcessingStatus,
   pub estimated_remaining_seconds: u64,
   pub retry_after_seconds: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub may_exceed_processing_window: Option<bool>,
 }
 
@@ -206,7 +296,7 @@ pub enum ScrapeRetryLimitReason {
 }
 
 impl ScrapeRetryLimitReason {
-  const fn as_str(self) -> &'static str {
+  pub const fn as_str(self) -> &'static str {
     match self {
       Self::Global => "global",
       Self::FeatureToggle => "feature_toggle",
@@ -217,10 +307,24 @@ impl ScrapeRetryLimitReason {
       Self::DocumentFetchProxy => "document_fetch_proxy",
     }
   }
+
+  pub fn from_wire(value: &str) -> Option<Self> {
+    Some(match value {
+      "global" => Self::Global,
+      "feature_toggle" => Self::FeatureToggle,
+      "feature_removal" => Self::FeatureRemoval,
+      "pdf_antibot" => Self::PdfAntibot,
+      "document_antibot" => Self::DocumentAntibot,
+      "pdf_fetch_proxy" => Self::PdfFetchProxy,
+      "document_fetch_proxy" => Self::DocumentFetchProxy,
+      _ => return None,
+    })
+  }
 }
 
 /// Retry counters serialized with the retry-limit error across the queue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ScrapeRetryStats {
   pub total_attempts: u32,
   pub add_feature_attempts: u32,
@@ -243,7 +347,7 @@ const JOB_CANCELLED_MESSAGE: &str = "This scrape was not completed because the p
 
 /// Every error the scrape pipeline can produce. Variants without an
 /// [`ErrorCode`] are internal control signals used by the engine waterfall.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ScrapeFailure {
   #[error("Scraping capacity is temporarily exhausted. Retry after a short delay.")]
   CapacityExceeded,
@@ -458,6 +562,27 @@ pub enum ScrapeFailure {
   #[error("{message}")]
   BadRequest { message: String },
 
+  /// `ExchangeRefusedError`: a definitive third-party data refusal carrying
+  /// one of the `THIRD_PARTY_DATA_*` codes.
+  #[error("{message}")]
+  ExchangeRefused { code: ErrorCode, message: String },
+
+  /// `LlmNotConfiguredError`.
+  #[error("{message}")]
+  LlmNotConfigured { message: String },
+
+  /// `UsOnlyUnavailableError`.
+  #[error("{message}")]
+  UsOnlyUnavailable { message: String },
+
+  /// `SearchModeUnavailableError`.
+  #[error("Search with this data retention mode is temporarily unavailable.")]
+  SearchModeUnavailable { message: Option<String> },
+
+  /// `ReservedCapacityUnavailableError`.
+  #[error("PDF processing is unavailable for this team's configuration. Please retry later.")]
+  ReservedCapacityUnavailable { message: Option<String> },
+
   // --- control signals (no error code) -------------------------------------
   /// `AddFeatureError`: the engine discovered features it needs enabled.
   #[error("New feature flags have been discovered: {}", feature_flags.join(", "))]
@@ -527,6 +652,11 @@ impl ScrapeFailure {
         ErrorCode::ScrapeRetryLimit
       }
       BadRequest { .. } => ErrorCode::BadRequest,
+      ExchangeRefused { code, .. } => *code,
+      LlmNotConfigured { .. } => ErrorCode::LlmNotConfigured,
+      UsOnlyUnavailable { .. } => ErrorCode::UsOnlyUnavailable,
+      SearchModeUnavailable { .. } => ErrorCode::SearchModeUnavailable,
+      ReservedCapacityUnavailable { .. } => ErrorCode::ReservedCapacityUnavailable,
       AddFeature { .. }
       | RemoveFeature { .. }
       | EngineSniped
@@ -561,6 +691,10 @@ impl ScrapeFailure {
         | DocumentAntibot
         | DocumentFetchProxy
         | AgentIndexOnly
+        | ExchangeRefused { .. }
+        | UsOnlyUnavailable { .. }
+        | SearchModeUnavailable { .. }
+        | ReservedCapacityUnavailable { .. }
         | AddFeature { .. }
         | RemoveFeature { .. }
     )
@@ -581,7 +715,13 @@ impl ScrapeFailure {
   /// Whether JSON extraction must rethrow this instead of warning.
   /// Ported from `propagateFromExtraction`.
   pub fn propagates_from_extraction(&self) -> bool {
-    matches!(self, ScrapeFailure::PaywalledContent { .. })
+    matches!(
+      self,
+      ScrapeFailure::PaywalledContent { .. }
+        | ScrapeFailure::LlmNotConfigured { .. }
+        | ScrapeFailure::UsOnlyUnavailable { .. }
+        | ScrapeFailure::SearchModeUnavailable { .. }
+    )
   }
 
   /// The HTTP status for API responses carrying this error, if prescribed.
@@ -599,6 +739,24 @@ impl ScrapeFailure {
       }
       BadRequest { .. } => Some(400),
       Sitemap { .. } => None,
+      ExchangeRefused { code, .. } => Some(match code {
+        ErrorCode::ThirdPartyDataNotFound => 404,
+        ErrorCode::ThirdPartyDataUnsupportedUrl => 400,
+        ErrorCode::ThirdPartyDataNotEnabled | ErrorCode::ThirdPartyDataEnrichmentNotEnabled => 403,
+        _ => 400,
+      }),
+      LlmNotConfigured { .. } => Some(400),
+      UsOnlyUnavailable { .. } => Some(403),
+      SearchModeUnavailable { .. } => Some(503),
+      ReservedCapacityUnavailable { .. } => Some(403),
+      _ => None,
+    }
+  }
+
+  /// `retryAfterSeconds` declared by the error class, when any.
+  pub fn retry_after_seconds(&self) -> Option<u64> {
+    match self {
+      ScrapeFailure::SearchModeUnavailable { .. } => Some(60),
       _ => None,
     }
   }
@@ -625,6 +783,12 @@ impl ScrapeFailure {
         message.clone().unwrap_or_else(|| self.to_string())
       }
       ScrapeFailure::JsonContentTooLarge { message } => {
+        message.clone().unwrap_or_else(|| self.to_string())
+      }
+      ScrapeFailure::SearchModeUnavailable { message } => {
+        message.clone().unwrap_or_else(|| self.to_string())
+      }
+      ScrapeFailure::ReservedCapacityUnavailable { message } => {
         message.clone().unwrap_or_else(|| self.to_string())
       }
       _ => self.to_string(),

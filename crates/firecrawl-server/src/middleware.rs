@@ -19,6 +19,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use firecrawl_types::error::ErrorCode;
 use firecrawl_types::net::redact_url;
+use firecrawl_types::options::ValidationIssue;
 use firecrawl_types::{Config, ScrapeFailure};
 use uuid::Uuid;
 
@@ -277,6 +278,11 @@ pub enum ApiError {
   },
   /// 400 with `code: "BAD_REQUEST"` (the zod failure shape of `index.ts`).
   BadRequest { message: String },
+  /// 400 `BAD_REQUEST` with the aggregated zod-style issues in `details`,
+  /// rendered by `validationErrorHandler` (`lib/validation-error-handler.ts`).
+  Validation { issues: Vec<ValidationIssue> },
+  /// 429 `{success:false, error}` for `QueueFullError` (`lib/queue-full-error.ts`).
+  QueueFull { message: String },
   /// 400 with `code: "BAD_REQUEST_INVALID_JSON"` (the body-parser
   /// `SyntaxError` branch of `index.ts`).
   InvalidJson,
@@ -314,6 +320,39 @@ impl From<ScrapeFailure> for ApiError {
   }
 }
 
+impl From<firecrawl_queue::QueueFullError> for ApiError {
+  fn from(error: firecrawl_queue::QueueFullError) -> Self {
+    Self::QueueFull {
+      message: error.message(),
+    }
+  }
+}
+
+impl From<firecrawl_queue::QueueError> for ApiError {
+  fn from(error: firecrawl_queue::QueueError) -> Self {
+    match error {
+      firecrawl_queue::QueueError::QueueFull(error) => Self::from(error),
+      other => Self::Internal {
+        message: other.to_string(),
+      },
+    }
+  }
+}
+
+/// `validationErrorHandler`'s message choice for an aggregated issue list:
+/// unknown keys get the strict-body sentence, a leading `custom` issue uses
+/// its own message, and everything else is the generic `"Bad Request"`.
+pub fn validation_error_message(issues: &[ValidationIssue]) -> String {
+  if issues.iter().any(|issue| issue.code == "unrecognized_keys") {
+    "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+      .to_string()
+  } else if issues.first().is_some_and(|issue| issue.code == "custom") {
+    issues[0].message.clone()
+  } else {
+    "Bad Request".to_string()
+  }
+}
+
 impl From<JsonRejection> for ApiError {
   fn from(rejection: JsonRejection) -> Self {
     // The original distinguishes malformed JSON (body-parser SyntaxError ->
@@ -344,6 +383,30 @@ impl IntoResponse for ApiError {
           error: message.clone(),
           ..ErrorResponse::plain(String::new())
         }),
+      )
+        .into_response(),
+      Self::Validation { issues } => {
+        if issues
+          .iter()
+          .any(|issue| issue.message == "URL uses unsupported protocol")
+        {
+          tracing::warn!("Unsupported protocol error");
+        }
+        let error = validation_error_message(issues);
+        (
+          StatusCode::BAD_REQUEST,
+          Json(ErrorResponse {
+            code: Some("BAD_REQUEST".to_string()),
+            error,
+            details: serde_json::to_value(issues).ok(),
+            ..ErrorResponse::plain(String::new())
+          }),
+        )
+          .into_response()
+      }
+      Self::QueueFull { message } => (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ErrorResponse::plain(message.clone())),
       )
         .into_response(),
       Self::InvalidJson => (
@@ -429,6 +492,11 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
         axum::http::HeaderValue::from_static("1"),
       );
     }
+    if let Some(retry_after) = failure.retry_after_seconds()
+      && let Ok(value) = retry_after.to_string().parse()
+    {
+      response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
     return response;
   }
 
@@ -475,7 +543,6 @@ pub fn scrape_failure_response(failure: &ScrapeFailure, job_id: Option<String>) 
     code,
     error: message,
     details,
-    retry_after_seconds: retry_after,
     job_id,
     ..ErrorResponse::plain(String::new())
   };
@@ -529,36 +596,45 @@ where
 }
 
 /// Parses a request body whose schema is strict in the original: keys outside
-/// `keys` are refused, so a misspelled option is not silently ignored.
+/// `keys` are refused, so a misspelled option is not silently ignored. Every
+/// unknown key is aggregated into the `details` issues array.
 pub fn parse_strict<T: serde::de::DeserializeOwned>(
   body: serde_json::Value,
   keys: &[&[&str]],
 ) -> Result<T, ApiError> {
-  check_keys(&body, keys)?;
+  let mut issues = check_keys(&body, keys, vec![]);
   if let Some(scrape_options) = body.get("scrapeOptions") {
-    check_keys(scrape_options, &[firecrawl_types::ScrapeOptions::KEYS])?;
+    issues.extend(check_keys(
+      scrape_options,
+      &[firecrawl_types::ScrapeOptions::KEYS],
+      vec![serde_json::Value::String("scrapeOptions".to_string())],
+    ));
   }
-  serde_json::from_value(body).map_err(|_| ApiError::BadRequest {
-    message: "Bad Request".to_string(),
+  if !issues.is_empty() {
+    return Err(ApiError::Validation { issues });
+  }
+  serde_json::from_value(body).map_err(|error| ApiError::Validation {
+    issues: vec![ValidationIssue::custom(vec![], error.to_string())],
   })
 }
 
-fn check_keys(value: &serde_json::Value, keys: &[&[&str]]) -> Result<(), ApiError> {
-  let unknown: Vec<&str> = value
+fn check_keys(
+  value: &serde_json::Value,
+  keys: &[&[&str]],
+  path: Vec<serde_json::Value>,
+) -> Vec<ValidationIssue> {
+  let unknown: Vec<String> = value
     .as_object()
     .into_iter()
     .flat_map(|fields| fields.keys())
-    .map(String::as_str)
-    .filter(|key| !keys.iter().any(|known| known.contains(key)))
+    .filter(|key| !keys.iter().any(|known| known.contains(&key.as_str())))
+    .cloned()
     .collect();
   if unknown.is_empty() {
-    return Ok(());
+    Vec::new()
+  } else {
+    vec![ValidationIssue::unrecognized_keys(path, unknown)]
   }
-  Err(ApiError::BadRequest {
-    message:
-      "Unrecognized key in body -- please review the v2 API documentation for request body changes"
-        .to_string(),
-  })
 }
 
 #[cfg(test)]
@@ -583,11 +659,511 @@ mod tests {
     let keys: &[&[&str]] = &[&["url", "scrapeOptions"]];
     let parse = |body| parse_strict::<serde_json::Value>(body, keys);
     assert!(parse(serde_json::json!({ "url": "x", "scrapeOptions": { "waitFor": 1 } })).is_ok());
-    let refused = parse(serde_json::json!({ "url": "x", "maxDepth": 1 }));
-    assert!(
-      matches!(refused, Err(ApiError::BadRequest { message }) if message.starts_with("Unrecognized key in body"))
+    let refused = parse(serde_json::json!({ "url": "x", "maxDepth": 1, "bogus": true }));
+    match refused {
+      Err(ApiError::Validation { issues }) => {
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "unrecognized_keys");
+        assert_eq!(issues[0].path, Vec::<serde_json::Value>::new());
+        assert_eq!(
+          issues[0].keys.as_deref(),
+          Some(&["maxDepth".to_string(), "bogus".to_string()][..])
+        );
+        assert_eq!(
+          validation_error_message(&issues),
+          "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+        );
+      }
+      other => panic!("expected validation issues, got {other:?}"),
+    }
+    match parse(serde_json::json!({ "url": "x", "scrapeOptions": { "formatz": [] } })) {
+      Err(ApiError::Validation { issues }) => {
+        assert_eq!(issues[0].code, "unrecognized_keys");
+        assert_eq!(issues[0].path, vec![serde_json::json!("scrapeOptions")]);
+      }
+      other => panic!("expected nested validation issues, got {other:?}"),
+    }
+  }
+
+  async fn response_json(response: Response) -> serde_json::Value {
+    let (parts, body) = response.into_parts();
+    drop(parts);
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+      .await
+      .ok()
+      .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+  }
+
+  #[tokio::test]
+  async fn validation_aggregates_multiple_nested_field_paths_in_order() {
+    let body = serde_json::json!({
+      "url": "https://example.com",
+      "timeout": 500,
+      "waitFor": "123",
+      "viewport": { "width": 100, "height": 5000, "extra": 1 },
+      "formats": [
+        "markdown",
+        "markdown",
+        { "type": "screenshot", "quality": 0, "fullPage": true, "selector": "#x" },
+        { "type": "network", "urls": ["ftp://bad"] },
+        { "type": "unknown" }
+      ],
+      "actions": [
+        { "type": "wait", "milliseconds": 10, "selector": "#x" },
+        { "type": "scroll", "maxScrolls": 0 }
+      ],
+      "proxy": "stealth",
+      "checkPromptInjection": "yes",
+      "mystery": true
+    });
+    let issues = firecrawl_types::options::validate_scrape_request_wire(&body);
+    let paths: Vec<Vec<serde_json::Value>> =
+      issues.iter().map(|issue| issue.path.clone()).collect();
+    assert_eq!(
+      paths,
+      vec![
+        vec![
+          serde_json::json!("formats"),
+          serde_json::json!(2),
+          serde_json::json!("quality")
+        ],
+        vec![
+          serde_json::json!("formats"),
+          serde_json::json!(2),
+          serde_json::json!("selector")
+        ],
+        vec![
+          serde_json::json!("formats"),
+          serde_json::json!(3),
+          serde_json::json!("urls"),
+          serde_json::json!(0)
+        ],
+        vec![
+          serde_json::json!("formats"),
+          serde_json::json!(4),
+          serde_json::json!("type")
+        ],
+        vec![serde_json::json!("formats")],
+        vec![serde_json::json!("timeout")],
+        vec![serde_json::json!("waitFor")],
+        vec![serde_json::json!("viewport")],
+        vec![serde_json::json!("viewport"), serde_json::json!("width")],
+        vec![serde_json::json!("viewport"), serde_json::json!("height")],
+        vec![serde_json::json!("actions"), serde_json::json!(0)],
+        vec![
+          serde_json::json!("actions"),
+          serde_json::json!(1),
+          serde_json::json!("maxScrolls")
+        ],
+        vec![serde_json::json!("proxy")],
+        vec![serde_json::json!("checkPromptInjection")],
+        vec![]
+      ]
     );
-    assert!(parse(serde_json::json!({ "url": "x", "scrapeOptions": { "formatz": [] } })).is_err());
+    assert!(issues.iter().any(|issue| issue.code == "unrecognized_keys"
+      && issue.keys.as_deref() == Some(&["mystery".to_string()][..])));
+    assert!(
+      issues
+        .iter()
+        .any(|issue| issue.path == vec![serde_json::json!("timeout")] && issue.code == "too_small")
+    );
+    assert!(issues.iter().any(|issue| {
+      issue
+        .message
+        .contains("You may only specify one markdown format")
+    }));
+
+    let response = ApiError::Validation {
+      issues: issues.clone(),
+    }
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = response_json(response).await;
+    assert_eq!(json["success"], serde_json::json!(false));
+    assert_eq!(json["code"], serde_json::json!("BAD_REQUEST"));
+    assert_eq!(
+      json["error"],
+      serde_json::json!(
+        "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+      )
+    );
+    assert_eq!(
+      json["details"],
+      serde_json::to_value(&issues).expect("issues serialize")
+    );
+  }
+
+  #[tokio::test]
+  async fn validation_uses_first_custom_issue_message_and_logs_unsupported_protocol() {
+    let issues = firecrawl_types::options::validate_scrape_request_wire(
+      &serde_json::json!({ "url": "ftp://secret.example/private", "timeout": 1000 }),
+    );
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code, "custom");
+    assert_eq!(issues[0].message, "URL uses unsupported protocol");
+    assert_eq!(issues[0].path, vec![serde_json::json!("url")]);
+    let response = ApiError::Validation { issues }.into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = response_json(response).await;
+    assert_eq!(
+      json["error"],
+      serde_json::json!("URL uses unsupported protocol")
+    );
+    assert_eq!(
+      json["details"],
+      serde_json::json!([{ "code": "custom", "path": ["url"], "message": "URL uses unsupported protocol" }])
+    );
+  }
+
+  #[tokio::test]
+  async fn queue_full_renders_429_plain_envelope() {
+    let error = firecrawl_queue::QueueFullError::new(10, 10);
+    let message = error.message();
+    let response = ApiError::from(error.clone()).into_response();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let json = response_json(response).await;
+    assert_eq!(
+      json,
+      serde_json::json!({ "success": false, "error": message })
+    );
+    assert!(json.get("code").is_none());
+    let via_queue_error = ApiError::from(firecrawl_queue::QueueError::QueueFull(error));
+    let response = via_queue_error.into_response();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+      response_json(response).await,
+      serde_json::json!({ "success": false, "error": message })
+    );
+  }
+
+  #[tokio::test]
+  async fn scrape_failure_fixtures_match_public_envelopes() {
+    use firecrawl_types::error::{ErrorCode, ScrapeRetryLimitReason, ScrapeRetryStats};
+    let stats = ScrapeRetryStats::default();
+    let cases: Vec<(ScrapeFailure, u16, Option<serde_json::Value>)> = vec![
+      (ScrapeFailure::CapacityExceeded, 503, None),
+      (ScrapeFailure::UpstreamConnection, 502, None),
+      (ScrapeFailure::Timeout { processing: None }, 408, None),
+      (ScrapeFailure::ConcurrencyQueueTimeout, 408, None),
+      (
+        ScrapeFailure::Unknown {
+          inner: "boom".to_string(),
+        },
+        500,
+        None,
+      ),
+      (ScrapeFailure::MapTimeout, 408, None),
+      (
+        ScrapeFailure::MapFailed {
+          message: "Map failed".to_string(),
+        },
+        500,
+        None,
+      ),
+      (ScrapeFailure::RacedRedirect, 500, None),
+      (
+        ScrapeFailure::Sitemap {
+          message: "Sitemap failed".to_string(),
+        },
+        500,
+        None,
+      ),
+      (
+        ScrapeFailure::CrawlDenial {
+          reason: "Blocked by robots.txt".to_string(),
+          robots_blocked_url: Some("https://example.com/private".to_string()),
+        },
+        500,
+        None,
+      ),
+      (ScrapeFailure::UnsupportedSite, 403, None),
+      (
+        ScrapeFailure::MarkdownNotAvailable {
+          message: "markdown missing".to_string(),
+        },
+        422,
+        None,
+      ),
+      (
+        ScrapeFailure::ActionsNotSupported {
+          message: "actions unsupported".to_string(),
+        },
+        400,
+        None,
+      ),
+      (
+        ScrapeFailure::NoEnginesLeft {
+          engines: "fetch".to_string(),
+        },
+        500,
+        None,
+      ),
+      (ScrapeFailure::ssl(false, false), 500, None),
+      (ScrapeFailure::site("ERR_TIMED_OUT"), 500, None),
+      (ScrapeFailure::ProxySelection, 500, None),
+      (ScrapeFailure::SiteRestriction, 500, None),
+      (
+        ScrapeFailure::Action {
+          error_code: "E1".to_string(),
+        },
+        500,
+        None,
+      ),
+      (
+        ScrapeFailure::unsupported_file("File exceeds size limit: 10MB"),
+        422,
+        None,
+      ),
+      (
+        ScrapeFailure::unsupported_file("application/zip"),
+        500,
+        None,
+      ),
+      (ScrapeFailure::PdfAntibot, 500, None),
+      (ScrapeFailure::PdfFetchProxy, 500, None),
+      (ScrapeFailure::pdf_insufficient_time(100, 60_000), 500, None),
+      (
+        ScrapeFailure::DnsResolution {
+          hostname: "gone.example".to_string(),
+        },
+        200,
+        None,
+      ),
+      (ScrapeFailure::NoCachedData, 404, None),
+      (ScrapeFailure::LockdownMiss, 404, None),
+      (
+        ScrapeFailure::ZdrViolation {
+          feature: "screenshot".to_string(),
+        },
+        500,
+        None,
+      ),
+      (
+        ScrapeFailure::PdfOcrRequired {
+          pdf_kind: "scanned".to_string(),
+        },
+        500,
+        None,
+      ),
+      (ScrapeFailure::PdfPrefetchFailed, 500, None),
+      (ScrapeFailure::DocumentAntibot, 500, None),
+      (ScrapeFailure::DocumentFetchProxy, 500, None),
+      (ScrapeFailure::DocumentPrefetchFailed, 500, None),
+      (
+        ScrapeFailure::AgentIndexOnly,
+        403,
+        Some(serde_json::json!({
+          "sponsor_status": "pending",
+          "login_url": "https://firecrawl.dev/signin"
+        })),
+      ),
+      (
+        ScrapeFailure::PromptInjectionDetected { message: None },
+        403,
+        None,
+      ),
+      (ScrapeFailure::PaywalledContent { message: None }, 403, None),
+      (
+        ScrapeFailure::JsonContentTooLarge { message: None },
+        400,
+        None,
+      ),
+      (ScrapeFailure::JobCancelled, 500, None),
+      (
+        ScrapeFailure::ScrapeRetryLimit {
+          reason: ScrapeRetryLimitReason::Global,
+          stats,
+        },
+        500,
+        None,
+      ),
+      (
+        ScrapeFailure::BadRequest {
+          message: "bad".to_string(),
+        },
+        400,
+        None,
+      ),
+      (
+        ScrapeFailure::ExchangeRefused {
+          code: ErrorCode::ThirdPartyDataNotFound,
+          message: "missing".to_string(),
+        },
+        404,
+        None,
+      ),
+      (
+        ScrapeFailure::ExchangeRefused {
+          code: ErrorCode::ThirdPartyDataUnsupportedUrl,
+          message: "unsupported".to_string(),
+        },
+        400,
+        None,
+      ),
+      (
+        ScrapeFailure::ExchangeRefused {
+          code: ErrorCode::ThirdPartyDataNotEnabled,
+          message: "disabled".to_string(),
+        },
+        403,
+        None,
+      ),
+      (
+        ScrapeFailure::ExchangeRefused {
+          code: ErrorCode::ThirdPartyDataEnrichmentNotEnabled,
+          message: "enrichment".to_string(),
+        },
+        403,
+        None,
+      ),
+      (
+        ScrapeFailure::LlmNotConfigured {
+          message: "llm missing".to_string(),
+        },
+        400,
+        None,
+      ),
+      (
+        ScrapeFailure::UsOnlyUnavailable {
+          message: "us only".to_string(),
+        },
+        403,
+        None,
+      ),
+      (
+        ScrapeFailure::SearchModeUnavailable { message: None },
+        503,
+        None,
+      ),
+      (
+        ScrapeFailure::ReservedCapacityUnavailable { message: None },
+        403,
+        None,
+      ),
+    ];
+    for (failure, expected_status, extra_fields) in cases {
+      let expected_code = failure.code().map(|code| code.as_str().to_string());
+      let expected_message = failure.message();
+      let response = scrape_failure_response(&failure, None);
+      assert_eq!(
+        response.status().as_u16(),
+        expected_status,
+        "{failure:?} status"
+      );
+      if matches!(failure, ScrapeFailure::SearchModeUnavailable { .. }) {
+        assert_eq!(
+          response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+          Some("60")
+        );
+      }
+      let json = response_json(response).await;
+      assert_eq!(json["success"], serde_json::json!(false), "{failure:?}");
+      assert_eq!(
+        json["code"],
+        serde_json::json!(expected_code),
+        "{failure:?}"
+      );
+      assert_eq!(
+        json["error"],
+        serde_json::json!(expected_message),
+        "{failure:?}"
+      );
+      if let Some(extra) = extra_fields {
+        for (key, value) in extra.as_object().expect("extra object") {
+          assert_eq!(json.get(key), Some(value), "{failure:?} field {key}");
+        }
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn escaped_control_signals_and_invalid_json_render_unknown_error_envelopes() {
+    let response = scrape_failure_response(
+      &ScrapeFailure::AddFeature {
+        feature_flags: vec!["stealth".to_string()],
+      },
+      Some("job-1".to_string()),
+    );
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json = response_json(response).await;
+    assert_eq!(json["success"], serde_json::json!(false));
+    assert_eq!(json["code"], serde_json::json!("UNKNOWN_ERROR"));
+    assert_eq!(json["jobId"], serde_json::json!("job-1"));
+    assert!(
+      json["error"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("An error occurred. Please check your logs"))
+    );
+
+    let response = ApiError::InvalidJson.into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+      response_json(response).await,
+      serde_json::json!({
+        "success": false,
+        "code": "BAD_REQUEST_INVALID_JSON",
+        "error": "Bad request, malformed JSON"
+      })
+    );
+
+    let response = ApiError::Internal {
+      message: error_contact("err-1"),
+    }
+    .into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+      response_json(response).await,
+      serde_json::json!({
+        "success": false,
+        "code": "UNKNOWN_ERROR",
+        "error": "An error occurred. Please check your logs for more details. Error ID: err-1"
+      })
+    );
+  }
+
+  #[tokio::test]
+  async fn timeout_processing_details_use_camel_case_public_fields() {
+    use firecrawl_types::error::{JobProcessingStatus, TimeoutProcessing, TimeoutProcessingState};
+    let processing = TimeoutProcessing {
+      state: TimeoutProcessingState::ProcessingContinues,
+      document_pages: Some(700),
+      job_status: JobProcessingStatus::Running,
+      estimated_remaining_seconds: 840,
+      retry_after_seconds: 600,
+      may_exceed_processing_window: Some(true),
+    };
+    let failure = ScrapeFailure::Timeout {
+      processing: Some(processing),
+    };
+    let response = scrape_failure_response(&failure, None);
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+      response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()),
+      Some("600")
+    );
+    let json = response_json(response).await;
+    assert_eq!(
+      json["details"],
+      serde_json::json!({
+        "state": "processing_continues",
+        "documentPages": 700,
+        "jobStatus": "running",
+        "estimatedRemainingSeconds": 840,
+        "retryAfterSeconds": 600,
+        "mayExceedProcessingWindow": true
+      })
+    );
+    assert!(
+      json.get("retry_after_seconds").is_none(),
+      "scrape.ts carries the retry hint in details and Retry-After, not the body"
+    );
   }
 
   #[test]

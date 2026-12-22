@@ -30,15 +30,19 @@ pub mod queue;
 pub mod registry;
 
 pub use crawl_store::{CrawlJobRef, CrawlStore, StoredCrawl, connect_redis};
-pub use error::QueueError;
+pub use error::{
+  BoundedQueue, QUEUE_FULL_ERROR_NAME, QueueError, QueueFullError, QueueFullWire, QueueSlot,
+};
 pub use idempotency::IdempotencyStore;
 pub use job::{
   CrawlDelay, JobCrawlerOptions, JobMode, JobName, ScrapeJobData, ScrapeJobInternal, SitemapFetch,
   SitemapMode, V1OriginalFormat, WebhookConfig, WebhookEvent,
 };
 pub use priority::{
-  BATCH_JOB_PRIORITY, CRAWL_JOB_PRIORITY, DEFAULT_JOB_PRIORITY, LARGE_BATCH_JOB_PRIORITY,
-  SCRAPE_JOB_PRIORITY, resolve_job_priority,
+  AsyncResolver, BATCH_JOB_PRIORITY, CRAWL_JOB_PRIORITY, DEFAULT_JOB_PRIORITY, JobPriorityContext,
+  LARGE_BATCH_JOB_PRIORITY, MAX_JOB_PRIORITY, PriorityFuture, SCRAPE_JOB_PRIORITY,
+  install_priority_resolver, resolve_job_priority, resolve_job_priority_reporting,
+  resolve_job_priority_with_resolver,
 };
 pub use queue::{
   CRAWL_QUEUE_NAME, CRAWL_STATUS_QUEUE_NAME, PRECRAWL_QUEUE_NAME, QueueService, SCRAPE_QUEUE_NAME,
