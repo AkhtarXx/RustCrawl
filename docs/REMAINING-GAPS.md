@@ -119,6 +119,8 @@ The file inventory and historical measurements retain their original pins. Subse
 - The search path retries positive site filters by host when a requested path yields no hits. Exclusions and URL/title predicates still apply. The document engine now emits the unsupported-file error only when a known document reaches the converter and its input format is unrecognized.
 - The API and worker reject FoundationDB configuration before opening BullMQ. This prevents an upstream FDB deployment from starting on an unintended Redis queue. A live FoundationDB client and NuQ worker remain required for the backend claim.
 
+The [22 December candidate report](VERIFICATION-57438CE.md) records the subsequent 65/74 default and 72/74 source-PDF replay, and verified 100,000 pending requests per stack on the pinned candidate binaries. The grouped PDF header passed in the source-PDF profile. The historical comparisons below retain the original scores.
+
 ## API replay and intentional differences
 
 The historical replay compares 74 normalized cases. Keep the original comparison intact and publish a second semantic check where appropriate. The following groups account for all eleven differences recorded before runtime 1e12d9c.

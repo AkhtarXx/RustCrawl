@@ -1,5 +1,9 @@
 # Performance and correctness
 
+## 22 December candidate measurements
+
+[Candidate 57438ce](VERIFICATION-57438CE.md) was tested with two 74-case profiles, a 511-page extraction comparison and verified 100,000 pending requests per stack. The report identifies the exact tested binaries and a later search deadline fix.
+
 ## Current release
 
 The [1e12d9c comparison](VERIFICATION-1E12D9C.md) reports two 100k bursts with confirmed client overlap per stack, two unheld bursts, a 511-page extraction evaluation and two 74-case replays.

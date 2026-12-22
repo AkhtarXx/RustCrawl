@@ -1,0 +1,2452 @@
+{
+  "runtime": "57438ce8a87e2ded8c92a9ce541a2277a98bb00e",
+  "rust_source_archive_sha256": "61735389557186e93d57c99813ba033ef9dfe7f50340f79bfb56b7062796c015",
+  "firecrawl_api_image": "ghcr.io/firecrawl/firecrawl@sha256:2c4391853529d581af5f961d492353c755ba5b1d78b3aa994480cbb42c595f4f",
+  "playwright_image": "ghcr.io/firecrawl/playwright-service@sha256:b862474848d057db0c28d049576f0906706d16cac1ae390fa60ce49ee3e69c0e",
+  "topology": "Ten standard-4 workers, one independent process on each API host, HTTP/1.1 loopback with a controlled fixture",
+  "binary_sha256": {
+    "firecrawl-api": "91f3d9001a8ffe788a3071c924f0c9dbcc699b624d25008875c18b58def93440",
+    "firecrawl-worker": "2aad01cd4a388e3947b5e44490b0f1a3ebd7434dff6e9c682d145c8bfa8be80b",
+    "firecrawl-browser": "2aa8daa077cf10910535742978ef69c263210cfddc1b08282650ce79a0d317d6"
+  },
+  "parity74": {
+    "complete": true,
+    "total": 74,
+    "matches": 65,
+    "mismatches": 9,
+    "rows": [
+      {
+        "case": "root",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown path",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "wrong method",
+        "match": true,
+        "original_status": 405,
+        "rust_status": 405,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape default",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape all text formats",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape meta tags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape rich page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape full content",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "includeTags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "excludeTags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "attributes",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "rawBase64",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "404 page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "500 page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "json response",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "plain text",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "redirect",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "no scheme",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "screenshot no browser",
+        "match": false,
+        "original_status": 500,
+        "rust_status": 200,
+        "differences": [
+          "HTTP 500 <> 200",
+          ".code",
+          ".data",
+          ".error",
+          ".success"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "actions no browser",
+        "match": false,
+        "original_status": 400,
+        "rust_status": 500,
+        "differences": [
+          "HTTP 400 <> 500",
+          ".code",
+          ".error"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "pdf url",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".data.markdown"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "docx url",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "bad url",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "localhost",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 400,
+        "differences": [
+          "HTTP 200 <> 400",
+          ".code",
+          ".data",
+          ".error",
+          ".success"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "ftp",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "missing url",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown format",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "short timeout",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor too long",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor over half",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "two screenshots",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "rawBase64 combined",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "timeout hit",
+        "match": true,
+        "original_status": 408,
+        "rust_status": 408,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unresolvable",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 500,
+        "differences": [
+          "HTTP 200 <> 500",
+          ".code",
+          ".data",
+          ".error",
+          ".success"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "invalid json",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map search",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map limit",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map only",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map skip",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map ignored option",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map bad limit",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "search bad key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "search no query",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse formats",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse pdf",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".data.markdown"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "parse tables pdf",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".data.markdown"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "parse docx",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse .PDF",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".data.markdown"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "parse unsupported",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl status bad id",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl status unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "errors unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape status unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "ongoing",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "concurrency",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "queue status",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".mostRecentSuccess"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "crawl bad regex",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl bad delay",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl unknown key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl bad webhook",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl ignoring robots",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl skip sitemap",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl only sitemap",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl depth 0",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl excludePaths",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl includePaths",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl blocked start",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl failing page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "batch",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "batch with bad url",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      }
+    ]
+  },
+  "hardening": {
+    "original": {
+      "accuracy": {
+        "passed": 28,
+        "total": 29,
+        "seconds": 5.649,
+        "successful_per_second": 4.96,
+        "p50_ms": 103.98,
+        "p95_ms": 656.29,
+        "max_ms": 1010.55,
+        "statuses": {
+          "200": 25,
+          "400": 2,
+          "408": 1,
+          "500": 1
+        },
+        "rows": [
+          {
+            "case": "rich-main",
+            "status": 200,
+            "code": null,
+            "ms": 100.45,
+            "response_bytes": 1147,
+            "markdown_chars": 599,
+            "errors": []
+          },
+          {
+            "case": "rich-full",
+            "status": 200,
+            "code": null,
+            "ms": 96.97,
+            "response_bytes": 1240,
+            "markdown_chars": 684,
+            "errors": []
+          },
+          {
+            "case": "links-base",
+            "status": 200,
+            "code": null,
+            "ms": 100.32,
+            "response_bytes": 1207,
+            "markdown_chars": 599,
+            "errors": []
+          },
+          {
+            "case": "unicode-and-entities",
+            "status": 200,
+            "code": null,
+            "ms": 102.44,
+            "response_bytes": 585,
+            "markdown_chars": 101,
+            "errors": []
+          },
+          {
+            "case": "malformed-markup",
+            "status": 200,
+            "code": null,
+            "ms": 98.94,
+            "response_bytes": 518,
+            "markdown_chars": 93,
+            "errors": []
+          },
+          {
+            "case": "scope-and-collapsible",
+            "status": 200,
+            "code": null,
+            "ms": 96.99,
+            "response_bytes": 931,
+            "markdown_chars": 549,
+            "errors": []
+          },
+          {
+            "case": "include-selector",
+            "status": 200,
+            "code": null,
+            "ms": 99.82,
+            "response_bytes": 504,
+            "markdown_chars": 130,
+            "errors": []
+          },
+          {
+            "case": "deep-dom-900",
+            "status": 200,
+            "code": null,
+            "ms": 331.41,
+            "response_bytes": 761,
+            "markdown_chars": 385,
+            "errors": []
+          },
+          {
+            "case": "wide-dom-5000",
+            "status": 200,
+            "code": null,
+            "ms": 288.4,
+            "response_bytes": 60633,
+            "markdown_chars": 60257,
+            "errors": []
+          },
+          {
+            "case": "bulk-1350",
+            "status": 200,
+            "code": null,
+            "ms": 218.77,
+            "response_bytes": 181374,
+            "markdown_chars": 178225,
+            "errors": []
+          },
+          {
+            "case": "bulk-8000",
+            "status": 200,
+            "code": null,
+            "ms": 656.29,
+            "response_bytes": 1072490,
+            "markdown_chars": 1056025,
+            "errors": []
+          },
+          {
+            "case": "plain-exact",
+            "status": 200,
+            "code": null,
+            "ms": 15.77,
+            "response_bytes": 430,
+            "markdown_chars": 70,
+            "errors": []
+          },
+          {
+            "case": "markdown-exact",
+            "status": 200,
+            "code": null,
+            "ms": 57.14,
+            "response_bytes": 482,
+            "markdown_chars": 95,
+            "errors": []
+          },
+          {
+            "case": "browser-plain-exact",
+            "status": 200,
+            "code": null,
+            "ms": 352.7,
+            "response_bytes": 430,
+            "markdown_chars": 70,
+            "errors": []
+          },
+          {
+            "case": "browser-markdown-exact",
+            "status": 200,
+            "code": null,
+            "ms": 344.19,
+            "response_bytes": 482,
+            "markdown_chars": 95,
+            "errors": []
+          },
+          {
+            "case": "browser-javascript",
+            "status": 200,
+            "code": null,
+            "ms": 450.75,
+            "response_bytes": 571,
+            "markdown_chars": 149,
+            "errors": []
+          },
+          {
+            "case": "legacy-encoding",
+            "status": 200,
+            "code": null,
+            "ms": 94.86,
+            "response_bytes": 444,
+            "markdown_chars": 49,
+            "errors": []
+          },
+          {
+            "case": "redirect-chain",
+            "status": 200,
+            "code": null,
+            "ms": 148.22,
+            "response_bytes": 1131,
+            "markdown_chars": 599,
+            "errors": []
+          },
+          {
+            "case": "gzip-origin",
+            "status": 200,
+            "code": null,
+            "ms": 102.02,
+            "response_bytes": 504,
+            "markdown_chars": 130,
+            "errors": []
+          },
+          {
+            "case": "request-header",
+            "status": 200,
+            "code": null,
+            "ms": 103.98,
+            "response_bytes": 512,
+            "markdown_chars": 132,
+            "errors": []
+          },
+          {
+            "case": "origin-404",
+            "status": 200,
+            "code": null,
+            "ms": 110.71,
+            "response_bytes": 531,
+            "markdown_chars": 131,
+            "errors": []
+          },
+          {
+            "case": "soft-404",
+            "status": 200,
+            "code": null,
+            "ms": 100.82,
+            "response_bytes": 523,
+            "markdown_chars": 141,
+            "errors": []
+          },
+          {
+            "case": "zero-byte-response",
+            "status": 500,
+            "code": "SCRAPE_ALL_ENGINES_FAILED",
+            "ms": 110.16,
+            "response_bytes": 553,
+            "markdown_chars": 0,
+            "errors": [
+              "api_success",
+              "origin_status"
+            ]
+          },
+          {
+            "case": "invalid-selector-type",
+            "status": 400,
+            "code": "BAD_REQUEST",
+            "ms": 8.2,
+            "response_bytes": 197,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "invalid-format",
+            "status": 400,
+            "code": "BAD_REQUEST",
+            "ms": 11.06,
+            "response_bytes": 2534,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "slow-timeout",
+            "status": 408,
+            "code": "SCRAPE_TIMEOUT",
+            "ms": 1010.55,
+            "response_bytes": 604,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "single-chunk-pdf",
+            "status": 200,
+            "code": null,
+            "ms": 140.62,
+            "response_bytes": 784,
+            "markdown_chars": 398,
+            "errors": []
+          },
+          {
+            "case": "pdf-24-pages",
+            "status": 200,
+            "code": null,
+            "ms": 140.29,
+            "response_bytes": 1970,
+            "markdown_chars": 1536,
+            "errors": []
+          },
+          {
+            "case": "pdf-cap-3",
+            "status": 200,
+            "code": null,
+            "ms": 142,
+            "response_bytes": 562,
+            "markdown_chars": 192,
+            "errors": []
+          }
+        ],
+        "readiness": {
+          "passed": 22,
+          "total": 22,
+          "seconds": 5.649,
+          "successful_per_second": 3.89,
+          "p50_ms": 10.09,
+          "p95_ms": 13.76,
+          "max_ms": 23.34,
+          "statuses": {
+            "200": 22
+          }
+        }
+      },
+      "mixed-c8": {
+        "passed": 64,
+        "total": 64,
+        "seconds": 4.34,
+        "successful_per_second": 14.75,
+        "p50_ms": 400.85,
+        "p95_ms": 1150.67,
+        "max_ms": 1492.37,
+        "statuses": {
+          "200": 64
+        },
+        "readiness": {
+          "passed": 16,
+          "total": 16,
+          "seconds": 4.34,
+          "successful_per_second": 3.69,
+          "p50_ms": 24.05,
+          "p95_ms": 41.48,
+          "max_ms": 41.48,
+          "statuses": {
+            "200": 16
+          }
+        }
+      },
+      "browser-c6": {
+        "passed": 24,
+        "total": 24,
+        "seconds": 1.999,
+        "successful_per_second": 12.01,
+        "p50_ms": 436.58,
+        "p95_ms": 594.09,
+        "max_ms": 602,
+        "statuses": {
+          "200": 24
+        },
+        "readiness": {
+          "passed": 8,
+          "total": 8,
+          "seconds": 1.999,
+          "successful_per_second": 4,
+          "p50_ms": 9.87,
+          "p95_ms": 18.98,
+          "max_ms": 18.98,
+          "statuses": {
+            "200": 8
+          }
+        }
+      },
+      "burst-c24": {
+        "passed": 120,
+        "total": 120,
+        "seconds": 7.729,
+        "successful_per_second": 15.53,
+        "p50_ms": 1433.67,
+        "p95_ms": 2734.62,
+        "max_ms": 3215.36,
+        "statuses": {
+          "200": 120
+        },
+        "readiness": {
+          "passed": 28,
+          "total": 28,
+          "seconds": 7.729,
+          "successful_per_second": 3.62,
+          "p50_ms": 24.92,
+          "p95_ms": 47.54,
+          "max_ms": 65.67,
+          "statuses": {
+            "200": 28
+          }
+        }
+      },
+      "burst-c48": {
+        "passed": 144,
+        "total": 144,
+        "seconds": 7.552,
+        "successful_per_second": 19.07,
+        "p50_ms": 2019.74,
+        "p95_ms": 5174.8,
+        "max_ms": 5928.8,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 27,
+          "total": 27,
+          "seconds": 7.552,
+          "successful_per_second": 3.58,
+          "p50_ms": 24.69,
+          "p95_ms": 120.19,
+          "max_ms": 167.03,
+          "statuses": {
+            "200": 27
+          }
+        }
+      },
+      "workflows": {
+        "sitemap": {
+          "status": 200,
+          "passed": true,
+          "ms": 18.4,
+          "expected": 48,
+          "missing": [],
+          "extra_count": 1
+        },
+        "batch": {
+          "passed": true,
+          "seconds": 11.521,
+          "state": "completed",
+          "http_status": 200,
+          "documents": 32,
+          "expected": 32,
+          "missing": [],
+          "pages": 1
+        },
+        "crawl": {
+          "passed": true,
+          "seconds": 15.064,
+          "state": "completed",
+          "http_status": 200,
+          "documents": 48,
+          "expected": 48,
+          "missing": [],
+          "pages": 1
+        }
+      }
+    },
+    "rust": {
+      "accuracy": {
+        "passed": 28,
+        "total": 29,
+        "seconds": 4.259,
+        "successful_per_second": 6.57,
+        "p50_ms": 94.12,
+        "p95_ms": 438.85,
+        "max_ms": 1012.93,
+        "statuses": {
+          "200": 25,
+          "400": 2,
+          "408": 1,
+          "500": 1
+        },
+        "rows": [
+          {
+            "case": "rich-main",
+            "status": 200,
+            "code": null,
+            "ms": 100.65,
+            "response_bytes": 1152,
+            "markdown_chars": 604,
+            "errors": []
+          },
+          {
+            "case": "rich-full",
+            "status": 200,
+            "code": null,
+            "ms": 101.91,
+            "response_bytes": 1249,
+            "markdown_chars": 691,
+            "errors": []
+          },
+          {
+            "case": "links-base",
+            "status": 200,
+            "code": null,
+            "ms": 102.85,
+            "response_bytes": 1212,
+            "markdown_chars": 604,
+            "errors": []
+          },
+          {
+            "case": "unicode-and-entities",
+            "status": 200,
+            "code": null,
+            "ms": 97.15,
+            "response_bytes": 587,
+            "markdown_chars": 102,
+            "errors": []
+          },
+          {
+            "case": "malformed-markup",
+            "status": 200,
+            "code": null,
+            "ms": 93.39,
+            "response_bytes": 522,
+            "markdown_chars": 97,
+            "errors": []
+          },
+          {
+            "case": "scope-and-collapsible",
+            "status": 200,
+            "code": null,
+            "ms": 101.06,
+            "response_bytes": 931,
+            "markdown_chars": 549,
+            "errors": []
+          },
+          {
+            "case": "include-selector",
+            "status": 200,
+            "code": null,
+            "ms": 89.91,
+            "response_bytes": 504,
+            "markdown_chars": 130,
+            "errors": []
+          },
+          {
+            "case": "deep-dom-900",
+            "status": 200,
+            "code": null,
+            "ms": 158.22,
+            "response_bytes": 761,
+            "markdown_chars": 385,
+            "errors": []
+          },
+          {
+            "case": "wide-dom-5000",
+            "status": 200,
+            "code": null,
+            "ms": 143.26,
+            "response_bytes": 55634,
+            "markdown_chars": 55258,
+            "errors": []
+          },
+          {
+            "case": "bulk-1350",
+            "status": 200,
+            "code": null,
+            "ms": 108.72,
+            "response_bytes": 181374,
+            "markdown_chars": 178225,
+            "errors": []
+          },
+          {
+            "case": "bulk-8000",
+            "status": 200,
+            "code": null,
+            "ms": 382.47,
+            "response_bytes": 1072490,
+            "markdown_chars": 1056025,
+            "errors": []
+          },
+          {
+            "case": "plain-exact",
+            "status": 200,
+            "code": null,
+            "ms": 8.2,
+            "response_bytes": 430,
+            "markdown_chars": 70,
+            "errors": []
+          },
+          {
+            "case": "markdown-exact",
+            "status": 200,
+            "code": null,
+            "ms": 8.6,
+            "response_bytes": 482,
+            "markdown_chars": 95,
+            "errors": []
+          },
+          {
+            "case": "browser-plain-exact",
+            "status": 200,
+            "code": null,
+            "ms": 341.66,
+            "response_bytes": 430,
+            "markdown_chars": 70,
+            "errors": []
+          },
+          {
+            "case": "browser-markdown-exact",
+            "status": 200,
+            "code": null,
+            "ms": 337.89,
+            "response_bytes": 482,
+            "markdown_chars": 95,
+            "errors": []
+          },
+          {
+            "case": "browser-javascript",
+            "status": 200,
+            "code": null,
+            "ms": 438.85,
+            "response_bytes": 571,
+            "markdown_chars": 149,
+            "errors": []
+          },
+          {
+            "case": "legacy-encoding",
+            "status": 200,
+            "code": null,
+            "ms": 93.3,
+            "response_bytes": 444,
+            "markdown_chars": 49,
+            "errors": []
+          },
+          {
+            "case": "redirect-chain",
+            "status": 200,
+            "code": null,
+            "ms": 97.84,
+            "response_bytes": 1136,
+            "markdown_chars": 604,
+            "errors": []
+          },
+          {
+            "case": "gzip-origin",
+            "status": 200,
+            "code": null,
+            "ms": 52.4,
+            "response_bytes": 504,
+            "markdown_chars": 130,
+            "errors": []
+          },
+          {
+            "case": "request-header",
+            "status": 200,
+            "code": null,
+            "ms": 94.12,
+            "response_bytes": 512,
+            "markdown_chars": 132,
+            "errors": []
+          },
+          {
+            "case": "origin-404",
+            "status": 200,
+            "code": null,
+            "ms": 86.8,
+            "response_bytes": 531,
+            "markdown_chars": 131,
+            "errors": []
+          },
+          {
+            "case": "soft-404",
+            "status": 200,
+            "code": null,
+            "ms": 89.06,
+            "response_bytes": 523,
+            "markdown_chars": 141,
+            "errors": []
+          },
+          {
+            "case": "zero-byte-response",
+            "status": 500,
+            "code": "SCRAPE_ALL_ENGINES_FAILED",
+            "ms": 53.74,
+            "response_bytes": 553,
+            "markdown_chars": 0,
+            "errors": [
+              "api_success",
+              "origin_status"
+            ]
+          },
+          {
+            "case": "invalid-selector-type",
+            "status": 400,
+            "code": "BAD_REQUEST",
+            "ms": 8.18,
+            "response_bytes": 60,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "invalid-format",
+            "status": 400,
+            "code": "BAD_REQUEST",
+            "ms": 6.33,
+            "response_bytes": 60,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "slow-timeout",
+            "status": 408,
+            "code": "SCRAPE_TIMEOUT",
+            "ms": 1012.93,
+            "response_bytes": 604,
+            "markdown_chars": 0,
+            "errors": []
+          },
+          {
+            "case": "single-chunk-pdf",
+            "status": 200,
+            "code": null,
+            "ms": 11.39,
+            "response_bytes": 791,
+            "markdown_chars": 405,
+            "errors": []
+          },
+          {
+            "case": "pdf-24-pages",
+            "status": 200,
+            "code": null,
+            "ms": 13.09,
+            "response_bytes": 1944,
+            "markdown_chars": 1535,
+            "errors": []
+          },
+          {
+            "case": "pdf-cap-3",
+            "status": 200,
+            "code": null,
+            "ms": 12.62,
+            "response_bytes": 557,
+            "markdown_chars": 191,
+            "errors": []
+          }
+        ],
+        "readiness": {
+          "passed": 17,
+          "total": 17,
+          "seconds": 4.259,
+          "successful_per_second": 3.99,
+          "p50_ms": 8.2,
+          "p95_ms": 80.56,
+          "max_ms": 80.56,
+          "statuses": {
+            "200": 17
+          }
+        }
+      },
+      "mixed-c8": {
+        "passed": 64,
+        "total": 64,
+        "seconds": 2.065,
+        "successful_per_second": 31,
+        "p50_ms": 247.37,
+        "p95_ms": 376.83,
+        "max_ms": 432.17,
+        "statuses": {
+          "200": 64
+        },
+        "readiness": {
+          "passed": 8,
+          "total": 8,
+          "seconds": 2.065,
+          "successful_per_second": 3.87,
+          "p50_ms": 16.54,
+          "p95_ms": 92.22,
+          "max_ms": 92.22,
+          "statuses": {
+            "200": 8
+          }
+        }
+      },
+      "browser-c6": {
+        "passed": 24,
+        "total": 24,
+        "seconds": 1.916,
+        "successful_per_second": 12.53,
+        "p50_ms": 411.42,
+        "p95_ms": 537.6,
+        "max_ms": 575,
+        "statuses": {
+          "200": 24
+        },
+        "readiness": {
+          "passed": 8,
+          "total": 8,
+          "seconds": 1.916,
+          "successful_per_second": 4.18,
+          "p50_ms": 8.09,
+          "p95_ms": 76.73,
+          "max_ms": 76.73,
+          "statuses": {
+            "200": 8
+          }
+        }
+      },
+      "burst-c24": {
+        "passed": 120,
+        "total": 120,
+        "seconds": 4.068,
+        "successful_per_second": 29.5,
+        "p50_ms": 727.38,
+        "p95_ms": 927.56,
+        "max_ms": 1018.47,
+        "statuses": {
+          "200": 120
+        },
+        "readiness": {
+          "passed": 16,
+          "total": 16,
+          "seconds": 4.068,
+          "successful_per_second": 3.93,
+          "p50_ms": 17.46,
+          "p95_ms": 39.7,
+          "max_ms": 39.7,
+          "statuses": {
+            "200": 16
+          }
+        }
+      },
+      "burst-c48": {
+        "passed": 144,
+        "total": 144,
+        "seconds": 3.878,
+        "successful_per_second": 37.13,
+        "p50_ms": 1193.76,
+        "p95_ms": 1697.39,
+        "max_ms": 1965.09,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 14,
+          "total": 14,
+          "seconds": 3.878,
+          "successful_per_second": 3.61,
+          "p50_ms": 14.07,
+          "p95_ms": 47.04,
+          "max_ms": 47.04,
+          "statuses": {
+            "200": 14
+          }
+        }
+      },
+      "workflows": {
+        "sitemap": {
+          "status": 200,
+          "passed": true,
+          "ms": 49.74,
+          "expected": 48,
+          "missing": [],
+          "extra_count": 1
+        },
+        "batch": {
+          "passed": true,
+          "seconds": 1.954,
+          "state": "completed",
+          "http_status": 200,
+          "documents": 32,
+          "expected": 32,
+          "missing": [],
+          "pages": 1
+        },
+        "crawl": {
+          "passed": true,
+          "seconds": 2.015,
+          "state": "completed",
+          "http_status": 200,
+          "documents": 48,
+          "expected": 48,
+          "missing": [],
+          "pages": 1
+        }
+      }
+    }
+  },
+  "upgrade": {
+    "passed": 21,
+    "total": 21,
+    "checks": {
+      "main-content-regression": true,
+      "combined-rawBase64": true,
+      "contact-email": true,
+      "contact-phone": true,
+      "nested-css": true,
+      "links-with-text": true,
+      "etag": true,
+      "canonical": true,
+      "json-ld": true,
+      "headings": true,
+      "combined-default-html": true,
+      "combined-default-pdf": true,
+      "combined-default-docx": true,
+      "selector-viewport-dark": true,
+      "png-clip": true,
+      "webp-selector": true,
+      "invalid-viewport": true,
+      "invalid-selector": true,
+      "invalid-css": true,
+      "conflicting-capture": true,
+      "no-model-preflight": true
+    },
+    "observed_nested_css": {
+      "items": [
+        {
+          "name": "Red",
+          "href": "<fixture>/red"
+        },
+        {
+          "name": "Blue",
+          "href": null
+        }
+      ]
+    }
+  },
+  "extensions": {
+    "checks": {
+      "negotiation": {
+        "passed": true,
+        "status": 200
+      },
+      "markdown-link-image-code": {
+        "passed": true,
+        "status": 200
+      },
+      "honor-caller-accept": {
+        "passed": true,
+        "status": 422
+      },
+      "image-visual-dedup": {
+        "passed": true,
+        "status": 200
+      },
+      "image-details": {
+        "passed": true,
+        "status": 200
+      },
+      "unconfigured-file-warning": {
+        "passed": true,
+        "status": 200
+      },
+      "pdf-prefix-recovery": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-filter": {
+        "passed": true,
+        "status": 200
+      },
+      "rendered-content": {
+        "passed": true,
+        "status": 200
+      },
+      "same-origin-frame": {
+        "passed": true,
+        "status": 200
+      },
+      "modal-removal": {
+        "passed": true,
+        "status": 200
+      },
+      "frame-exclusion": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-opt-in": {
+        "passed": true,
+        "status": 200
+      },
+      "capture-empty": {
+        "passed": true,
+        "status": 200
+      },
+      "scroll-pixels": {
+        "passed": true,
+        "status": 200
+      },
+      "action-outcomes": {
+        "passed": true,
+        "status": 200
+      },
+      "invalid-network": {
+        "passed": true,
+        "status": 400
+      },
+      "network-raw-conflict": {
+        "passed": true,
+        "status": 400
+      },
+      "duplicate-source": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-images": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-scroll": {
+        "passed": true,
+        "status": 400
+      },
+      "invalid-frames": {
+        "passed": true,
+        "status": 400
+      }
+    },
+    "total": 22,
+    "passed": 22
+  },
+  "repeat": {
+    "profile": "burst-c48",
+    "concurrency": 48,
+    "cases": [
+      "unicode-and-entities",
+      "deep-dom-900",
+      "bulk-1350",
+      "plain-exact",
+      "markdown-exact",
+      "gzip-origin",
+      "slow-origin"
+    ],
+    "runs": [
+      {
+        "trial": 1,
+        "stack": "original",
+        "passed": 144,
+        "total": 144,
+        "seconds": 7.583,
+        "successful_per_second": 18.99,
+        "p50_ms": 1931.55,
+        "p95_ms": 5178.16,
+        "max_ms": 6079.27,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 27,
+          "total": 27,
+          "seconds": 7.583,
+          "successful_per_second": 3.56,
+          "p50_ms": 19.19,
+          "p95_ms": 74.69,
+          "max_ms": 290.14,
+          "statuses": {
+            "200": 27
+          }
+        }
+      },
+      {
+        "trial": 1,
+        "stack": "rust",
+        "passed": 144,
+        "total": 144,
+        "seconds": 3.814,
+        "successful_per_second": 37.76,
+        "p50_ms": 1303.55,
+        "p95_ms": 1706.06,
+        "max_ms": 1874.83,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 14,
+          "total": 14,
+          "seconds": 3.814,
+          "successful_per_second": 3.67,
+          "p50_ms": 22.02,
+          "p95_ms": 53.12,
+          "max_ms": 53.12,
+          "statuses": {
+            "200": 14
+          }
+        }
+      },
+      {
+        "trial": 2,
+        "stack": "rust",
+        "passed": 144,
+        "total": 144,
+        "seconds": 3.677,
+        "successful_per_second": 39.16,
+        "p50_ms": 1140.03,
+        "p95_ms": 1721.77,
+        "max_ms": 1816.19,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 14,
+          "total": 14,
+          "seconds": 3.677,
+          "successful_per_second": 3.81,
+          "p50_ms": 22.19,
+          "p95_ms": 58.27,
+          "max_ms": 58.27,
+          "statuses": {
+            "200": 14
+          }
+        }
+      },
+      {
+        "trial": 2,
+        "stack": "original",
+        "passed": 144,
+        "total": 144,
+        "seconds": 7.853,
+        "successful_per_second": 18.34,
+        "p50_ms": 2127.2,
+        "p95_ms": 5386.71,
+        "max_ms": 6451.38,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 28,
+          "total": 28,
+          "seconds": 7.853,
+          "successful_per_second": 3.57,
+          "p50_ms": 21.91,
+          "p95_ms": 100.21,
+          "max_ms": 137.91,
+          "statuses": {
+            "200": 28
+          }
+        }
+      },
+      {
+        "trial": 3,
+        "stack": "original",
+        "passed": 144,
+        "total": 144,
+        "seconds": 8.142,
+        "successful_per_second": 17.69,
+        "p50_ms": 2165.45,
+        "p95_ms": 5557.62,
+        "max_ms": 6370.32,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 28,
+          "total": 28,
+          "seconds": 8.142,
+          "successful_per_second": 3.44,
+          "p50_ms": 24.35,
+          "p95_ms": 81.46,
+          "max_ms": 105.62,
+          "statuses": {
+            "200": 28
+          }
+        }
+      },
+      {
+        "trial": 3,
+        "stack": "rust",
+        "passed": 144,
+        "total": 144,
+        "seconds": 3.62,
+        "successful_per_second": 39.77,
+        "p50_ms": 1137.21,
+        "p95_ms": 1661.43,
+        "max_ms": 1747.19,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 14,
+          "total": 14,
+          "seconds": 3.62,
+          "successful_per_second": 3.87,
+          "p50_ms": 16.84,
+          "p95_ms": 34.26,
+          "max_ms": 34.26,
+          "statuses": {
+            "200": 14
+          }
+        }
+      },
+      {
+        "trial": 4,
+        "stack": "rust",
+        "passed": 144,
+        "total": 144,
+        "seconds": 3.613,
+        "successful_per_second": 39.85,
+        "p50_ms": 1099.72,
+        "p95_ms": 1653.44,
+        "max_ms": 1797.86,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 14,
+          "total": 14,
+          "seconds": 3.613,
+          "successful_per_second": 3.87,
+          "p50_ms": 20.71,
+          "p95_ms": 33.03,
+          "max_ms": 33.03,
+          "statuses": {
+            "200": 14
+          }
+        }
+      },
+      {
+        "trial": 4,
+        "stack": "original",
+        "passed": 144,
+        "total": 144,
+        "seconds": 7.927,
+        "successful_per_second": 18.17,
+        "p50_ms": 2041.21,
+        "p95_ms": 4966.97,
+        "max_ms": 6070.38,
+        "statuses": {
+          "200": 144
+        },
+        "readiness": {
+          "passed": 27,
+          "total": 27,
+          "seconds": 7.927,
+          "successful_per_second": 3.41,
+          "p50_ms": 28.42,
+          "p95_ms": 91.75,
+          "max_ms": 173.07,
+          "statuses": {
+            "200": 27
+          }
+        }
+      }
+    ]
+  },
+  "source74": {
+    "complete": true,
+    "total": 74,
+    "matches": 72,
+    "mismatches": 2,
+    "rows": [
+      {
+        "case": "root",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown path",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "wrong method",
+        "match": true,
+        "original_status": 405,
+        "rust_status": 405,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape default",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape all text formats",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape meta tags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape rich page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape full content",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "includeTags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "excludeTags",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "attributes",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "rawBase64",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "404 page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "500 page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "json response",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "plain text",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "redirect",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "no scheme",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "screenshot no browser",
+        "match": true,
+        "original_status": 500,
+        "rust_status": 500,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "actions no browser",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "pdf url",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "docx url",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "bad url",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "localhost",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 400,
+        "differences": [
+          "HTTP 200 <> 400",
+          ".code",
+          ".data",
+          ".error",
+          ".success"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "ftp",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "missing url",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unknown format",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "short timeout",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor too long",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "waitFor over half",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "two screenshots",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "rawBase64 combined",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "timeout hit",
+        "match": true,
+        "original_status": 408,
+        "rust_status": 408,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "unresolvable",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "invalid json",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map search",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map limit",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map only",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map skip",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map ignored option",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "map bad limit",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "search bad key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "search no query",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse formats",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse pdf",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse tables pdf",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": false
+      },
+      {
+        "case": "parse docx",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse .PDF",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "parse unsupported",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl status bad id",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl status unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "errors unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "scrape status unknown",
+        "match": true,
+        "original_status": 404,
+        "rust_status": 404,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "ongoing",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "concurrency",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "queue status",
+        "match": false,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [
+          ".mostRecentSuccess"
+        ],
+        "previous_match": false
+      },
+      {
+        "case": "crawl bad regex",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl bad delay",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl unknown key",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl bad webhook",
+        "match": true,
+        "original_status": 400,
+        "rust_status": 400,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl ignoring robots",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl skip sitemap",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl only sitemap",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl depth 0",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl excludePaths",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl includePaths",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl blocked start",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "crawl failing page",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "batch",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      },
+      {
+        "case": "batch with bad url",
+        "match": true,
+        "original_status": 200,
+        "rust_status": 200,
+        "differences": [],
+        "previous_match": true
+      }
+    ]
+  }
+}
