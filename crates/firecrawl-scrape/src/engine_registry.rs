@@ -3,7 +3,7 @@
 //! `apps/api/src/scraper/scrapeURL/engines/index.ts` and
 //! `apps/api/src/service/engines.ts`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -171,6 +171,63 @@ impl ContributedEngine {
   }
 }
 
+/// A request-scoped engine registry snapshot: contributed engines plus any
+/// feature-priority overrides. A service installs one for the duration of a
+/// core scrape so the scrape pipeline selects and invokes the engines that
+/// service registered instead of the process-wide fallback registry.
+#[derive(Debug, Clone, Default)]
+pub struct EngineScope {
+  pub engines: Vec<Arc<ContributedEngine>>,
+  pub feature_priorities: BTreeMap<String, u32>,
+}
+
+impl EngineScope {
+  /// Every scoped engine in registration order.
+  pub fn registered(&self) -> Vec<Arc<ContributedEngine>> {
+    self.engines.clone()
+  }
+
+  /// Looks up a scoped engine by name.
+  pub fn get(&self, name: &str) -> Option<Arc<ContributedEngine>> {
+    self
+      .engines
+      .iter()
+      .find(|engine| engine.name == name)
+      .cloned()
+  }
+
+  /// Priority for `flag`, falling back to the built-in static weight.
+  pub fn feature_priority(&self, flag: FeatureFlag) -> u32 {
+    self
+      .feature_priorities
+      .get(flag.as_str())
+      .copied()
+      .unwrap_or_else(|| flag.priority())
+  }
+}
+
+tokio::task_local! {
+  static SCOPE: Arc<EngineScope>;
+}
+
+/// Runs `future` with `scope` as the active engine registry snapshot.
+pub async fn scope<F: Future>(scope: EngineScope, future: F) -> F::Output {
+  SCOPE.scope(Arc::new(scope), future).await
+}
+
+/// The active request-scoped engine snapshot, if any.
+pub fn current_scope() -> Option<Arc<EngineScope>> {
+  SCOPE.try_with(Arc::clone).ok()
+}
+
+/// The feature priority in effect for the current task: the scoped service
+/// override when one is active, otherwise the built-in weight.
+pub fn feature_priority(flag: FeatureFlag) -> u32 {
+  current_scope()
+    .map(|scope| scope.feature_priority(flag))
+    .unwrap_or_else(|| flag.priority())
+}
+
 static REGISTRY: OnceLock<RwLock<Vec<Arc<ContributedEngine>>>> = OnceLock::new();
 
 fn registry() -> &'static RwLock<Vec<Arc<ContributedEngine>>> {
@@ -211,8 +268,12 @@ pub fn unregister(name: &str) -> bool {
   guard.len() != before
 }
 
-/// A snapshot of every contributed engine in registration order.
+/// A snapshot of every contributed engine in registration order. When a
+/// request-scoped service snapshot is active, that snapshot wins.
 pub fn registered() -> Vec<Arc<ContributedEngine>> {
+  if let Some(scope) = current_scope() {
+    return scope.registered();
+  }
   match registry().read() {
     Ok(guard) => guard.clone(),
     Err(poisoned) => poisoned.into_inner().clone(),
@@ -220,8 +281,12 @@ pub fn registered() -> Vec<Arc<ContributedEngine>> {
 }
 
 /// Looks up a contributed engine by name (including overrides of built-in
-/// engine names).
+/// engine names). When a request-scoped service snapshot is active, that
+/// snapshot wins.
 pub fn get(name: &str) -> Option<Arc<ContributedEngine>> {
+  if let Some(scope) = current_scope() {
+    return scope.get(name);
+  }
   match registry().read() {
     Ok(guard) => guard.iter().find(|engine| engine.name == name).cloned(),
     Err(poisoned) => poisoned
