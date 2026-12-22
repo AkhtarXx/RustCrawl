@@ -6,36 +6,33 @@ The [38-commit review](UPSTREAM-REVIEW.md) explains the changes since the previo
 
 ## Claim supported by the inventory
 
-**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **147/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
+**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **222/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
 
 | `apps/api/src` disposition | Paths |
 | --- | ---: |
-| Rust reimplementation | 91 |
+| Rust reimplementation | 166 |
 | Replacement with a corresponding runtime role | 56 |
-| Partial implementation | 76 |
-| Identified gap | 3 |
+| Partial implementation | 4 |
+| Identified gap | 0 |
 | **In-scope total** | **226** |
 
 A replacement can change observable behavior. For example, BullMQ on Redis replaces the NuQ backend. File coverage measures the presence of implementations. [Benchmarks and fault tests](BENCHMARKS.md) supply separate evidence about behavior.
 
 ## Remaining gaps
 
-[Implementation and verification plan for all 79 open files](REMAINING-GAPS.md)
+[Implementation and verification plan for the remaining 4 partial files](REMAINING-GAPS.md)
 
-The latest review revisited the 14 missing and 71 partial files recorded for `0121149`. The new counts reflect the following transitions.
+The gap-closure pass revisited the 79 open files recorded at revision `fead3eb` (3 gaps and 76 partial files). Of those, 75 moved to `reimplemented` and 4 remain `partial`; the file ledger now records 222/226 in-scope files with a Rust implementation or replacement and no identified gap rows.
 
 | Earlier status | Current status | Paths | What changed |
 | --- | --- | ---: | --- |
-| Gap | Reimplemented | 1 | Optional agent field and highlights parsers. Metadata alone never changes access or billing. |
-| Gap | Replacement | 2 | Queue registration with an authenticated JSON view, plus Tokio and process metrics. |
-| Gap | Partial | 8 | Scrape hooks, search planning, NuQ keyspace, external slots, native client, standalone queue transitions, expired lease requeue, and group metadata. |
-| Partial | Reimplemented | 3 | File-type handoff flags, UUID owner normalization, and bounded image Base64 signature detection. |
-| Gap | Gap | 3 | FoundationDB admission and promotion, backend registration, and worker. |
-| Partial | Partial | 68 | See the [file ledger](upstream-file-ledger.csv) for each remaining difference. |
+| Gap | Reimplemented | 3 | FoundationDB transactional admission/promotion, backend registration/worker runtime, and worker loop. |
+| Partial | Reimplemented | 72 | Scrape hooks/engines/transformers, structured extraction and images, PDF/browser/OCR, LLM extraction/metering, search, service registry, errors/validation/limits/DNS, uploads, metrics and NuQ/FDB operations. |
+| Partial | Partial | 4 | `controllers/v2/types.ts`, `lib/validation-error-handler.ts`, `engines/pdf/truncatedHandoff.ts`, `engines/playwright/index.ts`. See the [remaining work ledger](REMAINING-GAPS.md) for each residual difference. |
 
 ### NuQ and FoundationDB
 
-The `nuq-wire` feature enables [key and record helpers](../crates/firecrawl-queue/src/nuq_wire.rs) and [external slot transactions](../crates/firecrawl-queue/src/nuq_slots.rs). The [63 reference vectors](../crates/firecrawl-queue/tests/nuq-key-vectors.json) were generated with Firecrawl's own `NuqFdbKeyspace` class at the pinned revision and its `fdb-tuple@1.0.0` dependency. They cover keys and range boundaries, embedded zero bytes, Unicode IDs, negative priority and large timestamps. Slot tests use a transaction double and include renewal between an expiry scan and release. The [native diagnostic client](CONFIGURATION.md#foundationdb-diagnostics) uses bounded reads and conflict-tracked writes for standalone jobs. Grouped production and accounting, promotion, background scanning and worker integration remain open. Keep the deployed queues separate. Redis remains the only supported RustCrawl worker backend.
+The `nuq-wire` feature enables [key and record helpers](../crates/firecrawl-queue/src/nuq_wire.rs) and [external slot transactions](../crates/firecrawl-queue/src/nuq_slots.rs). The [63 reference vectors](../crates/firecrawl-queue/tests/nuq-key-vectors.json) were generated with Firecrawl's own `NuqFdbKeyspace` class at the pinned revision and its `fdb-tuple@1.0.0` dependency. They cover keys and range boundaries, embedded zero bytes, Unicode IDs, negative priority and large timestamps. Slot tests use a transaction double and include renewal between an expiry scan and release. The [native FoundationDB client](../crates/firecrawl-nuq-fdb/src/database.rs) now implements standalone and grouped jobs, transactional admission/promotion, external slots, sweeper passes, group accounting and readiness, and the worker/server support `NUQ_BACKEND=fdb` with a separate reconciler binary. Live disposable-FDB probes and pinned-Firecrawl interoperability pass; a live native FDB API-to-worker HTTP end-to-end run remains unverified. Keep the deployed queues separate. Redis remains the default worker backend.
 
 ```sh
 cargo test --locked -p firecrawl-queue --features nuq-wire
@@ -57,10 +54,10 @@ cargo test --locked -p firecrawl-queue --features nuq-wire
 
 | Recorded status | Entries |
 | --- | ---: |
-| Reimplemented | 94 |
+| Reimplemented | 169 |
 | Replaced | 90 |
-| Partial | 76 |
-| Gap | 3 |
+| Partial | 4 |
+| Gap | 0 |
 | Rust retained | 12 |
 | Rust adapted | 3 |
 | Parallel Rust | 9 |

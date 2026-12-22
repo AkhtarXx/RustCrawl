@@ -953,16 +953,21 @@ impl CrawlStore {
 
   /// Remembers when the team's last scrape succeeded, for a day. Read by
   /// `GET /v2/team/queue-status`; a failure is only logged.
-  pub async fn record_most_recent_success(&self, team_id: &str) {
-    let mut cmd = redis::cmd("SET");
-    cmd
-      .arg(format!("most-recent-success:{team_id}"))
-      .arg(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-      .arg("EX")
-      .arg(CRAWL_TTL_SECONDS);
-    if let Err(error) = self.exec::<()>(&mut cmd).await {
-      tracing::warn!(%error, "Failed to set most recent success");
-    }
+  pub fn record_most_recent_success<'a>(
+    &'a self,
+    team_id: &'a str,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+      let mut cmd = redis::cmd("SET");
+      cmd
+        .arg(format!("most-recent-success:{team_id}"))
+        .arg(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .arg("EX")
+        .arg(CRAWL_TTL_SECONDS);
+      if let Err(error) = self.exec::<()>(&mut cmd).await {
+        tracing::warn!(%error, "Failed to set most recent success");
+      }
+    })
   }
 
   /// Returns a canonical UTC timestamp, including timestamps from older

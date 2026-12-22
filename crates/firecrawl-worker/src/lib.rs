@@ -254,6 +254,17 @@ fn job_metric_mode(job_name: &str, data: &Value) -> String {
 /// every borrow-taking async fn in the call graph. Boxing here discharges
 /// `Send` once, at a concrete boundary, and the closure only ever sees
 /// `Pin<Box<dyn Future + Send>>`.
+struct BullJobDelay(bullmq::Job);
+
+impl scrape_job::JobDelay for BullJobDelay {
+  fn defer(
+    &self,
+    timestamp_ms: u64,
+  ) -> Pin<Box<dyn Future<Output = Result<(), bullmq::Error>> + Send + '_>> {
+    Box::pin(async move { bullmq::Job::move_to_delayed(&self.0, timestamp_ms).await })
+  }
+}
+
 pub(crate) fn dispatch(
   state: Arc<WorkerState>,
   job: Job,
@@ -261,23 +272,31 @@ pub(crate) fn dispatch(
   Box::pin(async move {
     let job_id = job.id().to_string();
     let data = job.data().clone();
-    let mode = job_metric_mode(job.name(), &data);
+    let job_name = job.name().to_string();
+    let mode = job_metric_mode(&job_name, &data);
     let started = std::time::Instant::now();
-    let outcome = match job.name() {
+    let outcome = match job_name.as_str() {
       "crawl_kickoff" | "batch_scrape_kickoff" => {
-        crawl_logic::process_kickoff_job(&state, &job_id, &data).await
+        crawl_logic::process_kickoff_job(Arc::clone(&state), job_id, data).await
       }
-      "sitemap" => crawl_logic::process_sitemap_job(&state, &job_id, &data).await,
+      "sitemap" => crawl_logic::process_sitemap_job(Arc::clone(&state), job_id, data).await,
       // Earlier builds queued one long-lived sweep job per crawl. Hand any
       // that are left in Redis to the shared sweeper.
-      "crawl" => crawl_logic::adopt_legacy_sweep_job(&state, &data).await,
+      "crawl" => crawl_logic::adopt_legacy_sweep_job(Arc::clone(&state), data).await,
       _ => {
         // The queue's `ScrapeJobData` serializes its sitemap field snake_case;
         // the original's TS payloads spelled it camelCase. Accept both.
         if data.get("sitemapUrl").is_some() || data.get("sitemap_url").is_some() {
-          crawl_logic::process_sitemap_job(&state, &job_id, &data).await
+          crawl_logic::process_sitemap_job(Arc::clone(&state), job_id, data).await
         } else {
-          Box::pin(scrape_job::process_scrape_job(&state, &job_id, &data, &job)).await
+          let delay: Arc<dyn scrape_job::JobDelay> = Arc::new(BullJobDelay(job));
+          Box::pin(scrape_job::process_scrape_job(
+            Arc::clone(&state),
+            job_id,
+            data,
+            delay,
+          ))
+          .await
         }
       }
     };
@@ -638,7 +657,7 @@ mod tests {
     let job = state
       .queue
       .scrape_queue()
-      .get_job(&job_id)
+      .get_bullmq_job(&job_id)
       .await?
       .ok_or_else(|| std::io::Error::other("enqueued job not found"))?;
     Ok(job)

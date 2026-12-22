@@ -844,72 +844,75 @@ pub async fn scrape_url(meta: Arc<ScrapeMeta>, config: &Config) -> Result<Docume
 
 /// Assembles the base document from the waterfall winner and runs the
 /// transformer stack, like scrapeURLLoop's tail.
-async fn finish_with_winner(
-  meta: &ScrapeMeta,
-  config: &Config,
+fn finish_with_winner<'a>(
+  meta: &'a ScrapeMeta,
+  config: &'a Config,
   winner: WaterfallSuccess,
-) -> Result<Document, ScrapeFailure> {
-  meta.set_winner_engine(winner.winner_engine.clone());
-  // Assemble the base document, like scrapeURLLoop's tail.
-  let mut metadata = DocumentMetadata::from_engine(
-    meta
-      .internal
-      .unnormalized_source_url
-      .as_deref()
-      .unwrap_or(&meta.url),
-    &winner.result.url,
-    winner.result.status_code,
-  );
-  metadata.content_type = winner.result.content_type.clone();
-  metadata.error = winner.result.error.clone();
-  if winner.cache_engine_attempted {
-    if let Some(created_at) = winner.cache_info.as_ref() {
-      metadata.cache_state = Some(CacheState::Hit);
-      metadata.cached_at = Some(created_at.clone());
-    } else {
-      metadata.cache_state = Some(CacheState::Miss);
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Document, ScrapeFailure>> + Send + 'a>>
+{
+  Box::pin(async move {
+    meta.set_winner_engine(winner.winner_engine.clone());
+    // Assemble the base document, like scrapeURLLoop's tail.
+    let mut metadata = DocumentMetadata::from_engine(
+      meta
+        .internal
+        .unnormalized_source_url
+        .as_deref()
+        .unwrap_or(&meta.url),
+      &winner.result.url,
+      winner.result.status_code,
+    );
+    metadata.content_type = winner.result.content_type.clone();
+    metadata.error = winner.result.error.clone();
+    if winner.cache_engine_attempted {
+      if let Some(created_at) = winner.cache_info.as_ref() {
+        metadata.cache_state = Some(CacheState::Hit);
+        metadata.cached_at = Some(created_at.clone());
+      } else {
+        metadata.cache_state = Some(CacheState::Miss);
+      }
     }
-  }
-  if let Some(etag) = winner.result.etag {
-    metadata.custom.insert("etag".into(), etag.into());
-  }
-  if let Some(pdf) = winner.result.pdf_metadata.as_ref() {
-    metadata.num_pages = pdf.num_pages.map(|p| p.max(0) as u32);
-    metadata.total_pages = pdf.total_pages.map(|p| p.max(0) as u32);
-    metadata.title = pdf.title.clone();
-  }
+    if let Some(etag) = winner.result.etag {
+      metadata.custom.insert("etag".into(), etag.into());
+    }
+    if let Some(pdf) = winner.result.pdf_metadata.as_ref() {
+      metadata.num_pages = pdf.num_pages.map(|p| p.max(0) as u32);
+      metadata.total_pages = pdf.total_pages.map(|p| p.max(0) as u32);
+      metadata.title = pdf.title.clone();
+    }
 
-  let mut document = Document {
-    markdown: winner.result.markdown.clone(),
-    raw_html: Some(winner.result.html.clone()),
-    raw_base64: winner.result.raw_base64.clone(),
-    network: winner.result.network,
-    screenshot: winner.result.screenshot.clone(),
-    actions: winner.result.actions.clone(),
-    metadata,
-    ..Document::default()
-  };
+    let mut document = Document {
+      markdown: winner.result.markdown.clone(),
+      raw_html: Some(winner.result.html.clone()),
+      raw_base64: winner.result.raw_base64.clone(),
+      network: winner.result.network,
+      screenshot: winner.result.screenshot.clone(),
+      actions: winner.result.actions.clone(),
+      metadata,
+      ..Document::default()
+    };
 
-  if !winner.unsupported_features.is_empty() {
-    let warning = format!(
-      "The engine used does not support the following features: {} -- your scrape may be partial.",
-      winner
-        .unsupported_features
-        .iter()
-        .map(|flag| flag.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-    );
-    document.warning = Some(
-      document
-        .warning
-        .as_ref()
-        .map(|existing| format!("{existing} {warning}"))
-        .unwrap_or(warning),
-    );
-  }
+    if !winner.unsupported_features.is_empty() {
+      let warning = format!(
+        "The engine used does not support the following features: {} -- your scrape may be partial.",
+        winner
+          .unsupported_features
+          .iter()
+          .map(|flag| flag.as_str())
+          .collect::<Vec<_>>()
+          .join(", ")
+      );
+      document.warning = Some(
+        document
+          .warning
+          .as_ref()
+          .map(|existing| format!("{existing} {warning}"))
+          .unwrap_or(warning),
+      );
+    }
 
-  transformers::execute_transformers(meta, config, document).await
+    transformers::execute_transformers(meta, config, document).await
+  })
 }
 
 /// File engine handoffs supersede an extension-derived file type. Keep

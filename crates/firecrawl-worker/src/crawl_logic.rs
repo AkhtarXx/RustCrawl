@@ -14,6 +14,8 @@
 //! no billing.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,37 +55,39 @@ const CRAWL_ABANDONED_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
 /// `processKickoffJob` — the `crawl_kickoff` / `batch_scrape_kickoff` job
 /// names: lock the start URL, enqueue its scrape, fire the started webhook,
 /// and enqueue sitemap jobs.
-pub(crate) async fn process_kickoff_job(
-  state: &crate::WorkerState,
-  job_id: &str,
-  data: &Value,
-) -> Result<Value, bullmq::Error> {
-  let input = ScrapeJobInput::parse(data)
-    .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
-  let Some(crawl_id) = input.crawl_id.clone() else {
-    return Err(job_error(serialize_plain_error(
-      "kickoff job is missing crawl_id",
-    )));
-  };
-  tracing::debug!(job_id, ?crawl_id, url = %input.url, "Processing crawl kickoff");
+pub(crate) fn process_kickoff_job(
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  data: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, bullmq::Error>> + Send>> {
+  Box::pin(async move {
+    let input = ScrapeJobInput::parse(&data)
+      .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
+    let Some(crawl_id) = input.crawl_id.clone() else {
+      return Err(job_error(serialize_plain_error(
+        "kickoff job is missing crawl_id",
+      )));
+    };
+    tracing::debug!(job_id, ?crawl_id, url = %input.url, "Processing crawl kickoff");
 
-  let outcome = run_kickoff(state, &input, &crawl_id).await;
+    let outcome = run_kickoff(&state, &input, &crawl_id).await;
 
-  // Both the success and the error path mark the kickoff finished; errors
-  // also persist the crawl error, exactly like the original.
-  if let Err(message) = &outcome {
-    tracing::error!(job_id, ?crawl_id, %message, "An error occurred during crawl setup");
-    if let Err(err) = state.redis.set_crawl_error(&crawl_id, message).await {
-      tracing::warn!(?err, ?crawl_id, "Failed to persist crawl error");
+    // Both the success and the error path mark the kickoff finished; errors
+    // also persist the crawl error, exactly like the original.
+    if let Err(message) = &outcome {
+      tracing::error!(job_id, ?crawl_id, %message, "An error occurred during crawl setup");
+      if let Err(err) = state.redis.set_crawl_error(&crawl_id, message).await {
+        tracing::warn!(?err, ?crawl_id, "Failed to persist crawl error");
+      }
     }
-  }
-  if let Err(err) = state.redis.finish_crawl_kickoff(&crawl_id).await {
-    tracing::warn!(?err, ?crawl_id, "Failed to mark kickoff finished");
-  }
+    if let Err(err) = state.redis.finish_crawl_kickoff(&crawl_id).await {
+      tracing::warn!(?err, ?crawl_id, "Failed to mark kickoff finished");
+    }
 
-  outcome
-    .map(|_| json!({ "success": true }))
-    .map_err(|message| job_error(serialize_plain_error(&message)))
+    outcome
+      .map(|_| json!({ "success": true }))
+      .map_err(|message| job_error(serialize_plain_error(&message)))
+  })
 }
 
 async fn run_kickoff(
@@ -296,33 +300,35 @@ async fn add_kickoff_sitemap_job(
 
 /// `processKickoffSitemapJob` — the `sitemap` job name: fetch the sitemap,
 /// filter its URLs, lock and enqueue scrape jobs for them.
-pub(crate) async fn process_sitemap_job(
-  state: &crate::WorkerState,
-  job_id: &str,
-  data: &Value,
-) -> Result<Value, bullmq::Error> {
-  let input = ScrapeJobInput::parse(data)
-    .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
-  let Some(crawl_id) = input.crawl_id.clone() else {
-    return Err(job_error(serialize_plain_error(
-      "sitemap job is missing crawl_id",
-    )));
-  };
-  let Some(sitemap_url) = input.sitemap_url.clone() else {
-    return Err(job_error(serialize_plain_error(
-      "sitemap job is missing sitemapUrl",
-    )));
-  };
-  tracing::debug!(job_id, ?crawl_id, sitemap = %sitemap_url, "Processing sitemap job");
+pub(crate) fn process_sitemap_job(
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  data: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, bullmq::Error>> + Send>> {
+  Box::pin(async move {
+    let input = ScrapeJobInput::parse(&data)
+      .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
+    let Some(crawl_id) = input.crawl_id.clone() else {
+      return Err(job_error(serialize_plain_error(
+        "sitemap job is missing crawl_id",
+      )));
+    };
+    let Some(sitemap_url) = input.sitemap_url.clone() else {
+      return Err(job_error(serialize_plain_error(
+        "sitemap job is missing sitemapUrl",
+      )));
+    };
+    tracing::debug!(job_id, ?crawl_id, sitemap = %sitemap_url, "Processing sitemap job");
 
-  let outcome = run_sitemap_job(state, &input, &crawl_id, &sitemap_url).await;
+    let outcome = run_sitemap_job(&state, &input, &crawl_id, &sitemap_url).await;
 
-  // The original marks the job done in a `finally` block, whatever happened.
-  if let Err(err) = state.store.add_sitemap_job_done(&crawl_id, job_id).await {
-    tracing::warn!(?err, ?crawl_id, job_id, "Failed to mark sitemap job done");
-  }
+    // The original marks the job done in a `finally` block, whatever happened.
+    if let Err(err) = state.store.add_sitemap_job_done(&crawl_id, &job_id).await {
+      tracing::warn!(?err, ?crawl_id, job_id, "Failed to mark sitemap job done");
+    }
 
-  outcome
+    outcome
+  })
 }
 
 async fn run_sitemap_job(
@@ -734,18 +740,20 @@ fn now_ms() -> i64 {
 
 /// Puts a crawl whose sweep job was queued by an earlier build on the shared
 /// sweep instead.
-pub(crate) async fn adopt_legacy_sweep_job(
-  state: &crate::WorkerState,
-  data: &Value,
-) -> Result<Value, bullmq::Error> {
-  if let Some(crawl_id) = data.get("crawl_id").and_then(Value::as_str) {
-    state
-      .store
-      .track_active_crawl(crawl_id)
-      .await
-      .map_err(|err| retryable_error(format!("{err}")))?;
-  }
-  Ok(json!({ "success": true }))
+pub(crate) fn adopt_legacy_sweep_job(
+  state: Arc<crate::WorkerState>,
+  data: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, bullmq::Error>> + Send>> {
+  Box::pin(async move {
+    if let Some(crawl_id) = data.get("crawl_id").and_then(Value::as_str) {
+      state
+        .store
+        .track_active_crawl(crawl_id)
+        .await
+        .map_err(|err| retryable_error(format!("{err}")))?;
+    }
+    Ok(json!({ "success": true }))
+  })
 }
 
 #[cfg(test)]

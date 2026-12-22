@@ -57,6 +57,8 @@ fn search_query() -> SearchQuery {
     timeout: 5_000,
     include_domains: Vec::new(),
     exclude_domains: Vec::new(),
+    legacy: false,
+    page: None,
   }
 }
 

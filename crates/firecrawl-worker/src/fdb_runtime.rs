@@ -817,49 +817,63 @@ enum FdbDispatchError {
   Delayed { until_ms: u64 },
 }
 
-async fn dispatch_fdb_payload(
-  state: &WorkerState,
-  job_id: &str,
-  data: &Value,
-  delay: &RecordingDelay,
-) -> Result<Value, FdbDispatchError> {
-  let mode = data
-    .get("mode")
-    .and_then(Value::as_str)
-    .unwrap_or("single_urls");
-  let result = match mode {
-    "kickoff" => crate::crawl_logic::process_kickoff_job(state, job_id, data).await,
-    "kickoff_sitemap" => crate::crawl_logic::process_sitemap_job(state, job_id, data).await,
-    _ => {
-      if data.get("sitemapUrl").is_some() || data.get("sitemap_url").is_some() {
-        crate::crawl_logic::process_sitemap_job(state, job_id, data).await
-      } else {
-        crate::scrape_job::process_scrape_job(state, job_id, data, delay).await
+fn dispatch_fdb_payload(
+  state: Arc<WorkerState>,
+  job_id: String,
+  data: Value,
+  delay: Arc<RecordingDelay>,
+) -> Pin<Box<dyn Future<Output = Result<Value, FdbDispatchError>> + Send>> {
+  Box::pin(async move {
+    let mode = data
+      .get("mode")
+      .and_then(Value::as_str)
+      .unwrap_or("single_urls")
+      .to_string();
+    let result = match mode.as_str() {
+      "kickoff" => crate::crawl_logic::process_kickoff_job(Arc::clone(&state), job_id, data).await,
+      "kickoff_sitemap" => {
+        crate::crawl_logic::process_sitemap_job(Arc::clone(&state), job_id, data).await
       }
-    }
-  };
-  match result {
-    Ok(value) => Ok(value),
-    Err(bullmq::Error::Delayed) => {
-      let until_ms = delay.until_ms.load(Ordering::Relaxed);
-      if until_ms > 0 {
-        Err(FdbDispatchError::Delayed { until_ms })
-      } else {
-        Err(FdbDispatchError::Failed(
-          "job delayed without a timestamp".to_string(),
-        ))
+      _ => {
+        if data.get("sitemapUrl").is_some() || data.get("sitemap_url").is_some() {
+          crate::crawl_logic::process_sitemap_job(Arc::clone(&state), job_id, data).await
+        } else {
+          let scrape_delay: Arc<dyn crate::scrape_job::JobDelay> = delay.clone();
+          crate::scrape_job::process_scrape_job(Arc::clone(&state), job_id, data, scrape_delay)
+            .await
+        }
       }
+    };
+    match result {
+      Ok(value) => Ok(value),
+      Err(bullmq::Error::Delayed) => {
+        let until_ms = delay.until_ms.load(Ordering::Relaxed);
+        if until_ms > 0 {
+          Err(FdbDispatchError::Delayed { until_ms })
+        } else {
+          Err(FdbDispatchError::Failed(
+            "job delayed without a timestamp".to_string(),
+          ))
+        }
+      }
+      Err(error) => Err(FdbDispatchError::Failed(error.to_string())),
     }
-    Err(error) => Err(FdbDispatchError::Failed(error.to_string())),
-  }
+  })
 }
 
 fn production_handler(state: Arc<WorkerState>) -> FdbJobHandler {
   Arc::new(move |job: FdbClaimedJob| {
     let state = Arc::clone(&state);
     Box::pin(async move {
-      let delay = RecordingDelay::default();
-      match dispatch_fdb_payload(&state, &job.id, &job.payload, &delay).await {
+      let delay = Arc::new(RecordingDelay::default());
+      match dispatch_fdb_payload(
+        Arc::clone(&state),
+        job.id.clone(),
+        job.payload.clone(),
+        Arc::clone(&delay),
+      )
+      .await
+      {
         Ok(value) => FdbProcessOutcome::Completed(value),
         Err(FdbDispatchError::Delayed { until_ms }) => FdbProcessOutcome::Delayed { until_ms },
         Err(FdbDispatchError::Failed(reason)) => FdbProcessOutcome::Failed(reason),

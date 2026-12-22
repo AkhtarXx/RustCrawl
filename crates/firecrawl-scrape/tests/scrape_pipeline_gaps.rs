@@ -1542,8 +1542,8 @@ async fn combined_formats_and_observer_ordering() {
   assert_eq!(document.metadata.title.as_deref(), Some("Combo"));
   assert_eq!(document.metadata.description.as_deref(), Some("Desc"));
   assert_eq!(
-    document.metadata.custom.get("markdownSource"),
-    Some(&serde_json::json!("html-conversion"))
+    document.metadata.markdown_source,
+    Some(MarkdownSource::HtmlConversion)
   );
   let expected_order: Vec<String> = [
     "scrape.start",
@@ -1620,8 +1620,8 @@ async fn markdown_negotiation_source_availability_and_filters() {
   .await
   .expect("direct markdown");
   assert_eq!(
-    document.metadata.custom.get("markdownSource"),
-    Some(&serde_json::json!("markdown-direct"))
+    document.metadata.markdown_source,
+    Some(MarkdownSource::MarkdownDirect)
   );
   let markdown = document.markdown.as_deref().unwrap_or_default();
   assert!(markdown.contains("API Reference"), "{markdown}");
@@ -1667,8 +1667,8 @@ async fn markdown_negotiation_source_availability_and_filters() {
   .await
   .expect("html conversion fallback");
   assert_eq!(
-    document.metadata.custom.get("markdownSource"),
-    Some(&serde_json::json!("html-conversion"))
+    document.metadata.markdown_source,
+    Some(MarkdownSource::HtmlConversion)
   );
   let markdown = document.markdown.as_deref().unwrap_or_default();
   assert!(markdown.contains("the docs"), "{markdown}");

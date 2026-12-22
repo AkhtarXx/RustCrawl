@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -190,6 +191,23 @@ fn internal_options(input: &ScrapeJobInput, stored: Option<&Value>) -> InternalO
     crawl_id: input.crawl_id.clone(),
     priority: field("priority").and_then(Value::as_u64).map(|p| p as u32),
     force_engine,
+    extra_force_engines: field("forceEngine")
+      .and_then(Value::as_array)
+      .map(|engines| {
+        engines
+          .iter()
+          .filter_map(Value::as_str)
+          .map(str::to_string)
+          .collect::<Vec<String>>()
+      })
+      .unwrap_or_default(),
+    profile: field("profile").and_then(Value::as_str).map(str::to_string),
+    max_age: field("maxAge").and_then(Value::as_u64),
+    min_age: field("minAge").and_then(Value::as_u64),
+    lockdown: field("lockdown").and_then(Value::as_bool).unwrap_or(false),
+    agent_index_only: field("agentIndexOnly")
+      .and_then(Value::as_bool)
+      .unwrap_or(false),
     atsv: field("atsv").and_then(Value::as_bool).unwrap_or(false),
     is_parse: field("isParse").and_then(Value::as_bool).unwrap_or(false),
     is_pre_crawl: field("isPreCrawl")
@@ -210,6 +228,7 @@ fn internal_options(input: &ScrapeJobInput, stored: Option<&Value>) -> InternalO
     llm_function_id: field("llmFunctionId")
       .and_then(Value::as_str)
       .map(str::to_string),
+    json_grounding: None,
     // Uploads ride `/v2/parse` requests in-memory, never queue jobs.
     uploaded_file: None,
   }
@@ -329,7 +348,7 @@ fn slot_retry_delay(wait: Duration, outstanding: u64) -> Duration {
 /// Defers a paced crawl page to a later timestamp. BullMQ moves the real job
 /// back to the delayed set; the FoundationDB worker records the timestamp and
 /// sleeps while its lease heartbeat keeps the claim alive.
-pub(crate) trait JobDelay: Sync {
+pub(crate) trait JobDelay: Send + Sync {
   fn defer(
     &self,
     timestamp_ms: u64,
@@ -345,16 +364,16 @@ impl JobDelay for bullmq::Job {
   }
 }
 pub(crate) async fn process_scrape_job(
-  state: &crate::WorkerState,
-  job_id: &str,
-  data: &Value,
-  delay: &dyn JobDelay,
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  data: Value,
+  delay: Arc<dyn JobDelay>,
 ) -> Result<Value, bullmq::Error> {
-  let input = ScrapeJobInput::parse(data)
+  let input = ScrapeJobInput::parse(&data)
     .map_err(|err| job_error(serialize_plain_error(&err.to_string())))?;
-  tracing::info!(job_id, url = %input.url, crawl_id = ?input.crawl_id, "🐂 Worker taking job");
+  tracing::info!(job_id = %job_id, url = %input.url, crawl_id = ?input.crawl_id, "🐂 Worker taking job");
 
-  let mode = value_str_or(data, &["mode", "jobKind"], "single_urls");
+  let mode = value_str_or(&data, &["mode", "jobKind"], "single_urls");
   let attributes = vec![
     // `KeyValue` values take `&'static str` only, so the borrowed job id
     // is cloned into an owned string like the other attributes.
@@ -380,7 +399,12 @@ pub(crate) async fn process_scrape_job(
       firecrawl_telemetry::with_span_result(
         "scrape.job",
         attributes,
-        process_scrape_job_scoped(state, job_id, input, delay),
+        process_scrape_job_scoped(
+          Arc::clone(&state),
+          job_id.clone(),
+          input,
+          Arc::clone(&delay),
+        ),
       ),
     ),
   ))
@@ -404,17 +428,17 @@ pub(crate) async fn process_scrape_job(
 
 /// The unwrapped job body (`processJobWithTracing`'s `processJob` half).
 async fn process_scrape_job_scoped(
-  state: &crate::WorkerState,
-  job_id: &str,
+  state: Arc<crate::WorkerState>,
+  job_id: String,
   mut input: ScrapeJobInput,
-  delay: &dyn JobDelay,
+  delay: Arc<dyn JobDelay>,
 ) -> Result<Value, bullmq::Error> {
   // The stored crawl: fetched once, kept as JSON for field reads.
   let mut stored = None;
   if let Some(crawl_id) = input.crawl_id.as_deref() {
     let sc = state
       .store
-      .get_crawl(crawl_id)
+      .get_crawl(&crawl_id)
       .await
       .map_err(|err| retryable_error(format!("{err}")))?;
     if sc.is_none() {
@@ -431,9 +455,9 @@ async fn process_scrape_job_scoped(
       // failure bookkeeping, so mirror that.
       return Err(
         handle_scrape_failure(
-          state,
-          job_id,
-          &input,
+          Arc::clone(&state),
+          job_id.clone(),
+          input.clone(),
           ScrapeFailure::Unknown {
             inner: "Crawl not found".to_string(),
           },
@@ -449,7 +473,13 @@ async fn process_scrape_job_scoped(
         .unwrap_or(false);
       if cancelled {
         return Err(
-          handle_scrape_failure(state, job_id, &input, ScrapeFailure::JobCancelled).await,
+          handle_scrape_failure(
+            Arc::clone(&state),
+            job_id.clone(),
+            input.clone(),
+            ScrapeFailure::JobCancelled,
+          )
+          .await,
         );
       }
       if input.webhook.is_none() {
@@ -470,7 +500,9 @@ async fn process_scrape_job_scoped(
     let crawler = build_crawler(&state.config, stored, None)?;
     if !crawler.is_robots_allowed(&input.url) {
       let failure = robots_denial(&input.url);
-      return Err(handle_scrape_failure(state, job_id, &input, failure).await);
+      return Err(
+        handle_scrape_failure(Arc::clone(&state), job_id.clone(), input.clone(), failure).await,
+      );
     }
   }
 
@@ -491,7 +523,7 @@ async fn process_scrape_job_scoped(
       .saturating_add(SLOT_LEASE_MARGIN);
     let wait = state
       .redis
-      .acquire_crawl_slot(crawl_id, job_id, slots, lease)
+      .acquire_crawl_slot(crawl_id, &job_id, slots, lease)
       .await
       .map_err(|err| retryable_error(format!("{err}")))?;
     if let Some(wait) = wait {
@@ -507,11 +539,18 @@ async fn process_scrape_job_scoped(
       return Err(bullmq::Error::Delayed);
     }
   }
-  let outcome = run_scrape(state, job_id, &input, stored.as_ref(), internal).await;
+  let outcome = run_scrape(
+    Arc::clone(&state),
+    job_id.clone(),
+    input.clone(),
+    stored.clone(),
+    internal,
+  )
+  .await;
   if let Some(crawl_id) = paced_crawl.as_deref()
     && let Err(err) = state
       .redis
-      .release_crawl_slot(crawl_id, job_id, slot_delay)
+      .release_crawl_slot(crawl_id, &job_id, slot_delay)
       .await
   {
     tracing::warn!(
@@ -541,17 +580,17 @@ fn robots_denial(url: &str) -> ScrapeFailure {
 
 /// Scrapes the page and finishes the job.
 async fn run_scrape(
-  state: &crate::WorkerState,
-  job_id: &str,
-  input: &ScrapeJobInput,
-  stored: Option<&Value>,
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  input: ScrapeJobInput,
+  stored: Option<Value>,
   internal: InternalOptions,
 ) -> Result<Value, bullmq::Error> {
   // The Redis lease is shared across workers processing the same team's jobs.
   let limit = crate::concurrency::TeamConcurrencyLimiter::limit_for(&state.config);
   let permit = match state
     .concurrency
-    .acquire(&input.team_id, job_id, limit, None)
+    .acquire(&input.team_id, &job_id, limit, None)
     .await
   {
     Ok(permit) => permit,
@@ -566,22 +605,34 @@ async fn run_scrape(
       .formats
       .push(firecrawl_types::options::Format::RawHtml);
   }
-  let work = Box::pin(async {
+  let work_state = Arc::clone(&state);
+  let work_job_id = job_id.clone();
+  let work_input = input.clone();
+  let work_stored = stored.clone();
+  let work = Box::pin(async move {
     let document = match firecrawl_scrape::scrape(
-      job_id.to_string(),
-      input.url.clone(),
+      work_job_id.clone(),
+      work_input.url.clone(),
       options,
       internal,
-      &state.config,
+      &work_state.config,
     )
     .await
     {
       Ok(document) => document,
       Err(failure) => {
-        return Err(handle_scrape_failure(state, job_id, input, failure).await);
+        return Err(
+          handle_scrape_failure(
+            Arc::clone(&work_state),
+            work_job_id.clone(),
+            work_input.clone(),
+            failure,
+          )
+          .await,
+        );
       }
     };
-    finish_scrape_job(state, job_id, input, stored, document).await
+    finish_scrape_job(work_state, work_job_id, work_input, work_stored, document).await
   });
   let result = permit
     .run(work)
@@ -598,10 +649,10 @@ async fn run_scrape(
 /// discovery, crawl bookkeeping, page webhook, and the document as the job's
 /// return value (which is what crawl-logic.ts reads back via `getJobs`).
 async fn finish_scrape_job(
-  state: &crate::WorkerState,
-  job_id: &str,
-  input: &ScrapeJobInput,
-  stored: Option<&Value>,
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  input: ScrapeJobInput,
+  stored: Option<Value>,
   mut document: Document,
 ) -> Result<Value, bullmq::Error> {
   let raw_html = document.raw_html.clone().unwrap_or_default();
@@ -620,7 +671,7 @@ async fn finish_scrape_job(
       .map_err(|err| retryable_error(format!("{err}")))?;
     let stored_value = match fresh {
       Some(sc) => Some(serde_json::to_value(&sc).map_err(|err| retryable_error(format!("{err}")))?),
-      None => stored.cloned(),
+      None => stored.clone(),
     };
     let Some(stored) = stored_value.as_ref() else {
       return serde_json::to_value(&document).map_err(|err| retryable_error(format!("{err}")));
@@ -649,7 +700,10 @@ async fn finish_scrape_job(
           // keep a disallowed target out of the crawl.
           if !crawler.is_robots_allowed(&redirected) {
             let failure = robots_denial(&redirected);
-            return Err(handle_scrape_failure(state, job_id, input, failure).await);
+            return Err(
+              handle_scrape_failure(Arc::clone(&state), job_id.clone(), input.clone(), failure)
+                .await,
+            );
           }
           // The start page may redirect anywhere; the crawl follows it.
           let allowed = crawler.filter_url(&redirected, source_url, false).allowed;
@@ -727,8 +781,20 @@ async fn finish_scrape_job(
         let filtered =
           crawler.filter_links_detailed(links, usize::MAX, max_depth, false, false, false);
         tracing::debug!(job_id, links = filtered.links.len(), "Discovered links");
-        record_robots_blocked(state, &crawl_id, &filtered.robots_blocked).await;
-        enqueue_discovered_jobs(state, input, stored, &crawl_id, filtered.links).await?;
+        record_robots_blocked(
+          Arc::clone(&state),
+          crawl_id.clone(),
+          filtered.robots_blocked.clone(),
+        )
+        .await;
+        enqueue_discovered_jobs(
+          Arc::clone(&state),
+          input.clone(),
+          stored.clone(),
+          crawl_id.clone(),
+          filtered.links,
+        )
+        .await?;
       }
 
       // The start page must itself pass the crawl's filters. Checked after
@@ -786,21 +852,21 @@ async fn finish_scrape_job(
 /// The discovered-links loop: lock each URL and enqueue a scrape job for it,
 /// respecting the crawl limit exactly like scrape-worker.ts.
 async fn enqueue_discovered_jobs(
-  state: &crate::WorkerState,
-  input: &ScrapeJobInput,
-  stored: &Value,
-  crawl_id: &str,
+  state: Arc<crate::WorkerState>,
+  input: ScrapeJobInput,
+  stored: Value,
+  crawl_id: String,
   links: Vec<String>,
 ) -> Result<(), bullmq::Error> {
   if links.is_empty() {
     return Ok(());
   }
-  let crawl_limit = stored_crawler_number(stored, "limit");
+  let crawl_limit = stored_crawler_number(&stored, "limit");
   let mut remaining_limit = match crawl_limit {
     Some(limit) => {
       let visited = state
         .redis
-        .visited_unique_count(crawl_id)
+        .visited_unique_count(&crawl_id)
         .await
         .map_err(|err| retryable_error(format!("{err}")))?;
       (limit as i64).saturating_sub(visited as i64)
@@ -809,7 +875,7 @@ async fn enqueue_discovered_jobs(
   };
   let sc = state
     .store
-    .get_crawl(crawl_id)
+    .get_crawl(&crawl_id)
     .await
     .map_err(|err| retryable_error(format!("{err}")))?;
   let Some(sc) = sc else {
@@ -817,7 +883,7 @@ async fn enqueue_discovered_jobs(
     // vanished between the page scrape and its link enqueue.
     firecrawl_telemetry::record_crawl_state_missing(
       firecrawl_telemetry::CrawlStateSite::Gate,
-      crawl_id,
+      &crawl_id,
     );
     return Ok(());
   };
@@ -854,7 +920,7 @@ async fn enqueue_discovered_jobs(
     }
     let locked = state
       .store
-      .lock_url(crawl_id, &sc, &link)
+      .lock_url(&crawl_id, &sc, &link)
       .await
       .map_err(|err| retryable_error(format!("{err}")))?;
     if !locked {
@@ -868,14 +934,14 @@ async fn enqueue_discovered_jobs(
       "batch_scrape"
     };
     let new_job_id = match crate::enqueue_scrape_job(
-      state,
+      &state,
       crate::ScrapeJobSpec {
         kind,
         url: &link,
         options: &options_value,
         internal: &internal_value,
         team_id: &team_id,
-        crawl_id,
+        crawl_id: &crawl_id,
         origin: input.origin.as_deref(),
         crawler_options: crawler_options.as_ref(),
         is_source: false,
@@ -895,8 +961,12 @@ async fn enqueue_discovered_jobs(
   Ok(())
 }
 
-async fn record_robots_blocked(state: &crate::WorkerState, crawl_id: &str, urls: &[String]) {
-  if let Err(err) = state.store.record_robots_blocked(crawl_id, urls).await {
+async fn record_robots_blocked(
+  state: Arc<crate::WorkerState>,
+  crawl_id: String,
+  urls: Vec<String>,
+) {
+  if let Err(err) = state.store.record_robots_blocked(&crawl_id, &urls).await {
     tracing::warn!(?err, crawl_id, "Failed to record robots-blocked URLs");
   }
 }
@@ -904,9 +974,9 @@ async fn record_robots_blocked(state: &crate::WorkerState, crawl_id: &str, urls:
 /// The catch half of `processJob`: crawl bookkeeping for the failure, the
 /// failure webhook, and the serialized error as the job's failure reason.
 pub(crate) async fn handle_scrape_failure(
-  state: &crate::WorkerState,
-  job_id: &str,
-  input: &ScrapeJobInput,
+  state: Arc<crate::WorkerState>,
+  job_id: String,
+  input: ScrapeJobInput,
   failure: ScrapeFailure,
 ) -> bullmq::Error {
   // recordScrapeJobFinished lands before the failure bookkeeping, exactly
@@ -941,7 +1011,9 @@ pub(crate) async fn handle_scrape_failure(
     ScrapeFailure::RacedRedirect => {
       tracing::warn!(job_id, "🐂 Job got redirect raced, silently failing");
     }
-    ScrapeFailure::JobCancelled => tracing::warn!(job_id, "🐂 Job got cancelled, silently failing"),
+    ScrapeFailure::JobCancelled => {
+      tracing::warn!(job_id, "🐂 Job got cancelled, silently failing")
+    }
     _ => tracing::error!(job_id, failure = %failure, "🐂 Job errored"),
   }
 
@@ -963,7 +1035,7 @@ pub(crate) async fn handle_scrape_failure(
       ..
     } = &failure
     {
-      record_robots_blocked(state, &crawl_id, std::slice::from_ref(url)).await;
+      record_robots_blocked(Arc::clone(&state), crawl_id.clone(), vec![url.clone()]).await;
     }
     if let Err(err) = state
       .redis

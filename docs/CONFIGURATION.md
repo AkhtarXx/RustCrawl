@@ -135,29 +135,67 @@ See [docs/RUSTXNG.md](RUSTXNG.md) for the integration contract, profiles, and ve
 
 ### External staged upload storage
 
-A Rust host embedding the server can register one trusted external driver through
+A Rust host embedding the server can register a trusted external driver through
 `firecrawl_server::parse::install_parse_upload_driver` before serving requests.
-Set `PARSE_UPLOAD_STORAGE_DRIVER` to that registered name and provision the
-same signing configuration on every API replica that uses it. The driver
-supplies the upload target, reads the staged object with the specified byte
-bound and deletes it after parsing. The driver must enforce object expiry and
-make deletion idempotent. The API applies a ten-second deadline to each driver
-operation. The standalone API provides the `local` driver by default.
-Server startup rejects an explicitly selected external driver if it has not
-been registered.
+Set `PARSE_UPLOAD_STORAGE_DRIVER` to that registered name (or to the built-in
+`s3` driver described below) and provision the same signing configuration on
+every API replica that uses it. The driver supplies the upload target, reads
+the staged object with the specified byte bound and deletes it after parsing.
+The driver must enforce object expiry and make deletion idempotent. The API
+applies a ten-second deadline to each driver operation and retries transient
+object-store failures. The standalone API provides the `local` driver by
+default. Server startup rejects an explicitly selected driver if it has not
+been registered or if its configuration is incomplete.
 
-### FoundationDB diagnostics
+#### Built-in S3-compatible driver
 
-The optional native diagnostic executable can check readiness and inspect a
-NuQ job's metadata and status at one snapshot. It requires the FoundationDB
-client library and a cluster file. The API and worker continue to use Redis.
-The executable can enqueue, claim, renew and finish ungated standalone jobs
-in inline-results queues. It can also requeue a known expired standalone job
-below the stall limit. Group commands create, inspect and mark a group for
-cancellation. An upstream sweeper can drain these cancellation markers.
-The write commands change the selected database. Use
-the queue's configured shard and time bucket counts. The diagnostic deadline
-defaults to two seconds and can be set with NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS.
+`PARSE_UPLOAD_STORAGE_DRIVER=s3` enables presigned PUT staging (and optional
+direct API PUT proxying) against AWS S3, Cloudflare R2, MinIO or any
+S3-compatible endpoint using AWS Signature Version 4:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PARSE_UPLOAD_S3_BUCKET` | required | Bucket name (no `/` or whitespace) |
+| `PARSE_UPLOAD_S3_REGION` | `us-east-1` | SigV4 region (`auto` for Cloudflare R2) |
+| `PARSE_UPLOAD_S3_ENDPOINT` | unset | Custom `http(s)` endpoint; enables path-style URLs (R2, MinIO, local mock) |
+| `PARSE_UPLOAD_S3_ACCESS_KEY_ID` | required | Access key id |
+| `PARSE_UPLOAD_S3_SECRET_ACCESS_KEY` | required | Secret access key (redacted in `Debug`) |
+| `PARSE_UPLOAD_S3_SESSION_TOKEN` | unset | Optional session token (query or signed headers) |
+| `PARSE_UPLOAD_S3_URL_TTL_SECONDS` | `600` | Presigned PUT lifetime, 1..=604800, also bounded by `uploadRef` expiry |
+| `PARSE_UPLOAD_S3_REQUEST_TIMEOUT_MS` | `3000` | Per-attempt HTTP timeout |
+| `PARSE_UPLOAD_S3_MAX_ATTEMPTS` | `3` | Total attempts, 1..=5 |
+| `PARSE_UPLOAD_S3_RETRY_BASE_DELAY_MS` | `100` | Exponential backoff base, max 5000 |
+
+Mock-server and botocore SigV4 reference-vector tests cover the driver; live
+Cloudflare R2/AWS S3 verification requires credentials with bucket write
+access. Upstream's cloud-only GCS driver is not registered and is rejected at
+startup.
+
+### FoundationDB NuQ backend and diagnostics
+
+The native Linux build (`fdb-native` feature on `firecrawl-worker` and
+`firecrawl-server`) can run the API and worker on the FoundationDB NuQ backend.
+Set `NUQ_BACKEND=fdb` (or a non-empty `FDB_CLUSTER_FILE`) to select it; Redis
+is still used for crawl state and, when no FDB backend is selected, for the
+default BullMQ queue. Selecting FDB without a native build fails startup
+explicitly instead of silently opening Redis. The runtime starts the `scrape`
+and `crawl_finished` queue instances, cached read-version health checks,
+upstream `nuq_fdb_*` metrics, a periodic sweeper and `/admin/ops/nuq-fdb-metrics`;
+`/health/readiness` checks FDB before Redis.
+
+The separate `firecrawl-reconciler` binary drains the durable
+`crawl-job-done-repair` hash, reconciles team leases and runs the FDB queue
+sweep. Its loop interval defaults to 60 seconds and its HTTP endpoints
+`/health`, `/ready` and `/metrics` listen on `NUQ_RECONCILER_WORKER_PORT`
+(default `3012`).
+
+The native diagnostic executable in `firecrawl-nuq-fdb` can check readiness,
+inspect a NuQ job snapshot, and exercise standalone and grouped enqueue, claim,
+renew, finalize, external results, admission/promotion gates, slots, sweeper
+passes and group metadata/cancellation. The write commands change the selected
+database. Use the queue's configured shard and time bucket counts. The
+diagnostic deadline defaults to two seconds and can be set with
+`NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS`.
 
 ```sh
 docker build --platform linux/amd64 -f crates/firecrawl-nuq-fdb/Dockerfile -t rustcrawl-nuq-diagnostics:local .
@@ -166,4 +204,5 @@ python scripts/audit/probe_nuq_fdb.py
 
 The probe creates a disposable FoundationDB cluster and stops it when it exits.
 Add `--with-original` after pulling the pinned image in the probe to exercise
-original-to-Rust and Rust-to-original queue interoperability.
+original-to-Rust and Rust-to-original queue interoperability. A live native
+API-to-worker HTTP end-to-end run against FDB remains unverified.

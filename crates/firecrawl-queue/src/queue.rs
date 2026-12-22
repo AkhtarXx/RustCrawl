@@ -521,6 +521,15 @@ impl ScrapeQueueHandle {
     }
   }
 
+  /// Reads the raw BullMQ job (Redis backend only); used by worker tests
+  /// that drive the BullMQ processor directly.
+  pub async fn get_bullmq_job(&self, job_id: &str) -> Result<Option<bullmq::Job>, QueueError> {
+    match &self.backend {
+      ScrapeQueueBackend::Redis(queue) => Ok(queue.get_job(job_id).await?),
+      ScrapeQueueBackend::Fdb { .. } => Ok(None),
+    }
+  }
+
   /// Reads a job's state, returning `Unknown` for a missing FDB record.
   pub async fn get_job_state(&self, job_id: &str) -> Result<JobState, QueueError> {
     match &self.backend {
@@ -848,9 +857,7 @@ impl QueueService {
     let fdb = self.fdb.as_ref().ok_or_else(|| {
       QueueError::FoundationDb("queue service is not configured for FoundationDB".to_string())
     })?;
-    let resolved = i64::from(crate::priority::resolve_job_priority(
-      priority.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY),
-    ));
+    let resolved = i64::from(resolved_priority(priority, data).await);
     let mut payload = serde_json::to_value(data)?;
     if data.mode == JobMode::KickoffSitemap
       && let (Some(fields), Some(sitemap_url)) =

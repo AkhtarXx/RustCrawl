@@ -876,10 +876,8 @@ async fn derive_markdown_from_html(
   // Skip derivation if the engine or a postprocessor already set markdown.
   if document.markdown.is_some() {
     if is_direct {
-      document
-        .metadata
-        .custom
-        .insert("markdownSource".into(), "markdown-direct".into());
+      document.metadata.markdown_source =
+        Some(firecrawl_types::options::MarkdownSource::MarkdownDirect);
     }
     return Ok(());
   }
@@ -889,10 +887,8 @@ async fn derive_markdown_from_html(
       return Err(out_of_order("rawHtml is undefined"));
     };
     document.markdown = Some(raw_html);
-    document
-      .metadata
-      .custom
-      .insert("markdownSource".into(), "markdown-direct".into());
+    document.metadata.markdown_source =
+      Some(firecrawl_types::options::MarkdownSource::MarkdownDirect);
     return Ok(());
   }
 
@@ -954,10 +950,8 @@ async fn derive_markdown_from_html(
     document.markdown = Some(parse_markdown(&html));
   }
 
-  document
-    .metadata
-    .custom
-    .insert("markdownSource".into(), "html-conversion".into());
+  document.metadata.markdown_source =
+    Some(firecrawl_types::options::MarkdownSource::HtmlConversion);
   Ok(())
 }
 
@@ -1096,6 +1090,7 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
 
   if !options.has_format("markdown") {
     document.markdown = None;
+    document.metadata.markdown_source = None;
     document.metadata.custom.remove("markdownSource");
   }
   if !options.has_format("rawHtml") {

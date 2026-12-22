@@ -346,6 +346,9 @@ impl SearchProviderRegistry {
 
 fn builtin_search(source: SearchKind, query: SearchQuery) -> SearchFuture<'static> {
   Box::pin(async move {
+    if matches!(source, SearchKind::Papers) {
+      return Some(SearchResponse::default());
+    }
     let config = Config::from_env();
     let source_entry = match source {
       SearchKind::Web => SearchSource::Web {
@@ -362,6 +365,7 @@ fn builtin_search(source: SearchKind, query: SearchQuery) -> SearchFuture<'stati
         country: query.country.clone(),
         location: query.location.clone(),
       },
+      SearchKind::Papers => unreachable!("papers returned above"),
     };
     let request = SearchRequest {
       query: query.query.clone(),
@@ -447,6 +451,8 @@ mod tests {
       timeout: 5_000,
       include_domains: Vec::new(),
       exclude_domains: Vec::new(),
+      legacy: false,
+      page: None,
     }
   }
 

@@ -446,19 +446,20 @@ pub(crate) async fn enrich_images(options: EnrichImagesOptions<'_>) -> EnrichIma
 
   let mut fetched_files: Option<HashMap<String, FetchedImageFileBuffer>> = None;
   if can_host_files && let Some(uploader) = options.upload_file {
+    let pending: Vec<(usize, Option<FetchedImageFileBuffer>, String)> = kept
+      .iter()
+      .enumerate()
+      .map(|(idx, item)| (idx, item.fetched_buffer.clone(), item.url.clone()))
+      .collect();
     let uploads: Vec<(usize, Option<String>)> =
-      stream::iter(kept.iter().enumerate().map(|(idx, item)| {
-        let buffer = item.fetched_buffer.clone();
-        let url = item.url.clone();
-        async move {
-          let Some(buffer) = buffer else {
-            return (idx, None);
-          };
-          let uploaded = uploader
-            .upload(&url, &buffer.bytes, &buffer.content_type)
-            .await;
-          (idx, uploaded)
-        }
+      stream::iter(pending.into_iter().map(|(idx, buffer, url)| async move {
+        let Some(buffer) = buffer else {
+          return (idx, None);
+        };
+        let uploaded = uploader
+          .upload(&url, &buffer.bytes, &buffer.content_type)
+          .await;
+        (idx, uploaded)
       }))
       .buffered(IMAGE_ENRICH_CONCURRENCY)
       .collect()

@@ -22,11 +22,11 @@ The API is published on loopback by default. The [CI workflow](../.github/workfl
 
 | Review question | Evidence |
 | --- | --- |
-| What was ported? | The file ledger covers all 1,599 tracked upstream entries. Among 226 in-scope API source files, 147 have a Rust implementation or replacement, 76 are partial, and 3 have a known gap. [File coverage and source map](PORTING.md) |
+| What was ported? | The file ledger covers all 1,599 tracked upstream entries. Among 226 in-scope API source files, 222 have a Rust implementation or replacement and 4 remain partial. [File coverage and source map](PORTING.md) |
 | How close is the API contract? | 65/74 normalized matches on the normal Rust profile. The source PDF and shared Playwright profile matched 71/74. [Case breakdown](VERIFICATION-1E12D9C.md#compatibility) |
 | What does the speed comparison cover? | Two 100k bursts per profile and four alternating 48-client trials. The 48-client workload returned 576/576 valid responses per stack with 2.12× the throughput on RustCrawl. [Results](VERIFICATION-1E12D9C.md) |
 | How did extraction score? | Both stacks achieved 0.8533 macro F1 on 511 archived pages. These scores cover extracted HTML text. [Protocol and limits](EVALUATION.md) |
-| What affects migration? | Job state uses BullMQ on Redis. NuQ, provider hooks, hosted image storage and some PDF and browser behavior differ. Live search availability depends on the providers. [Review of 38 changes](UPSTREAM-REVIEW.md) |
+| What affects migration? | Job state uses BullMQ on Redis by default, with an optional FoundationDB NuQ backend. Hosted image storage, cross-origin browser frames and a few PDF/validation details remain different. Live search availability depends on the providers. [Review of 38 changes](UPSTREAM-REVIEW.md) |
 | Is 100,000 in flight supported? | Verified twice per stack on ten private hosts with a 4.5 s initial hold. The count includes queues. Public ingress and sustained capacity remain open. [Details](VERIFICATION-1E12D9C.md#100000-requests-per-trial) |
 
 The [configuration reference](CONFIGURATION.md) covers API admission, renderer limits and backend selection. [Recovery tests](BENCHMARKS.md#recovery-and-replica-tests) document earlier two-worker failover exercises.

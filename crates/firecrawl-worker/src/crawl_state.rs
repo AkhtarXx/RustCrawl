@@ -7,6 +7,8 @@
 //! server's crawl-status endpoints and the queue's `CrawlStore` agree with the
 //! worker regardless of which side wrote a key.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use redis::aio::ConnectionManager;
@@ -53,13 +55,17 @@ pub struct CrawlState {
 impl CrawlState {
   /// Connects to the crawl-state Redis, defaulting like the original's
   /// `new IORedis()` when `REDIS_URL` is unset.
-  pub async fn connect(config: &firecrawl_types::Config) -> Result<Self, WorkerError> {
-    let url = config
-      .redis_url
-      .clone()
-      .unwrap_or_else(|| "redis://127.0.0.1:6379".to_string());
-    let conn = firecrawl_queue::connect_redis(&url).await?;
-    Ok(Self { conn })
+  pub fn connect<'a>(
+    config: &'a firecrawl_types::Config,
+  ) -> Pin<Box<dyn Future<Output = Result<Self, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let url = config
+        .redis_url
+        .clone()
+        .unwrap_or_else(|| "redis://127.0.0.1:6379".to_string());
+      let conn = firecrawl_queue::connect_redis(&url).await?;
+      Ok(Self { conn })
+    })
   }
 
   pub(crate) fn connection(&self) -> ConnectionManager {
@@ -71,210 +77,289 @@ impl CrawlState {
   /// `CrawlStore` — it is an `Arc` over one multiplexed socket, so every
   /// method here takes `&self` and the worker can share it behind
   /// `Arc<WorkerState>`.
-  async fn integer(&self, cmd: &mut redis::Cmd) -> Result<i64, WorkerError> {
-    let mut conn = self.conn.clone();
-    cmd
-      .query_async::<i64>(&mut conn)
-      .await
-      .map_err(WorkerError::Redis)
+  fn integer<'a>(
+    &'a self,
+    cmd: &'a mut redis::Cmd,
+  ) -> Pin<Box<dyn Future<Output = Result<i64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let mut conn = self.conn.clone();
+      cmd
+        .query_async::<i64>(&mut conn)
+        .await
+        .map_err(WorkerError::Redis)
+    })
   }
 
   /// Runs a single Redis command that yields no reply.
-  async fn unit(&self, cmd: &mut redis::Cmd) -> Result<(), WorkerError> {
-    let mut conn = self.conn.clone();
-    cmd
-      .query_async::<()>(&mut conn)
-      .await
-      .map_err(WorkerError::Redis)
+  fn unit<'a>(
+    &'a self,
+    cmd: &'a mut redis::Cmd,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let mut conn = self.conn.clone();
+      cmd
+        .query_async::<()>(&mut conn)
+        .await
+        .map_err(WorkerError::Redis)
+    })
   }
 
   /// `SADD`, returning the number of members that were newly added.
-  async fn sadd(&self, key: String, members: &[String]) -> Result<i64, WorkerError> {
-    let mut cmd = redis::cmd("SADD");
-    cmd.arg(key);
-    for member in members {
-      cmd.arg(member);
-    }
-    self.integer(&mut cmd).await
+  fn sadd<'a>(
+    &'a self,
+    key: String,
+    members: &'a [String],
+  ) -> Pin<Box<dyn Future<Output = Result<i64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let mut cmd = redis::cmd("SADD");
+      cmd.arg(key);
+      for member in members {
+        cmd.arg(member);
+      }
+      self.integer(&mut cmd).await
+    })
   }
 
   /// `SCARD`.
-  async fn scard(&self, key: String) -> Result<u64, WorkerError> {
-    let count = self.integer(redis::cmd("SCARD").arg(key)).await?;
-    Ok(count.max(0) as u64)
+  fn scard<'a>(
+    &'a self,
+    key: String,
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let count = self.integer(redis::cmd("SCARD").arg(key)).await?;
+      Ok(count.max(0) as u64)
+    })
   }
 
   /// `EXPIRE` in seconds, like the original's pipelines.
-  async fn expire_secs(&self, key: String, secs: u64) -> Result<(), WorkerError> {
-    self.unit(redis::cmd("EXPIRE").arg(key).arg(secs)).await
+  fn expire_secs<'a>(
+    &'a self,
+    key: String,
+    secs: u64,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move { self.unit(redis::cmd("EXPIRE").arg(key).arg(secs)).await })
   }
 
   /// `SET key value EX secs` — the shape of every marker write in the
   /// original (`finishCrawlKickoff`, `setCrawlError`, `finishCrawl`, ...).
-  async fn set_expiring(&self, key: String, value: &str, secs: u64) -> Result<(), WorkerError> {
-    self
-      .unit(redis::cmd("SET").arg(key).arg(value).arg("EX").arg(secs))
-      .await
+  fn set_expiring<'a>(
+    &'a self,
+    key: String,
+    value: &'a str,
+    secs: u64,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      self
+        .unit(redis::cmd("SET").arg(key).arg(value).arg("EX").arg(secs))
+        .await
+    })
   }
 
   // --- visited sets (lib/crawl-redis.ts lockURL / finishCrawl) --------------
 
   /// Marks URL permutations as visited (the redirect-race guard in
   /// scrape-worker.ts). Returns how many members were newly added.
-  pub async fn visited_add_many(
-    &self,
-    crawl_id: &str,
-    members: &[String],
-  ) -> Result<u64, WorkerError> {
-    if members.is_empty() {
-      return Ok(0);
-    }
-    let added = self.sadd(key(crawl_id, ":visited"), members).await?;
-    self
-      .expire_secs(key(crawl_id, ":visited"), CRAWL_TTL_SECS)
-      .await?;
-    Ok(added.max(0) as u64)
+  pub fn visited_add_many<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    members: &'a [String],
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      if members.is_empty() {
+        return Ok(0);
+      }
+      let added = self.sadd(key(crawl_id, ":visited"), members).await?;
+      self
+        .expire_secs(key(crawl_id, ":visited"), CRAWL_TTL_SECS)
+        .await?;
+      Ok(added.max(0) as u64)
+    })
   }
 
   /// `SCARD crawl:<id>:visited_unique` — the crawl-limit counter.
-  pub async fn visited_unique_count(&self, crawl_id: &str) -> Result<u64, WorkerError> {
-    self.scard(key(crawl_id, ":visited_unique")).await
+  pub fn visited_unique_count<'a>(
+    &'a self,
+    crawl_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move { self.scard(key(crawl_id, ":visited_unique")).await })
   }
 
   /// Removes a normalized URL from `visited_unique`, like the scrape-worker
   /// failure path does so the crawl-limit budget is not consumed by a failed
   /// scrape.
-  pub async fn visited_unique_remove(&self, crawl_id: &str, url: &str) -> Result<(), WorkerError> {
-    self
-      .unit(
-        redis::cmd("SREM")
-          .arg(key(crawl_id, ":visited_unique"))
-          .arg(url),
-      )
-      .await
+  pub fn visited_unique_remove<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    url: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      self
+        .unit(
+          redis::cmd("SREM")
+            .arg(key(crawl_id, ":visited_unique"))
+            .arg(url),
+        )
+        .await
+    })
   }
 
   // --- job bookkeeping (SCARDs the sweeper needs) ---------------------------
 
   /// How many page jobs are still outstanding (`SCARD jobs - SCARD jobs_done`).
-  pub async fn outstanding_jobs(&self, crawl_id: &str) -> Result<u64, WorkerError> {
-    let jobs = self.scard(key(crawl_id, ":jobs")).await?;
-    Ok(jobs.saturating_sub(self.scard(key(crawl_id, ":jobs_done")).await?))
+  pub fn outstanding_jobs<'a>(
+    &'a self,
+    crawl_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let jobs = self.scard(key(crawl_id, ":jobs")).await?;
+      Ok(jobs.saturating_sub(self.scard(key(crawl_id, ":jobs_done")).await?))
+    })
   }
 
   /// Claims one of the crawl's page slots (`maxConcurrency`, or a single slot
   /// when `delay` is set). `None` means the job may run; otherwise it should
   /// come back after the returned wait. Slots are leased so a crashed worker
   /// frees them, and a job that already holds one keeps it.
-  pub async fn acquire_crawl_slot(
-    &self,
-    crawl_id: &str,
-    job_id: &str,
+  pub fn acquire_crawl_slot<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    job_id: &'a str,
     slots: u32,
     lease: Duration,
-  ) -> Result<Option<Duration>, WorkerError> {
-    let wait_ms = self
-      .integer(
-        redis::cmd("EVAL")
-          .arg(ACQUIRE_SLOT_SCRIPT)
-          .arg(2)
-          .arg(key(crawl_id, ":slots"))
-          .arg(key(crawl_id, ":next_start"))
-          .arg(job_id)
-          .arg(slots)
-          .arg(u64::try_from(lease.as_millis()).unwrap_or(u64::MAX))
-          .arg(SLOT_POLL_MS),
+  ) -> Pin<Box<dyn Future<Output = Result<Option<Duration>, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let wait_ms = self
+        .integer(
+          redis::cmd("EVAL")
+            .arg(ACQUIRE_SLOT_SCRIPT)
+            .arg(2)
+            .arg(key(crawl_id, ":slots"))
+            .arg(key(crawl_id, ":next_start"))
+            .arg(job_id)
+            .arg(slots)
+            .arg(u64::try_from(lease.as_millis()).unwrap_or(u64::MAX))
+            .arg(SLOT_POLL_MS),
+        )
+        .await?;
+      Ok(
+        u64::try_from(wait_ms)
+          .ok()
+          .filter(|ms| *ms > 0)
+          .map(Duration::from_millis),
       )
-      .await?;
-    Ok(
-      u64::try_from(wait_ms)
-        .ok()
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis),
-    )
+    })
   }
 
   /// Returns a page slot; with a `delay`, the next page waits that long.
-  pub async fn release_crawl_slot(
-    &self,
-    crawl_id: &str,
-    job_id: &str,
+  pub fn release_crawl_slot<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    job_id: &'a str,
     delay: Duration,
-  ) -> Result<(), WorkerError> {
-    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-    if delay_ms > 0 {
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+      if delay_ms > 0 {
+        self
+          .unit(
+            redis::cmd("SET")
+              .arg(key(crawl_id, ":next_start"))
+              .arg(1)
+              .arg("PX")
+              .arg(delay_ms),
+          )
+          .await?;
+      }
       self
-        .unit(
-          redis::cmd("SET")
-            .arg(key(crawl_id, ":next_start"))
-            .arg(1)
-            .arg("PX")
-            .arg(delay_ms),
-        )
-        .await?;
-    }
-    self
-      .unit(redis::cmd("ZREM").arg(key(crawl_id, ":slots")).arg(job_id))
-      .await
+        .unit(redis::cmd("ZREM").arg(key(crawl_id, ":slots")).arg(job_id))
+        .await
+    })
   }
 
   /// `ZCARD crawl:<id>:jobs_donez_ordered` — the completed-documents count
   /// (`getDoneJobsOrderedLength` with `until: Infinity`).
-  pub async fn done_jobs_ordered_count(&self, crawl_id: &str) -> Result<u64, WorkerError> {
-    let count = self
-      .integer(redis::cmd("ZCARD").arg(key(crawl_id, ":jobs_donez_ordered")))
-      .await?;
-    Ok(count.max(0) as u64)
+  pub fn done_jobs_ordered_count<'a>(
+    &'a self,
+    crawl_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let count = self
+        .integer(redis::cmd("ZCARD").arg(key(crawl_id, ":jobs_donez_ordered")))
+        .await?;
+      Ok(count.max(0) as u64)
+    })
   }
 
   /// `SREM crawl:<id>:jobs_qualified` on the scrape failure path.
-  pub async fn jobs_qualified_remove(
-    &self,
-    crawl_id: &str,
-    job_id: &str,
-  ) -> Result<(), WorkerError> {
-    self
-      .unit(
-        redis::cmd("SREM")
-          .arg(key(crawl_id, ":jobs_qualified"))
-          .arg(job_id),
-      )
-      .await
+  pub fn jobs_qualified_remove<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    job_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      self
+        .unit(
+          redis::cmd("SREM")
+            .arg(key(crawl_id, ":jobs_qualified"))
+            .arg(job_id),
+        )
+        .await
+    })
   }
 
   // --- sitemap bookkeeping (scrape-worker.ts addKickoffSitemapJob) -----------
 
   /// `SCARD crawl:<id>:sitemaps` — the "max 20 sitemaps per crawl" cap.
-  pub async fn sitemaps_count(&self, crawl_id: &str) -> Result<u64, WorkerError> {
-    self.scard(key(crawl_id, ":sitemaps")).await
+  pub fn sitemaps_count<'a>(
+    &'a self,
+    crawl_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<u64, WorkerError>> + Send + 'a>> {
+    Box::pin(async move { self.scard(key(crawl_id, ":sitemaps")).await })
   }
 
   /// `SADD crawl:<id>:sitemaps`; returns `true` when the sitemap was newly
   /// added (the original's "sitemap already hit" check).
-  pub async fn sitemap_lock(&self, crawl_id: &str, sitemap_url: &str) -> Result<bool, WorkerError> {
-    let added = self
-      .sadd(key(crawl_id, ":sitemaps"), &[sitemap_url.to_string()])
-      .await?;
-    self
-      .expire_secs(key(crawl_id, ":sitemaps"), CRAWL_TTL_SECS)
-      .await?;
-    Ok(added == 1)
+  pub fn sitemap_lock<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    sitemap_url: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<bool, WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      let added = self
+        .sadd(key(crawl_id, ":sitemaps"), &[sitemap_url.to_string()])
+        .await?;
+      self
+        .expire_secs(key(crawl_id, ":sitemaps"), CRAWL_TTL_SECS)
+        .await?;
+      Ok(added == 1)
+    })
   }
 
   // --- crawl lifecycle markers ----------------------------------------------
 
   /// `finishCrawlKickoff`: sets `crawl:<id>:kickoff:finish`.
-  pub async fn finish_crawl_kickoff(&self, crawl_id: &str) -> Result<(), WorkerError> {
-    self
-      .set_expiring(key(crawl_id, ":kickoff:finish"), "yes", CRAWL_TTL_SECS)
-      .await
+  pub fn finish_crawl_kickoff<'a>(
+    &'a self,
+    crawl_id: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      self
+        .set_expiring(key(crawl_id, ":kickoff:finish"), "yes", CRAWL_TTL_SECS)
+        .await
+    })
   }
 
   /// `setCrawlError`.
-  pub async fn set_crawl_error(&self, crawl_id: &str, error: &str) -> Result<(), WorkerError> {
-    self
-      .set_expiring(key(crawl_id, ":error"), error, CRAWL_TTL_SECS)
-      .await
+  pub fn set_crawl_error<'a>(
+    &'a self,
+    crawl_id: &'a str,
+    error: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>> {
+    Box::pin(async move {
+      self
+        .set_expiring(key(crawl_id, ":error"), error, CRAWL_TTL_SECS)
+        .await
+    })
   }
 }
 

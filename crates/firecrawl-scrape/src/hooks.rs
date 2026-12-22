@@ -395,7 +395,30 @@ pub(crate) async fn call_html_clean(
   plan: HtmlCleanPlan,
   meta: &ScrapeMeta,
 ) -> Result<HtmlCleanPlan, ScrapeFailure> {
-  bounded("scrape.html.clean", hooks.scrape_html_clean(plan, meta)).await
+  let original = plan.clone();
+  match tokio::time::timeout(
+    HOOK_BUDGET,
+    AssertUnwindSafe(hooks.scrape_html_clean(plan, meta)).catch_unwind(),
+  )
+  .await
+  {
+    Ok(Ok(Ok(updated))) => Ok(updated),
+    Ok(Ok(Err(failure))) => Err(failure),
+    Ok(Err(_panic)) => {
+      tracing::warn!(
+        hook = "scrape.html.clean",
+        "scrape hook panicked; using original plan"
+      );
+      Ok(original)
+    }
+    Err(_) => {
+      tracing::warn!(
+        hook = "scrape.html.clean",
+        "scrape hook timed out; using original plan"
+      );
+      Ok(original)
+    }
+  }
 }
 
 pub(crate) async fn call_document_markdown(

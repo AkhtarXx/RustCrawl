@@ -25,4 +25,4 @@ Both stacks scored **0.853320 macro F1** on 511 archived HTML pages, with 506 no
 
 Run `python scripts/audit/verify_candidate.py` to recompute the reported counts from the checked-in [load results](benchmarks/cloudflare-57438ce-burst.json), [API replay](benchmarks/cloudflare-57438ce-release.json) and [WCXB scores](benchmarks/cloudflare-57438ce-wcxb.json).
 
-The [remaining work ledger](REMAINING-GAPS.md) still records seven missing files and 73 partial files. FoundationDB job ownership, promotion, sweeper and worker integration remain unimplemented. Hosted provider implementations, request context and related contracts remain open.
+The [remaining work ledger](REMAINING-GAPS.md) records four partial files and no identified gap rows after the 22 December gap-closure pass. FoundationDB admission, promotion, sweeper and worker runtime are implemented and pass live disposable-FDB probes; live native API-to-worker HTTP end-to-end runs and live hosted S3/R2 verification remain unverified. [Gap-closure verification](VERIFICATION-2026-12-22-GAPS.md)
