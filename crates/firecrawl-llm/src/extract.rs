@@ -593,7 +593,7 @@ pub async fn generate_completions_tracked(
   tracking: &mut CostTracking,
 ) -> Result<CompletionOutput, LlmError> {
   let events_start = tracking.events.len();
-  let mut client = LlmClient::new(config)?;
+  let mut client = LlmClient::for_model(config, &request.model)?;
   if let Some(delays) = &request.retry_delays {
     client = client.with_retry_delays(delays.clone());
   }

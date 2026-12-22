@@ -352,6 +352,15 @@ fn admit_url(input: &str, allow_local: bool) -> Result<String, String> {
 }
 
 fn check_model(options: &ScrapeOptions, config: &firecrawl_types::Config) -> Result<(), ApiError> {
+  let service = crate::service::installed_service();
+  check_model_with_service(options, config, service.as_deref())
+}
+
+pub(crate) fn check_model_with_service(
+  options: &ScrapeOptions,
+  config: &firecrawl_types::Config,
+  service: Option<&crate::service::Service>,
+) -> Result<(), ApiError> {
   if [
     &config.openai_api_key,
     &config.openai_base_url,
@@ -367,27 +376,45 @@ fn check_model(options: &ScrapeOptions, config: &firecrawl_types::Config) -> Res
     .iter()
     .map(|f| f.kind())
     .find(|kind| matches!(*kind, "json" | "summary" | "question" | "query"))
-    .map(|kind| format!("The \"{kind}\" format"))
+    .map(|kind| {
+      (
+        format!("The \"{kind}\" format"),
+        matches!(kind, "question" | "query"),
+      )
+    })
     .or_else(|| {
       options
         .check_prompt_injection
-        .then(|| "checkPromptInjection".into())
+        .then(|| ("checkPromptInjection".into(), false))
     })
     .or_else(|| {
       options
         .only_clean_content
-        .then(|| "onlyCleanContent".into())
+        .then(|| ("onlyCleanContent".into(), false))
     });
-  if let Some(feature) = required {
-    return Err(ApiError::Coded {
-      status: StatusCode::BAD_REQUEST,
-      code: "LLM_NOT_CONFIGURED",
-      message: format!(
-        "{feature} requires an LLM provider. Set OPENAI_API_KEY, OPENAI_BASE_URL or OLLAMA_BASE_URL on the server."
-      ),
-    });
+  let Some((feature, query_kind)) = required else {
+    return Ok(());
+  };
+  // A service extension can replace the built-in OpenAI/Ollama providers (or
+  // contribute query providers); admission must accept those even when the
+  // process config has no API key or base URL.
+  let service_ready = service.is_some_and(|service| {
+    if query_kind {
+      !crate::service::query_providers(&service.llm_providers).is_empty()
+    } else {
+      crate::service::extraction_provider(&service.llm_providers).is_some()
+    }
+  });
+  if service_ready {
+    return Ok(());
   }
-  Ok(())
+  Err(ApiError::Coded {
+    status: StatusCode::BAD_REQUEST,
+    code: "LLM_NOT_CONFIGURED",
+    message: format!(
+      "{feature} requires an LLM provider. Set OPENAI_API_KEY, OPENAI_BASE_URL or OLLAMA_BASE_URL on the server."
+    ),
+  })
 }
 
 /// Runs the pinned `scrapeRequestSchema` wire validation and aggregates all
@@ -753,13 +780,13 @@ pub async fn scrape_controller(
   let scrape = crate::service::bridge::scoped_scrape(
     &service,
     &state.config,
-    firecrawl_scrape::scrape(
+    crate::service::llm_providers::scope_installed_llm(firecrawl_scrape::scrape(
       job_id.clone(),
       url,
       request.options.clone(),
       internal,
       &state.config,
-    ),
+    )),
   );
   let document = match scope(ctx.clone(), scrape).await {
     Ok(document) => document,
@@ -1048,7 +1075,11 @@ pub async fn crawl_controller(
         false,
       )
       .await;
-    match crate::prompt_options::crawl_prompt_options(&state.config, &enhanced_prompt).await {
+    match crate::service::llm_providers::scope_installed_llm(
+      crate::prompt_options::crawl_prompt_options(&state.config, &enhanced_prompt),
+    )
+    .await
+    {
       Ok(options) => prompt_generated_options = options,
       Err(ApiError::Scrape { failure, .. }) => {
         // getErrorHttpResponse: render error classes with a declared HTTP
@@ -1377,27 +1408,30 @@ pub async fn crawl_params_preview_controller(
       true,
     )
     .await;
-  let generated =
-    match crate::prompt_options::crawl_prompt_options(&state.config, &enhanced_prompt).await {
-      Ok(generated) => generated,
-      Err(ApiError::Scrape { failure, .. }) => {
-        // getErrorHttpResponse where declared; otherwise the preview's plain
-        // 400 (no job id — the preview creates no job).
-        if failure.http_status().is_some() {
-          tracing::error!(%failure, "Failed to generate crawler params preview");
-          return Err(ApiError::Scrape {
-            failure,
-            job_id: None,
-          });
-        }
+  let generated = match crate::service::llm_providers::scope_installed_llm(
+    crate::prompt_options::crawl_prompt_options(&state.config, &enhanced_prompt),
+  )
+  .await
+  {
+    Ok(generated) => generated,
+    Err(ApiError::Scrape { failure, .. }) => {
+      // getErrorHttpResponse where declared; otherwise the preview's plain
+      // 400 (no job id — the preview creates no job).
+      if failure.http_status().is_some() {
         tracing::error!(%failure, "Failed to generate crawler params preview");
-        return Err(ApiError::Plain {
-          status: StatusCode::BAD_REQUEST,
-          message: "Failed to process natural language prompt. Please try rephrasing.".to_string(),
+        return Err(ApiError::Scrape {
+          failure,
+          job_id: None,
         });
       }
-      Err(other) => return Err(other),
-    };
+      tracing::error!(%failure, "Failed to generate crawler params preview");
+      return Err(ApiError::Plain {
+        status: StatusCode::BAD_REQUEST,
+        message: "Failed to process natural language prompt. Please try rephrasing.".to_string(),
+      });
+    }
+    Err(other) => return Err(other),
+  };
 
   let parsed_options = crate::prompt_options::parse_prompt_crawler_options(&generated);
   let data = crawl_params_preview_data(&request.url, &parsed_options);

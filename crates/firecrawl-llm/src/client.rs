@@ -26,6 +26,8 @@
 //!   [`MeteringEvent`] (success, retry, cancellation, missing usage,
 //!   failure) so usage survives retries and partial jobs.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use firecrawl_types::Config;
@@ -42,11 +44,14 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// The name `@ai-sdk/openai` sends as the strict-mode json schema name.
 const JSON_SCHEMA_NAME: &str = "response_format";
 
-/// Which built-in provider a request goes to (`coreLlmProviders`).
+/// Which provider family a request goes to (`coreLlmProviders`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProvider {
   OpenAi,
   Ollama,
+  /// A provider contributed through the service registry, reached through its
+  /// resolved OpenAI-compatible endpoint.
+  Custom,
 }
 
 impl LlmProvider {
@@ -55,8 +60,41 @@ impl LlmProvider {
     match self {
       Self::OpenAi => "openai",
       Self::Ollama => "ollama",
+      Self::Custom => "custom",
     }
   }
+}
+
+/// A concrete OpenAI-compatible endpoint resolved by an embedding service's
+/// LLM provider registry (`getModel` in `lib/generic-ai.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLlmEndpoint {
+  /// Provider name (`openai`, `ollama`, or a contributed provider name).
+  pub provider: String,
+  /// Model id after the `MODEL_NAME` override and provider mapping.
+  pub model_id: String,
+  /// Chat-completions base URL (`{base_url}/chat/completions`).
+  pub base_url: String,
+  pub api_key: Option<String>,
+  /// Extra request headers the provider requires.
+  pub headers: BTreeMap<String, String>,
+}
+
+/// Resolves a requested model name through a service's LLM provider registry.
+pub type LlmModelResolver =
+  Arc<dyn Fn(&Config, &str) -> Result<ResolvedLlmEndpoint, LlmError> + Send + Sync>;
+
+tokio::task_local! {
+  static MODEL_RESOLVER: LlmModelResolver;
+}
+
+/// Runs `future` with `resolver` installed as the task-local model resolver
+/// consulted by [`LlmClient::for_model`]. Concurrent tasks stay isolated.
+pub async fn scope_model_resolver<F, T>(resolver: LlmModelResolver, future: F) -> T
+where
+  F: std::future::Future<Output = T>,
+{
+  MODEL_RESOLVER.scope(resolver, future).await
 }
 
 /// One chat-completions message (`role` + `content`).
@@ -258,6 +296,10 @@ pub enum LlmError {
   /// `lib/generic-ai.ts`).
   #[error("LLM provider \"{0}\" is not configured.")]
   NotConfigured(String),
+  /// A service provider registry could not resolve a model (not registered,
+  /// disabled, or refused by policy).
+  #[error("{0}")]
+  Provider(String),
   /// `CostTracking::addCall` exceeded the configured limit.
   #[error("{0}")]
   CostLimit(#[from] CostLimitExceededError),
@@ -277,6 +319,7 @@ impl LlmError {
       Self::NotConfigured(provider) => {
         format!("LLM provider \"{provider}\" is not configured.")
       }
+      Self::Provider(message) => message.clone(),
       Self::CostLimit(error) => error.to_string(),
     }
   }
@@ -314,8 +357,26 @@ pub struct LlmClient {
   api_key: Option<String>,
   model_name: Option<String>,
   provider: LlmProvider,
+  provider_name: String,
+  headers: BTreeMap<String, String>,
+  resolver: Option<ResolverState>,
   request_timeout: Duration,
   retry_delays: Vec<Duration>,
+}
+
+#[derive(Clone)]
+struct ResolverState {
+  resolver: LlmModelResolver,
+  config: Config,
+  initial_request: String,
+}
+
+impl std::fmt::Debug for ResolverState {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ResolverState")
+      .field("initial_request", &self.initial_request)
+      .finish()
+  }
 }
 
 impl LlmClient {
@@ -356,6 +417,59 @@ impl LlmClient {
       api_key,
       model_name: trimmed_or_none(config.model_name.as_deref()).map(str::to_string),
       provider,
+      provider_name: provider.as_str().to_string(),
+      headers: BTreeMap::new(),
+      resolver: None,
+      request_timeout: REQUEST_TIMEOUT,
+      retry_delays: RETRY_DELAYS.to_vec(),
+    })
+  }
+
+  /// Builds a client for `requested` through the task-local service model
+  /// resolver when one is installed ([`scope_model_resolver`]), otherwise
+  /// falling back to the process config selection of [`LlmClient::new`].
+  pub fn for_model(config: &Config, requested: &str) -> Result<Self, LlmError> {
+    match MODEL_RESOLVER.try_with(Arc::clone) {
+      Ok(resolver) => {
+        let resolved = resolver(config, requested)?;
+        Self::from_resolved(config, resolved, Some(resolver), requested)
+      }
+      Err(_) => Self::new(config),
+    }
+  }
+
+  fn from_resolved(
+    config: &Config,
+    resolved: ResolvedLlmEndpoint,
+    resolver: Option<LlmModelResolver>,
+    requested: &str,
+  ) -> Result<Self, LlmError> {
+    let http = reqwest::Client::builder()
+      .connect_timeout(CONNECT_TIMEOUT)
+      .build()
+      .map_err(|error| LlmError::Request(error.to_string()))?;
+    let provider = match resolved.provider.as_str() {
+      "ollama" => LlmProvider::Ollama,
+      "openai" => LlmProvider::OpenAi,
+      _ => LlmProvider::Custom,
+    };
+    let mut base_url = resolved.base_url.trim_end_matches('/').to_string();
+    if provider == LlmProvider::Ollama && !base_url.ends_with("/v1") {
+      base_url.push_str("/v1");
+    }
+    Ok(Self {
+      http,
+      base_url,
+      api_key: resolved.api_key,
+      model_name: Some(resolved.model_id),
+      provider,
+      provider_name: resolved.provider,
+      headers: resolved.headers,
+      resolver: resolver.map(|resolver| ResolverState {
+        resolver,
+        config: config.clone(),
+        initial_request: requested.to_string(),
+      }),
       request_timeout: REQUEST_TIMEOUT,
       retry_delays: RETRY_DELAYS.to_vec(),
     })
@@ -373,9 +487,15 @@ impl LlmClient {
     self
   }
 
-  /// The provider this client talks to.
+  /// The provider family this client talks to.
   pub const fn provider(&self) -> LlmProvider {
     self.provider
+  }
+
+  /// The provider name as the service registry keys it (including
+  /// contributed provider names).
+  pub fn provider_name(&self) -> &str {
+    &self.provider_name
   }
 
   /// The chat-completions base URL (`{base}/chat/completions` is the
@@ -384,8 +504,16 @@ impl LlmClient {
     &self.base_url
   }
 
-  /// `getModel`: `config.MODEL_NAME?.trim() || name`.
+  /// `getModel`: `config.MODEL_NAME?.trim() || name`. With a service model
+  /// resolver, a different requested name (the quota fallback model) is
+  /// resolved through the registry as well.
   pub fn resolve_model(&self, requested: &str) -> String {
+    if let Some(state) = &self.resolver
+      && state.initial_request != requested
+      && let Ok(resolved) = (state.resolver)(&state.config, requested)
+    {
+      return resolved.model_id;
+    }
     self
       .model_name
       .clone()
@@ -503,6 +631,9 @@ impl LlmClient {
         let mut request = self.http.post(&endpoint);
         if let Some(api_key) = &self.api_key {
           request = request.bearer_auth(api_key);
+        }
+        for (name, value) in &self.headers {
+          request = request.header(name, value);
         }
         let response = request.json(&payload).send().await?;
         let status = response.status();
@@ -976,6 +1107,77 @@ pub(crate) mod tests {
     let config = test_config(Some("sk-test"), None, Some("   "), None);
     let client = LlmClient::new(&config).expect("client construction failed");
     assert_eq!(client.resolve_model("gpt-4o-mini"), "gpt-4o-mini");
+  }
+
+  #[tokio::test]
+  async fn service_model_resolver_selects_custom_endpoint_headers_and_retry_model() {
+    let server = MockServer::start(vec![MockResponse::json(
+      200,
+      completion_json(
+        "ok",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+        "stop",
+      ),
+    )])
+    .await;
+    let config = test_config(None, None, None, None);
+    let base = format!("{}/v1", server.base_url());
+    let resolver: LlmModelResolver = Arc::new(move |_config, requested| {
+      Ok(ResolvedLlmEndpoint {
+        provider: "acme".into(),
+        model_id: format!("acme:{requested}"),
+        base_url: base.clone(),
+        api_key: Some("acme-key".into()),
+        headers: BTreeMap::from([("x-acme".to_string(), "1".to_string())]),
+      })
+    });
+    let generation = scope_model_resolver(resolver, async {
+      let client = LlmClient::for_model(&config, "gpt-4o-mini").expect("resolved client");
+      assert_eq!(client.provider(), LlmProvider::Custom);
+      assert_eq!(client.provider_name(), "acme");
+      assert_eq!(client.resolve_model("gpt-4o-mini"), "acme:gpt-4o-mini");
+      assert_eq!(client.resolve_model("gpt-4.1-mini"), "acme:gpt-4.1-mini");
+      let model = client.resolve_model("gpt-4o-mini");
+      client
+        .generate(&[ChatMessage::user("hi")], &GenerateOptions::text(model))
+        .await
+    })
+    .await
+    .expect("generation");
+    assert_eq!(generation.text, "ok");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(
+      requests[0].header("authorization").as_deref(),
+      Some("Bearer acme-key")
+    );
+    assert_eq!(requests[0].header("x-acme").as_deref(), Some("1"));
+    let body: Value = serde_json::from_str(&requests[0].body).expect("body");
+    assert_eq!(body.get("model"), Some(&json!("acme:gpt-4o-mini")));
+  }
+
+  #[test]
+  fn service_model_resolver_errors_propagate_and_scope_restores_config_selection() {
+    let config = test_config(Some("sk-test"), None, None, None);
+    let resolver: LlmModelResolver = Arc::new(|_config, _requested| {
+      Err(LlmError::Provider(
+        "LLM provider \"openai\" is not configured.".into(),
+      ))
+    });
+    let error = scope_model_resolver(resolver, async {
+      LlmClient::for_model(&config, "gpt-4o-mini")
+        .err()
+        .map(|error| error.to_string())
+    });
+    let error = futures::executor::block_on(error);
+    assert_eq!(
+      error.as_deref(),
+      Some("LLM provider \"openai\" is not configured.")
+    );
+    // Outside the resolver scope, for_model falls back to config selection.
+    let client = LlmClient::for_model(&config, "gpt-4o-mini").expect("config fallback");
+    assert_eq!(client.provider(), LlmProvider::OpenAi);
   }
 
   #[test]

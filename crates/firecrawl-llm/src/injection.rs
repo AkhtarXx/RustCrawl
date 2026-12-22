@@ -203,7 +203,8 @@ pub async fn check_for_prompt_injection(
     return Ok(true);
   }
 
-  let client = LlmClient::new(config).map_err(crate::client::llm_error_to_failure)?;
+  let client =
+    LlmClient::for_model(config, GUARD_MODEL).map_err(crate::client::llm_error_to_failure)?;
   let model = client.resolve_model(GUARD_MODEL);
   let chunks = chunk_by_chars(markdown, GUARD_MAX_CHUNK_CHARS, GUARD_CHUNK_OVERLAP_CHARS);
 

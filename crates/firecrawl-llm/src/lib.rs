@@ -57,7 +57,8 @@ pub use abstention::{
 };
 pub use client::{
   AbortHandle, AbortSignal, ChatMessage, GenerateOptions, Generation, LlmClient, LlmError,
-  LlmProvider, ResponseFormat, abort_channel,
+  LlmModelResolver, LlmProvider, ResolvedLlmEndpoint, ResponseFormat, abort_channel,
+  scope_model_resolver,
 };
 pub use cost::{
   CostCall, CostLimitExceededError, CostTracking, MeteringEvent, MeteringOutcome, ModelLimits,
