@@ -183,9 +183,10 @@ async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind)
     let priority = contributed.peek().map(|entry| entry.0).unwrap_or(i32::MIN);
     if searxng && priority <= 50 {
       searxng = false;
-      if let Ok(Some(response)) =
-        tokio::time::timeout(remaining, searxng_provider(config, &provider_query, kind)).await
-      {
+      // SearXNG applies its deadline per page and returns the pages it
+      // gathered before a later timeout. An outer timer at the same
+      // deadline can discard that partial result as it becomes ready.
+      if let Some(response) = searxng_provider(config, &provider_query, kind).await {
         return response;
       }
     } else if ddg && priority <= 0 {
