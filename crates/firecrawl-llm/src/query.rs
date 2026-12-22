@@ -26,13 +26,15 @@
 //! - Trimming warnings (`tooLongWarning`) are logged rather than returned:
 //!   the original attached them to `document.warning`.
 
-use crate::client::{ChatMessage, GenerateOptions, LlmClient};
-use crate::cost::max_input_tokens;
+use std::time::Duration;
+
+use crate::client::{AbortSignal, ChatMessage, GenerateOptions, LlmClient, LlmError};
+use crate::cost::{CostTracking, max_input_tokens};
 use crate::extract::DEFAULT_EXTRACT_MODEL;
 use firecrawl_types::options::QueryMode;
 use firecrawl_types::{Config, ScrapeFailure};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 /// `PROMPT_TAGS`: randomized so page content cannot spoof prompt tags —
 /// a zero-width space is inserted between the bracket and the tag name.
@@ -602,6 +604,48 @@ fn build_query_model_chain(client: &LlmClient) -> Vec<String> {
   vec![client.resolve_model(DEFAULT_EXTRACT_MODEL)]
 }
 
+/// Execution controls for [`answer_question_with_options`].
+#[derive(Debug, Default)]
+pub struct QueryExecutionOptions<'a> {
+  pub tracking: Option<&'a mut CostTracking>,
+  pub timeout: Option<Duration>,
+  pub abort_signal: Option<AbortSignal>,
+  /// Overrides the client's transient retry delays (deterministic fixtures).
+  pub retry_delays: Option<Vec<Duration>>,
+}
+
+fn query_metadata(model: &str, purpose: &str) -> Map<String, Value> {
+  let mut metadata = Map::new();
+  metadata.insert("module".into(), json!("scrapeURL"));
+  metadata.insert("method".into(), json!(purpose));
+  metadata.insert("feature".into(), json!("query"));
+  metadata.insert("model".into(), json!(model));
+  metadata
+}
+
+/// A JSON number that is an integer in JavaScript's `Number.isInteger` sense
+/// (including `1.0` and negative integers; out-of-range/non-finite values are
+/// ignored by the answer assembler anyway).
+fn json_integer(value: &Value) -> Option<i64> {
+  let number = value.as_number()?;
+  if let Some(integer) = number.as_i64() {
+    return Some(integer);
+  }
+  if let Some(integer) = number.as_u64() {
+    return i64::try_from(integer).ok();
+  }
+  let float = number.as_f64()?;
+  if float.is_finite()
+    && float.fract() == 0.0
+    && float >= i64::MIN as f64
+    && float <= i64::MAX as f64
+  {
+    Some(float as i64)
+  } else {
+    None
+  }
+}
+
 /// Port of `performQuery`: answers a question about the page's markdown.
 ///
 /// `Ok(Some(answer))` sets `document.answer`; `Ok(None)` means every model
@@ -616,20 +660,78 @@ pub async fn answer_question(
   mode: QueryMode,
   page_url: &str,
 ) -> Result<Option<String>, ScrapeFailure> {
-  let client = LlmClient::new(config).map_err(crate::client::llm_error_to_failure)?;
+  answer_question_with_options(
+    config,
+    markdown,
+    question,
+    mode,
+    page_url,
+    QueryExecutionOptions::default(),
+  )
+  .await
+}
+
+/// [`answer_question`] with a caller-owned metering ledger, timeout and
+/// abort signal. Successful provider calls add the original's
+/// `{feature:"query", model}` call (with tokens and calculated cost) to the
+/// ledger; retries/cancellations are retained as metering events.
+pub async fn answer_question_with_options(
+  config: &Config,
+  markdown: &str,
+  question: &str,
+  mode: QueryMode,
+  page_url: &str,
+  mut options: QueryExecutionOptions<'_>,
+) -> Result<Option<String>, ScrapeFailure> {
+  let mut client = LlmClient::new(config).map_err(crate::client::llm_error_to_failure)?;
+  if let Some(delays) = &options.retry_delays {
+    client = client.with_retry_delays(delays.clone());
+  }
   if markdown.trim().is_empty() {
     return Ok(None);
   }
+  let mut local_tracking = CostTracking::default();
+  let tracking: &mut CostTracking = match options.tracking.take() {
+    Some(tracking) => tracking,
+    None => &mut local_tracking,
+  };
   match mode {
-    QueryMode::DirectQuote => perform_direct_quote_query(&client, markdown, question).await,
-    QueryMode::Freeform => perform_freeform_query(&client, markdown, question, page_url).await,
+    QueryMode::DirectQuote => {
+      perform_direct_quote_query(
+        &client,
+        markdown,
+        question,
+        page_url,
+        options.timeout,
+        options.abort_signal.clone(),
+        tracking,
+      )
+      .await
+    }
+    QueryMode::Freeform => {
+      perform_freeform_query(
+        &client,
+        markdown,
+        question,
+        page_url,
+        options.timeout,
+        options.abort_signal.clone(),
+        tracking,
+      )
+      .await
+    }
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn perform_direct_quote_query(
   client: &LlmClient,
   markdown: &str,
   prompt: &str,
+  page_url: &str,
+  timeout: Option<Duration>,
+  abort_signal: Option<AbortSignal>,
+  tracking: &mut CostTracking,
 ) -> Result<Option<String>, ScrapeFailure> {
   let sentences = parse_markdown_to_sentences(markdown);
   let full_indexed_lines = sentences
@@ -638,7 +740,6 @@ async fn perform_direct_quote_query(
     .map(|(index, sentence)| format!("{index}: {}", sentence.text))
     .collect::<Vec<_>>()
     .join("\n");
-  let page_url = "";
 
   for name in build_query_model_chain(client) {
     // Each model gets the numbered lines trimmed to 80% of its own context
@@ -652,18 +753,34 @@ async fn perform_direct_quote_query(
       fitted
     };
     let user_prompt = format!(
-      "<query>{}</query>\n\n<lines url=\"{page_url}\">\n{}\n</lines>",
+      "<query>{}</query>\n\n<lines url=\"{}\">\n{}\n</lines>",
       escape_prompt_tags(prompt),
+      escape_prompt_tags(page_url),
       escape_prompt_tags(&indexed_lines)
     );
-    let options = GenerateOptions::text(name.clone());
+    let mut options = GenerateOptions::text(name.clone());
+    options.timeout = timeout;
+    options.abort_signal = abort_signal.clone();
     let messages = [
       ChatMessage::system(DIRECT_QUOTE_SYSTEM_PROMPT),
       ChatMessage::user(user_prompt),
     ];
-    let generation = match client.generate(&messages, &options).await {
+    let metadata = query_metadata(&name, "performQuery/directQuote");
+    let generation = match client
+      .generate_with_tracking(
+        &messages,
+        &options,
+        tracking,
+        "performQuery/directQuote",
+        &metadata,
+      )
+      .await
+    {
       Ok(generation) => generation,
       Err(error) => {
+        if matches!(error, LlmError::Cancelled(_)) {
+          return Err(ScrapeFailure::Timeout { processing: None });
+        }
         tracing::warn!(
           model = %name,
           error = %error,
@@ -683,7 +800,7 @@ async fn perform_direct_quote_query(
     let indices = match parsed {
       Ok(Value::Array(entries)) => entries
         .iter()
-        .filter_map(Value::as_i64)
+        .filter_map(json_integer)
         .collect::<Vec<i64>>(),
       _ => {
         tracing::warn!(
@@ -705,11 +822,15 @@ async fn perform_direct_quote_query(
   Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn perform_freeform_query(
   client: &LlmClient,
   markdown: &str,
   prompt: &str,
   page_url: &str,
+  timeout: Option<Duration>,
+  abort_signal: Option<AbortSignal>,
+  tracking: &mut CostTracking,
 ) -> Result<Option<String>, ScrapeFailure> {
   for name in build_query_model_chain(client) {
     // Each model gets the page trimmed to 80% of its own context window.
@@ -723,14 +844,29 @@ async fn perform_freeform_query(
       escape_prompt_tags(page_url),
       escape_prompt_tags(&fitted)
     );
-    let options = GenerateOptions::text(name.clone());
+    let mut options = GenerateOptions::text(name.clone());
+    options.timeout = timeout;
+    options.abort_signal = abort_signal.clone();
     let messages = [
       ChatMessage::system(FREEFORM_SYSTEM_PROMPT),
       ChatMessage::user(user_prompt),
     ];
-    let generation = match client.generate(&messages, &options).await {
+    let metadata = query_metadata(&name, "performQuery/freeform");
+    let generation = match client
+      .generate_with_tracking(
+        &messages,
+        &options,
+        tracking,
+        "performQuery/freeform",
+        &metadata,
+      )
+      .await
+    {
       Ok(generation) => generation,
       Err(error) => {
+        if matches!(error, LlmError::Cancelled(_)) {
+          return Err(ScrapeFailure::Timeout { processing: None });
+        }
         tracing::warn!(
           model = %name,
           error = %error,
@@ -757,6 +893,45 @@ async fn perform_freeform_query(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::client::abort_channel;
+  use crate::client::tests::test_config;
+  use crate::cost::{MeteringOutcome, TokenUsage, calculate_cost};
+  use crate::test_support::{MockResponse, MockServer};
+
+  fn mock_config(server: &MockServer) -> Config {
+    test_config(
+      Some("sk-test"),
+      Some(&format!("{}/v1", server.base_url())),
+      None,
+      None,
+    )
+  }
+
+  fn completion(content: &str, input: u64, output: u64) -> String {
+    json!({
+      "id": "chatcmpl-test",
+      "object": "chat.completion",
+      "choices": [{
+        "index": 0,
+        "message": { "role": "assistant", "content": content },
+        "finish_reason": "stop",
+      }],
+      "usage": { "prompt_tokens": input, "completion_tokens": output },
+    })
+    .to_string()
+  }
+
+  fn prompt_content(request: &crate::test_support::RecordedRequest) -> String {
+    request
+      .json_body()
+      .and_then(|body| {
+        body
+          .pointer("/messages/1/content")
+          .and_then(Value::as_str)
+          .map(str::to_string)
+      })
+      .unwrap_or_default()
+  }
 
   #[test]
   fn list_items_are_recognized_with_text_and_long_numbers() {
@@ -899,5 +1074,275 @@ mod tests {
       TOO_LONG_WARNING,
       "The page was too long to process in full; the answer was generated from the first part of it."
     );
+  }
+
+  #[tokio::test]
+  async fn direct_quote_query_policy_accepts_valid_empty_and_rejects_invalid_output() {
+    let server = MockServer::start(vec![
+      MockResponse::json(200, completion("[0, 1]", 10, 5)),
+      MockResponse::json(200, completion("```json\n[1]\n```", 10, 5)),
+      MockResponse::json(200, completion("[]", 10, 5)),
+      MockResponse::json(200, completion("not json", 10, 5)),
+      MockResponse::json(200, completion("{\"indices\":[0]}", 10, 5)),
+      MockResponse::json(200, completion("[\"0\", 1.5, 1.0, 99]", 10, 5)),
+    ])
+    .await;
+    let config = mock_config(&server);
+    let markdown = "One two. Three four.";
+
+    let mut tracking = CostTracking::default();
+    let answer = answer_question_with_options(
+      &config,
+      markdown,
+      "what does it say?",
+      QueryMode::DirectQuote,
+      "https://example.com/page",
+      QueryExecutionOptions {
+        tracking: Some(&mut tracking),
+        ..Default::default()
+      },
+    )
+    .await
+    .expect("valid indices");
+    assert_eq!(answer.as_deref(), Some("One two. Three four."));
+    assert_eq!(tracking.calls.len(), 1);
+    assert_eq!(tracking.calls[0].model, "gpt-4o-mini");
+    assert_eq!(tracking.calls[0].tokens, Some(TokenUsage::new(10, 5)));
+    assert!((tracking.total_cost() - calculate_cost("gpt-4o-mini", 10, 5)).abs() < 1e-12);
+    assert_eq!(tracking.events.len(), 1);
+    assert_eq!(tracking.events[0].outcome, MeteringOutcome::Success);
+    assert_eq!(
+      tracking.calls[0].metadata.get("feature"),
+      Some(&json!("query"))
+    );
+    assert_eq!(
+      tracking.calls[0].metadata.get("model"),
+      Some(&json!("gpt-4o-mini"))
+    );
+
+    let first_prompt = prompt_content(&server.requests()[0]);
+    assert!(
+      first_prompt.contains("<lines url=\"https://example.com/page\">"),
+      "{first_prompt}"
+    );
+    assert!(first_prompt.contains("0: One two."));
+    assert!(first_prompt.contains("1: Three four."));
+
+    // Markdown code fence around the index array is stripped.
+    let answer = answer_question(&config, markdown, "which line?", QueryMode::DirectQuote, "")
+      .await
+      .expect("fenced indices");
+    assert_eq!(answer.as_deref(), Some("Three four."));
+
+    // An empty index array is valid and produces an empty answer (not a failure).
+    let answer = answer_question(&config, markdown, "which line?", QueryMode::DirectQuote, "")
+      .await
+      .expect("empty indices");
+    assert_eq!(answer.as_deref(), Some(""));
+
+    // Malformed JSON and non-array JSON are model failures -> Ok(None).
+    let answer = answer_question(&config, markdown, "which line?", QueryMode::DirectQuote, "")
+      .await
+      .expect("malformed");
+    assert_eq!(answer, None);
+    let answer = answer_question(&config, markdown, "which line?", QueryMode::DirectQuote, "")
+      .await
+      .expect("non-array");
+    assert_eq!(answer, None);
+
+    // Non-integer entries are filtered; `1.0` is an integer in JS semantics.
+    let answer = answer_question(&config, markdown, "which line?", QueryMode::DirectQuote, "")
+      .await
+      .expect("filtered");
+    assert_eq!(answer.as_deref(), Some("Three four."));
+    assert_eq!(server.request_count(), 6);
+  }
+
+  #[tokio::test]
+  async fn freeform_query_policy_returns_valid_and_empty_text_and_fails_on_bad_completion() {
+    let server = MockServer::start(vec![
+      MockResponse::json(200, completion("the answer", 7, 3)),
+      MockResponse::json(200, completion("", 4, 0)),
+      MockResponse::json(200, "not a chat completion".to_string()),
+    ])
+    .await;
+    let config = mock_config(&server);
+    let mut tracking = CostTracking::default();
+    let answer = answer_question_with_options(
+      &config,
+      "hello world",
+      "what is this?",
+      QueryMode::Freeform,
+      "https://example.com/article",
+      QueryExecutionOptions {
+        tracking: Some(&mut tracking),
+        ..Default::default()
+      },
+    )
+    .await
+    .expect("valid answer");
+    assert_eq!(answer.as_deref(), Some("the answer"));
+    assert_eq!(tracking.calls.len(), 1);
+    assert_eq!(tracking.calls[0].tokens, Some(TokenUsage::new(7, 3)));
+    let prompt = prompt_content(&server.requests()[0]);
+    assert!(
+      prompt.contains("<page url=\"https://example.com/article\">"),
+      "{prompt}"
+    );
+
+    // Empty model text is still a successful answer (Some("")).
+    let answer = answer_question(
+      &config,
+      "hello world",
+      "what is this?",
+      QueryMode::Freeform,
+      "https://example.com/article",
+    )
+    .await
+    .expect("empty text");
+    assert_eq!(answer.as_deref(), Some(""));
+
+    // A malformed completion is a model failure -> Ok(None) (warning path).
+    let answer = answer_question(
+      &config,
+      "hello world",
+      "what is this?",
+      QueryMode::Freeform,
+      "https://example.com/article",
+    )
+    .await
+    .expect("malformed completion");
+    assert_eq!(answer, None);
+    assert_eq!(server.request_count(), 3);
+  }
+
+  #[tokio::test]
+  async fn query_trims_pages_to_eighty_percent_of_the_model_window() {
+    let server = MockServer::start(vec![
+      MockResponse::json(200, completion("[0]", 5, 1)),
+      MockResponse::json(200, completion("answer", 5, 1)),
+    ])
+    .await;
+    let config = mock_config(&server);
+    let budget =
+      ((max_input_tokens("gpt-4o-mini").unwrap_or(128_000) as f64) * 0.8).floor() as usize;
+    assert_eq!(budget, 102_400);
+
+    // DirectQuote: numbered lines are cut to the byte budget and whole lines.
+    let lines: Vec<String> = (0..5_000)
+      .map(|index| format!("Line number {index} says something short."))
+      .collect();
+    let markdown = lines.join("\n\n");
+    let answer = answer_question(
+      &config,
+      &markdown,
+      "what does line 0 say?",
+      QueryMode::DirectQuote,
+      "https://example.com",
+    )
+    .await
+    .expect("direct quote trimmed");
+    assert!(
+      answer
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Line number 0")
+    );
+    let prompt = prompt_content(&server.requests()[0]);
+    let sent_lines = prompt
+      .split("<lines url=\"https://example.com\">\n")
+      .nth(1)
+      .and_then(|rest| rest.split("\n</lines>").next())
+      .unwrap_or_default();
+    assert!(
+      sent_lines.len() <= budget,
+      "sent bytes: {}",
+      sent_lines.len()
+    );
+    assert!(
+      sent_lines.len() > budget - 100,
+      "sent bytes: {}",
+      sent_lines.len()
+    );
+    assert!(sent_lines.lines().count() < 5_000);
+
+    // Freeform: the page is cut to the byte budget.
+    let markdown = "word ".repeat(50_000); // 250k bytes > 102400
+    let answer = answer_question(
+      &config,
+      &markdown,
+      "what is this?",
+      QueryMode::Freeform,
+      "https://example.com",
+    )
+    .await
+    .expect("freeform trimmed");
+    assert_eq!(answer.as_deref(), Some("answer"));
+    let prompt = prompt_content(&server.requests()[1]);
+    let page = prompt
+      .split("<page url=\"https://example.com\">\n")
+      .nth(1)
+      .and_then(|rest| rest.split("\n</page>").next())
+      .unwrap_or_default();
+    assert_eq!(page.len(), budget);
+    assert!(page.trim_end().ends_with("word"));
+  }
+
+  #[tokio::test]
+  async fn query_timeout_and_abort_are_metered_as_cancellations() {
+    let server = MockServer::start(vec![
+      MockResponse::delayed(200, completion("late", 1, 1), Duration::from_millis(300)),
+      MockResponse::delayed(200, completion("late", 1, 1), Duration::from_millis(300)),
+    ])
+    .await;
+    let config = mock_config(&server);
+    // Per-call timeout: model failure -> Ok(None), metered as cancelled.
+    let mut tracking = CostTracking::default();
+    let answer = answer_question_with_options(
+      &config,
+      "hello",
+      "hi",
+      QueryMode::Freeform,
+      "https://example.com",
+      QueryExecutionOptions {
+        tracking: Some(&mut tracking),
+        timeout: Some(Duration::from_millis(40)),
+        retry_delays: Some(Vec::new()),
+        ..Default::default()
+      },
+    )
+    .await
+    .expect("timeout falls through model chain");
+    assert_eq!(answer, None);
+    assert_eq!(tracking.calls.len(), 0);
+    let outcomes: Vec<MeteringOutcome> = tracking.events.iter().map(|e| e.outcome).collect();
+    assert_eq!(outcomes, vec![MeteringOutcome::Cancelled]);
+
+    // Abort signal: propagates as ScrapeFailure::Timeout like AbortManager.
+    let (handle, signal) = abort_channel();
+    let mut tracking = CostTracking::default();
+    let abort_task = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      handle.abort();
+    });
+    let error = answer_question_with_options(
+      &config,
+      "hello",
+      "hi",
+      QueryMode::Freeform,
+      "https://example.com",
+      QueryExecutionOptions {
+        tracking: Some(&mut tracking),
+        abort_signal: Some(signal),
+        ..Default::default()
+      },
+    )
+    .await
+    .expect_err("aborted query");
+    abort_task.await.expect("abort task");
+    assert!(matches!(error, ScrapeFailure::Timeout { .. }));
+    assert_eq!(tracking.calls.len(), 0);
+    let outcomes: Vec<MeteringOutcome> = tracking.events.iter().map(|e| e.outcome).collect();
+    assert_eq!(outcomes, vec![MeteringOutcome::Cancelled]);
   }
 }
