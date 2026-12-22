@@ -1,0 +1,30 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "firecrawl-nuq-fdb"
+publish.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[features]
+native = ["dep:foundationdb", "dep:firecrawl-queue", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+
+[dependencies]
+foundationdb = { version = "=0.11.0", default-features = false, features = ["embedded-fdb-include", "fdb-7_3"], optional = true }
+firecrawl-queue = { path = "../firecrawl-queue", features = ["nuq-wire"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"], optional = true }
+
+[[bin]]
+name = "firecrawl-nuq-fdb"
+path = "src/main.rs"
+required-features = ["native"]
+
+# Inherit the remaining project checks explicitly. Native network bootstrap in
+# the executable is the sole audited unsafe call.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"

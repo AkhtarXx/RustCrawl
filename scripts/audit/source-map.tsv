@@ -20,7 +20,7 @@ apps/api/src/controllers/v2/crawl.ts;apps/api/src/controllers/v2/crawl-cancel.ts
 apps/api/src/controllers/v2/concurrency-check.ts;apps/api/src/controllers/v2/queue-status.ts	replaced	api:controllers.rs;worker:concurrency.rs	Queue counts and worker permits follow the Rust backend.
 apps/api/src/controllers/v2/map.ts;apps/api/src/lib/map-utils.ts;apps/api/src/lib/map-cosine.ts;apps/api/src/lib/search-query-builder.ts	reimplemented	api:controllers.rs;crawler:sitemap.rs	Mapping, ranking and sitemap discovery live in the Rust map path.
 apps/api/src/controllers/v2/parse-formats.ts;apps/api/src/lib/parse-formats.ts;apps/api/src/lib/document-formats.ts	reimplemented	api:parse.rs;scrape:formats.rs	Document formats and parse options use Rust types.
-apps/api/src/controllers/v2/parse-upload.ts	partial	api:parse.rs	Local upload handling exists. Upstream's replaceable upload driver is absent.
+apps/api/src/controllers/v2/parse-upload.ts	partial	api:parse.rs	Local staging and an external storage driver interface are wired through upload and parse. Hosted provider, cancellation and retry behavior still require verification.
 apps/api/src/controllers/v2/parse.ts;apps/api/src/lib/parseApi.ts	reimplemented	api:parse.rs;scrape:lib.rs	The request enters Rust document and PDF extraction.
 apps/api/src/controllers/v2/scrape.ts	partial	api:controllers.rs;scrape:lib.rs	Direct LLM preflight and engine waterfall. Partial timeouts and some errors differ.
 apps/api/src/controllers/v2/scrape-status.ts	reimplemented	api:controllers.rs;scrape:lib.rs	Rust accepts scrapes and assembles results from the engine waterfall.

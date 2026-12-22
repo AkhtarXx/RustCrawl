@@ -483,31 +483,95 @@ fn cleanup_expired(map: &mut HashMap<String, LocalUploadRecord>, now: i64) {
   map.retain(|_, record| now <= record.expires_at);
 }
 
-/// The name of the configured storage driver: `local` by default
-/// (`PARSE_UPLOAD_STORAGE_DRIVER` unset or "local"), `gcs` on cloud
-/// deployments — this port has no GCS driver, so `gcs` disables the staged
-/// upload routes via the storage guard.
-fn driver_name(config: &Config) -> &'static str {
-  match config.parse_upload_storage_driver.as_deref() {
-    Some("gcs") => "gcs",
-    _ => "local",
-  }
+fn driver_name(config: &Config) -> &str {
+  config
+    .parse_upload_storage_driver
+    .as_deref()
+    .filter(|name| !name.is_empty())
+    .unwrap_or("local")
 }
 
-/// Whether the local (in-memory) driver is the one in charge — i.e. whether
-/// `driver.receiveUpload` exists in the original's terms.
 fn local_driver_enabled(config: &Config) -> bool {
   driver_name(config) == "local"
 }
 
-/// A staged-upload reference, ported from `StoredUploadRef` in
-/// `service/modules.ts`.
+/// A staged object location and upper bound from the authenticated reference.
 #[derive(Debug, Clone)]
 pub struct StoredUploadRef {
   pub upload_id: String,
   pub team_id: String,
   pub object_path: String,
   pub max_bytes: u64,
+}
+
+/// Target returned to the client by a trusted external upload driver.
+#[derive(Debug)]
+pub struct UploadTarget {
+  pub url: String,
+  pub method: String,
+  pub headers: std::collections::BTreeMap<String, String>,
+  pub fields: Option<std::collections::BTreeMap<String, String>>,
+}
+
+pub type UploadFuture<'a, T> =
+  std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Driver for externally staged objects. Read implementations must enforce
+/// the byte bound during transfer. Delete must be idempotent for retries.
+pub trait ParseUploadDriver: Send + Sync {
+  fn prepare<'a>(
+    &'a self,
+    object: &'a StoredUploadRef,
+    content_type: Option<&'a str>,
+    expires_at_ms: i64,
+  ) -> UploadFuture<'a, UploadTarget>;
+  fn read<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, Vec<u8>>;
+  fn delete<'a>(&'a self, object: &'a StoredUploadRef) -> UploadFuture<'a, ()>;
+}
+
+type InstalledUploadDriver = (&'static str, Box<dyn ParseUploadDriver>);
+static UPLOAD_DRIVER: std::sync::OnceLock<InstalledUploadDriver> = std::sync::OnceLock::new();
+
+/// Register a non-local driver before the server starts listening. Select the
+/// same name in PARSE_UPLOAD_STORAGE_DRIVER on all instances that use it.
+pub fn install_parse_upload_driver(
+  name: &'static str,
+  driver: Box<dyn ParseUploadDriver>,
+) -> Result<(), &'static str> {
+  if name.is_empty()
+    || name == "local"
+    || !name
+      .bytes()
+      .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+  {
+    return Err("invalid external upload storage name");
+  }
+  UPLOAD_DRIVER
+    .set((name, driver))
+    .map_err(|_| "external upload storage already registered")
+}
+
+fn external_driver(config: &Config) -> Option<&'static dyn ParseUploadDriver> {
+  let (name, driver) = UPLOAD_DRIVER.get()?;
+  (*name == driver_name(config)).then_some(driver.as_ref())
+}
+
+const STORAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn storage_result<T>(future: UploadFuture<'_, T>) -> Result<T, String> {
+  tokio::time::timeout(STORAGE_DEADLINE, future)
+    .await
+    .map_err(|_| "Upload storage timed out.".to_string())?
+}
+
+async fn delete_staged_object(config: &Config, stored: &StoredUploadRef) {
+  if local_driver_enabled(config) {
+    delete_local_upload(&stored.upload_id);
+  } else if let Some(driver) = external_driver(config)
+    && storage_result(driver.delete(stored)).await.is_err()
+  {
+    tracing::warn!(upload_id = %stored.upload_id, "Failed to delete staged upload");
+  }
 }
 
 /// The refusal shape of the driver's `receiveUpload` / `prepareUpload`.
@@ -1080,7 +1144,22 @@ async fn resolve_upload_ref_body(
     max_bytes: payload.max_bytes,
   };
 
-  let buffer = read_local_upload(&stored).map_err(bad_request)?;
+  let buffer = if local_driver_enabled(&config) {
+    read_local_upload(&stored).map_err(bad_request)?
+  } else {
+    let driver = external_driver(&config)
+      .ok_or_else(|| bad_request("Upload storage is unavailable.".to_string()))?;
+    storage_result(driver.read(&stored))
+      .await
+      .map_err(|_| bad_request("Uploaded file is not available.".to_string()))?
+  };
+  if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > stored.max_bytes {
+    delete_staged_object(&config, &stored).await;
+    let _ = release_unparsed_upload_ref(&config, &stored.team_id, &stored.upload_id).await;
+    return Err(bad_request(
+      "Uploaded file exceeds maximum size of 50MB.".to_string(),
+    ));
+  }
 
   let kind = detect_uploaded_file_kind(
     &payload.filename,
@@ -1091,7 +1170,7 @@ async fn resolve_upload_ref_body(
     // Eligibility changed between minting and parsing (e.g. image OCR was
     // switched off): discard the object and its quota reservation instead
     // of stranding both, like the original.
-    delete_local_upload(&stored.upload_id);
+    delete_staged_object(&config, &stored).await;
     if let Err(error) =
       release_unparsed_upload_ref(&config, &payload.team_id, &stored.upload_id).await
     {
@@ -1214,7 +1293,7 @@ impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
 /// Takes the config by value so the returned future is `Send` for every
 /// caller lifetime (the handler must be `Send` universally).
 async fn cleanup_staged_upload(config: Config, stored: StoredUploadRef) {
-  delete_local_upload(&stored.upload_id);
+  delete_staged_object(&config, &stored).await;
   if let Err(error) = release_unparsed_upload_ref(&config, &stored.team_id, &stored.upload_id).await
   {
     tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to clean up parse upload");
@@ -1504,10 +1583,8 @@ pub async fn parse_upload_url_controller(
     });
   }
 
-  // The GCS driver is cloud-only: with it configured there is no local
-  // driver to prepare a target with, so the staged-upload surface is
-  // disabled (the storage guard's body).
-  if !local_driver_enabled(&state.config) {
+  let external = external_driver(&state.config);
+  if !local_driver_enabled(&state.config) && external.is_none() {
     return Err(ApiError::Coded {
       status: StatusCode::NOT_FOUND,
       code: "NOT_FOUND",
@@ -1540,41 +1617,62 @@ pub async fn parse_upload_url_controller(
     }
   };
 
-  // prepareUpload: the local driver points the client at the API's own PUT
-  // route with the signed ref in the query string.
-  let base = build_public_base_url(&headers, &crate::controllers::request_base(&headers));
-  let upload_url = format!(
-    "{base}/v2/parse/upload/{upload_id}?uploadRef={}",
-    encode_uri_component(&upload_ref)
-  );
-  let mut target_headers = std::collections::BTreeMap::new();
-  target_headers.insert(
-    "Content-Type".to_string(),
-    content_type
-      .unwrap_or("application/octet-stream")
-      .to_string(),
-  );
-
-  // Reserve the quota before committing the record; the reservation rolls
-  // back if the commit fails (the in-memory commit cannot).
   reserve_unparsed_upload_ref(&state.config, TEAM_ID, &upload_id).await?;
-  commit_local_upload(
-    &upload_id,
-    &sanitized_filename,
-    content_type,
-    TEAM_ID,
-    expires_at,
-    PARSE_UPLOAD_MAX_BYTES,
-  );
+  let target = if let Some(driver) = external {
+    let object = StoredUploadRef {
+      upload_id: upload_id.clone(),
+      team_id: payload.team_id.clone(),
+      object_path: payload.object_path.clone(),
+      max_bytes: payload.max_bytes,
+    };
+    match storage_result(driver.prepare(&object, content_type, expires_at)).await {
+      Ok(target) => target,
+      Err(_) => {
+        delete_staged_object(&state.config, &object).await;
+        let _ = release_unparsed_upload_ref(&state.config, TEAM_ID, &upload_id).await;
+        return Err(ApiError::Coded {
+          status: StatusCode::SERVICE_UNAVAILABLE,
+          code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE",
+          message: "Unable to prepare staged upload.".to_string(),
+        });
+      }
+    }
+  } else {
+    let base = build_public_base_url(&headers, &crate::controllers::request_base(&headers));
+    let url = format!(
+      "{base}/v2/parse/upload/{upload_id}?uploadRef={}",
+      encode_uri_component(&upload_ref)
+    );
+    let headers = std::collections::BTreeMap::from([(
+      "Content-Type".to_string(),
+      content_type
+        .unwrap_or("application/octet-stream")
+        .to_string(),
+    )]);
+    commit_local_upload(
+      &upload_id,
+      &sanitized_filename,
+      content_type,
+      TEAM_ID,
+      expires_at,
+      PARSE_UPLOAD_MAX_BYTES,
+    );
+    UploadTarget {
+      url,
+      method: "PUT".to_string(),
+      headers,
+      fields: None,
+    }
+  };
 
   Ok(Json(ParseUploadUrlResponse {
     success: True,
     data: ParseUploadUrlData {
-      upload_url,
+      upload_url: target.url,
       upload_ref,
-      method: "PUT".to_string(),
-      headers: target_headers,
-      fields: None,
+      method: target.method,
+      headers: target.headers,
+      fields: target.fields,
       expires_at: iso_ms(expires_at),
       max_size_bytes: PARSE_UPLOAD_MAX_BYTES,
     },

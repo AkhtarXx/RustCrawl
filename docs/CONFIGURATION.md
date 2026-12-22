@@ -132,3 +132,28 @@ export SEARXNG_ENDPOINT=http://127.0.0.1:29483
 ```
 
 See [docs/RUSTXNG.md](RUSTXNG.md) for the integration contract, profiles, and verification commands.
+
+### External staged upload storage
+
+A Rust host embedding the server can register one trusted external driver through
+`firecrawl_server::parse::install_parse_upload_driver` before serving requests.
+Set `PARSE_UPLOAD_STORAGE_DRIVER` to that registered name and provision the
+same signing configuration on every API replica that uses it. The driver
+supplies the upload target, reads the staged object with the specified byte
+bound and deletes it after parsing. The driver must enforce object expiry and
+make deletion idempotent. The API applies a ten-second deadline to each driver
+operation. The standalone API provides the `local` driver by default.
+
+### FoundationDB diagnostics
+
+The optional native diagnostic executable can check readiness and inspect a
+NuQ job's metadata and status at one snapshot. It requires the FoundationDB
+client library and a cluster file. The API and worker continue to use Redis.
+The diagnostics executable does not produce, claim or mutate jobs.
+
+```sh
+docker build --platform linux/amd64 -f crates/firecrawl-nuq-fdb/Dockerfile -t rustcrawl-nuq-diagnostics:local .
+python scripts/audit/probe_nuq_fdb.py
+```
+
+The probe creates a disposable FoundationDB cluster and stops it when it exits.
