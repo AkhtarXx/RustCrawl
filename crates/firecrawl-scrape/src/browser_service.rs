@@ -61,6 +61,24 @@ pub struct BrowserRequest {
   pub skip_tls_verification: Option<bool>,
 }
 
+/// Browser capabilities this service advertises to clients, matching the
+/// extended fields its `/scrape` route understands.
+pub const BROWSER_CAPABILITIES: &[&str] = &[
+  "screenshot",
+  "actions",
+  "includeFrames",
+  "network",
+  "dismissOverlays",
+  "waitForSelector",
+];
+
+fn advertised_capabilities() -> Vec<String> {
+  BROWSER_CAPABILITIES
+    .iter()
+    .map(|capability| (*capability).to_string())
+    .collect()
+}
+
 /// The `/scrape` response body.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +101,8 @@ pub struct BrowserPage {
   pub url: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub page_error: Option<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub capabilities: Vec<String>,
 }
 
 impl BrowserPage {
@@ -99,6 +119,7 @@ impl BrowserPage {
       content_is_raw_markdown: None,
       url: None,
       page_error: Some(format!("Blocked insecure target URL \"{url}\": {reason}")),
+      capabilities: advertised_capabilities(),
     }
   }
 }
@@ -109,6 +130,9 @@ pub enum BrowserError {
   BadRequest(&'static str),
   /// The page could not be fetched; the reason is for the log.
   Failed(String),
+  /// A requested browser action failed; clients map this to their action
+  /// error instead of a generic page failure.
+  Action(String),
   Capacity,
   Timeout,
 }
@@ -145,6 +169,11 @@ impl BrowserService {
 
   pub fn max_pages(&self) -> usize {
     self.max_pages
+  }
+
+  /// The capability names this sidecar advertises on `/health` and `/scrape`.
+  pub fn capabilities(&self) -> &'static [&'static str] {
+    BROWSER_CAPABILITIES
   }
 
   pub fn active_pages(&self) -> usize {
@@ -276,7 +305,7 @@ impl BrowserService {
     request.extras.prepare(page).await?;
     let actions = crate::playwright::execute_actions(page, request.actions.as_deref(), timeout)
       .await
-      .map_err(|e| BrowserError::Failed(e.to_string()))?;
+      .map_err(|e| BrowserError::Action(e.to_string()))?;
     let screenshot =
       crate::playwright::capture_format_screenshot(page, request.screenshot.as_ref())
         .await
@@ -307,6 +336,7 @@ impl BrowserService {
       content_is_raw_markdown: content_is_raw_markdown.then_some(true),
       url,
       page_error: get_error(document.status),
+      capabilities: advertised_capabilities(),
     })
   }
 }
@@ -352,5 +382,23 @@ mod tests {
     assert_eq!(json.get("pageStatusCode"), Some(&serde_json::json!(403)));
     assert_eq!(json.get("content"), Some(&serde_json::json!("")));
     assert!(json.get("url").is_none());
+  }
+
+  #[test]
+  fn service_advertises_its_extended_browser_capabilities() {
+    let service = service();
+    assert_eq!(service.capabilities(), BROWSER_CAPABILITIES);
+    assert!(service.capabilities().contains(&"screenshot"));
+    assert!(service.capabilities().contains(&"actions"));
+    assert!(service.capabilities().contains(&"includeFrames"));
+    assert!(service.capabilities().contains(&"network"));
+    let page = BrowserPage::blocked("http://127.0.0.1/", "private");
+    let json = serde_json::to_value(page).unwrap();
+    let capabilities = json
+      .get("capabilities")
+      .and_then(|value| value.as_array())
+      .expect("capabilities array");
+    assert_eq!(capabilities.len(), BROWSER_CAPABILITIES.len());
+    assert!(capabilities.contains(&serde_json::json!("actions")));
   }
 }

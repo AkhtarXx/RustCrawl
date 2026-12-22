@@ -50,6 +50,7 @@ async fn health(State(service): State<Arc<BrowserService>>) -> Response {
       "status": "healthy",
       "maxConcurrentPages": service.max_pages(),
       "activePages": service.active_pages(),
+      "capabilities": service.capabilities(),
     }))
     .into_response(),
     Err(error) => {
@@ -93,6 +94,17 @@ async fn scrape(
         StatusCode::INTERNAL_SERVER_ERROR,
         "An error occurred while fetching the page.",
       )
+    }
+    Err(BrowserError::Action(reason)) => {
+      tracing::warn!(url, reason, "Browser action failed");
+      (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+          "error": "Action(s) failed to complete.",
+          "code": "BROWSER_ACTION_FAILED",
+        })),
+      )
+        .into_response()
     }
   }
 }

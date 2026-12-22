@@ -107,4 +107,28 @@ mod tests {
     assert!(!markdown.contains("PAGE-EVIDENCE-004"));
     Ok(())
   }
+
+  #[test]
+  fn scanned_pdf_reports_ocr_pages_and_titles_map_to_metadata() -> Result<(), String> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/parity/fx");
+    let scanned = process_pdf_file(&format!("{root}/parse-scanned.pdf"), None)?;
+    assert_eq!(scanned.page_count, 1);
+    assert!(
+      scanned.pdf_type == "Scanned" || scanned.pdf_type == "ImageBased",
+      "scanned type: {}",
+      scanned.pdf_type
+    );
+    assert_eq!(scanned.pages_needing_ocr, vec![1]);
+
+    let detected = detect_pdf_file(&format!("{root}/parse-tables.pdf"))?;
+    assert_eq!(detected.page_count, 1);
+    assert_eq!(detected.title.as_deref(), Some("parse-tables.pdf"));
+
+    // The capped extraction still reports the document's total page count
+    // while keeping only the requested pages in the markdown.
+    let capped = process_pdf_file(&format!("{root}/parse-multipage.pdf"), Some(3))?;
+    assert_eq!(capped.page_count, 24);
+    assert_eq!(capped.title, None);
+    Ok(())
+  }
 }
