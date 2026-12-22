@@ -834,6 +834,16 @@ pub fn build_fallback_list(
   config: &Config,
 ) -> Result<Vec<ResolvedFallbackEntry>, ScrapeFailure> {
   let descriptors = registered_descriptors(meta, config);
+  build_fallback_list_from_descriptors(meta, &descriptors)
+}
+
+/// Core of [`build_fallback_list`] over an explicit descriptor table. Kept
+/// separate so lockdown/agent-index-only forcing can be tested without
+/// mutating the process-wide engine registry.
+fn build_fallback_list_from_descriptors(
+  meta: &ScrapeMeta,
+  descriptors: &[(EngineDescriptor, bool)],
+) -> Result<Vec<ResolvedFallbackEntry>, ScrapeFailure> {
   let descriptor_for = |name: &str| -> Option<&(EngineDescriptor, bool)> {
     descriptors
       .iter()
@@ -939,8 +949,11 @@ pub fn build_fallback_list(
     })
     .collect();
 
+  // Lockdown/agent-index-only populate `forced` with the cache engines just
+  // like upstream mutating `meta.internalOptions.forceEngine = cacheEngines`.
+  // Both the network candidate filter and ordering treat that as forced.
   let candidates: Vec<EngineDescriptor> =
-    if meta.feature_flags.contains(&FeatureFlag::Network) && forced_engine_names(meta).is_empty() {
+    if meta.feature_flags.contains(&FeatureFlag::Network) && forced.is_empty() {
       allowed_engines
         .into_iter()
         .filter(|descriptor| descriptor.supports(FeatureFlag::Network))
@@ -949,7 +962,7 @@ pub fn build_fallback_list(
       allowed_engines
     };
 
-  let was_forced = !forced_engine_names(meta).is_empty();
+  let was_forced = !forced.is_empty();
   let selected = select_descriptors(&meta.feature_flags, &candidates, was_forced, false);
   Ok(
     selected
@@ -1620,5 +1633,128 @@ mod tests {
         .contains(&FeatureFlag::ScreenshotFullScreen)
     );
     assert!(built_in.features.contains(&FeatureFlag::WaitForSelector));
+  }
+
+  fn test_descriptor(
+    name: &str,
+    quality: i32,
+    cache: bool,
+    features: &[FeatureFlag],
+  ) -> EngineDescriptor {
+    EngineDescriptor {
+      name: name.to_string(),
+      quality,
+      features: features.iter().copied().collect(),
+      file_only: false,
+      explicit_only: false,
+      cache,
+      supports_profile: false,
+      prefetches_files: false,
+      allow_empty_content: false,
+      method: "scrape".to_string(),
+    }
+  }
+
+  fn meta_with_internal(internal: InternalOptions) -> ScrapeMeta {
+    ScrapeMeta::new(
+      "test-id".to_string(),
+      "https://example.com/page".to_string(),
+      ScrapeOptions::default(),
+      internal,
+    )
+  }
+
+  #[test]
+  fn lockdown_and_agent_index_only_treat_cache_engines_as_forced() {
+    let descriptors = vec![
+      (
+        test_descriptor("cache-low", 5, true, &[FeatureFlag::WaitFor]),
+        true,
+      ),
+      (test_descriptor("cache-high", 100, true, &[]), true),
+      (test_descriptor("fetch", 50, false, &[]), true),
+    ];
+
+    for internal in [
+      InternalOptions {
+        lockdown: true,
+        ..InternalOptions::default()
+      },
+      InternalOptions {
+        agent_index_only: true,
+        ..InternalOptions::default()
+      },
+    ] {
+      let meta = meta_with_internal(internal);
+      let engines: Vec<String> = build_fallback_list_from_descriptors(&meta, &descriptors)
+        .expect("fallback list")
+        .into_iter()
+        .map(|entry| entry.engine)
+        .collect();
+      // Cache-engine registration order is preserved (not re-sorted by
+      // score/quality) and non-cache engines are excluded.
+      assert_eq!(engines, vec!["cache-low", "cache-high"]);
+    }
+
+    // Without lockdown/agent-index-only, cache engines are still ranked by
+    // quality like the original's unforced selection.
+    let unforced = meta_with_internal(InternalOptions::default());
+    let engines: Vec<String> = build_fallback_list_from_descriptors(&unforced, &descriptors)
+      .expect("fallback list")
+      .into_iter()
+      .map(|entry| entry.engine)
+      .collect();
+    assert_eq!(engines, vec!["cache-high", "fetch", "cache-low"]);
+  }
+
+  #[test]
+  fn lockdown_skips_network_candidate_filter_like_forced_engine() {
+    let descriptors = vec![
+      (
+        test_descriptor("cache-network", 10, true, &[FeatureFlag::Network]),
+        true,
+      ),
+      (
+        test_descriptor("cache-file", 20, true, &[FeatureFlag::Pdf]),
+        true,
+      ),
+    ];
+    let flags = flags(&[FeatureFlag::Network, FeatureFlag::Pdf]);
+
+    // Unforced requests with a network feature still narrow candidates to
+    // network-capable engines.
+    let mut unforced = meta_with_internal(InternalOptions::default());
+    unforced.feature_flags = flags.clone();
+    let engines: Vec<String> = build_fallback_list_from_descriptors(&unforced, &descriptors)
+      .expect("fallback list")
+      .into_iter()
+      .map(|entry| entry.engine)
+      .collect();
+    assert_eq!(engines, vec!["cache-network"]);
+
+    // Under lockdown/agent-index-only, cache engines are implicitly forced,
+    // so the network filter must not drop a cache engine that serves another
+    // requested feature: `cache-file` (Pdf support) survives candidate
+    // filtering and wins the file-capability narrowing instead of being
+    // replaced by the network-only engine.
+    for internal in [
+      InternalOptions {
+        lockdown: true,
+        ..InternalOptions::default()
+      },
+      InternalOptions {
+        agent_index_only: true,
+        ..InternalOptions::default()
+      },
+    ] {
+      let mut meta = meta_with_internal(internal);
+      meta.feature_flags = flags.clone();
+      let engines: Vec<String> = build_fallback_list_from_descriptors(&meta, &descriptors)
+        .expect("fallback list")
+        .into_iter()
+        .map(|entry| entry.engine)
+        .collect();
+      assert_eq!(engines, vec!["cache-file"]);
+    }
   }
 }

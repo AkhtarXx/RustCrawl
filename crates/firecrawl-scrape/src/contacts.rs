@@ -1181,4 +1181,16 @@ mod tests {
     let evil = format!("<p>+1{}x +44{}y</p>", "(".repeat(5000), " ".repeat(5000));
     assert!(extract_phone_numbers(&evil, None).is_empty());
   }
+
+  #[test]
+  fn handles_pathological_at_runs_linearly() {
+    // Runs of `@` without a local-part predecessor used to rescan the whole
+    // preceding local run for every `@` (quadratic). Both email and phone
+    // extraction strip/scan `@` linearly now.
+    let run = format!("<p>{}{}</p>", "a".repeat(20_000), "@".repeat(20_000));
+    assert!(extract_emails(&run, None).is_empty());
+    assert!(extract_phone_numbers(&run, None).is_empty());
+    let alternating = "a@".repeat(10_000);
+    assert!(extract_emails(&alternating, None).is_empty());
+  }
 }
