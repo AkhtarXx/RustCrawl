@@ -535,7 +535,7 @@ pub async fn run_reconciler(config: Config) -> Result<(), WorkerError> {
   let queue = match QueueBackendKind::from_env() {
     QueueBackendKind::Fdb => {
       let runtime = crate::fdb_runtime::FdbRuntimeConfig::from_env();
-      let client = crate::fdb_runtime::open_native_backend(&config, &runtime)?;
+      let client = crate::fdb_runtime::open_native_backend(&config, &runtime).await?;
       QueueService::connect_fdb(client, runtime.queue)
     }
     QueueBackendKind::Redis => QueueService::connect(&config)

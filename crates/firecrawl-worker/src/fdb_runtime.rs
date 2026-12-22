@@ -643,6 +643,7 @@ impl FdbWorker {
         HeartbeatQueue::Scrape,
       );
 
+      let mut interrupted_while_delayed = false;
       let outcome: Result<Value, String> = loop {
         match handler(job.clone()).await {
           FdbProcessOutcome::Completed(value) => break Ok(value),
@@ -651,13 +652,30 @@ impl FdbWorker {
             let wait_ms = until_ms.saturating_sub(now_ms()).min(MAX_DELAY_MS);
             tracing::debug!(job_id = %job.id, wait_ms, "NuQ FDB job deferred");
             if wait_ms > 0 {
-              tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+              tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                  interrupted_while_delayed = true;
+                  break Err(String::new());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+              }
             }
           }
         }
       };
 
       heartbeat.stop().await;
+
+      if interrupted_while_delayed {
+        // The deferred job was not finished. Stop renewing its lease and let
+        // the sweeper requeue it after expiry so another worker retries it.
+        tracing::warn!(
+          job_id = %job.id,
+          "NuQ FDB worker stopped while a job was deferred; leaving the lease for the sweeper"
+        );
+        break;
+      }
 
       let (success, finish_result) = match &outcome {
         Ok(value) => (
@@ -798,14 +816,14 @@ pub async fn bind_fdb_health_server(
 /// Opens the native FoundationDB client on Linux with the `fdb-native`
 /// feature. Other builds return an explicit unavailable error instead of
 /// falling back to Redis.
-pub fn open_native_backend(
+pub async fn open_native_backend(
   config: &Config,
   runtime: &FdbRuntimeConfig,
 ) -> Result<Arc<dyn FdbQueueClient>, WorkerError> {
   let _ = (config, runtime);
   #[cfg(all(feature = "fdb-native", target_os = "linux"))]
   {
-    crate::fdb_native::open(config, runtime)
+    crate::fdb_native::open(config, runtime).await
   }
   #[cfg(not(all(feature = "fdb-native", target_os = "linux")))]
   {
@@ -1042,7 +1060,7 @@ async fn run_crawl_finished_loop(
 /// enqueue onto the same FDB queue.
 pub async fn run_fdb_worker(config: Config) -> Result<(), WorkerError> {
   let runtime_config = FdbRuntimeConfig::from_env();
-  let client = open_native_backend(&config, &runtime_config)?;
+  let client = open_native_backend(&config, &runtime_config).await?;
   let queue = QueueService::connect_fdb(Arc::clone(&client), runtime_config.queue);
   let store = CrawlStore::connect(&config)
     .await
@@ -2112,6 +2130,67 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn fdb_worker_shutdown_interrupts_delayed_wait_without_finishing() {
+    let client = Arc::new(MockFdbClient::new(8));
+    client.seed(
+      FDB_SCRAPE_QUEUE_NAME,
+      "job-delayed",
+      scrape_payload("https://slow.test"),
+      0,
+    );
+    let runtime = Arc::new(FdbRuntime::new(client.clone(), test_config()));
+    let worker = FdbWorker::new(Arc::clone(&runtime), "worker-test");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let handler: FdbJobHandler = {
+      let started = Arc::clone(&started);
+      Arc::new(move |_job: FdbClaimedJob| {
+        let started = Arc::clone(&started);
+        Box::pin(async move {
+          started.notify_one();
+          FdbProcessOutcome::Delayed {
+            until_ms: now_ms().saturating_add(60_000),
+          }
+        })
+      })
+    };
+    let observed = Arc::new(AtomicUsize::new(0));
+    let observer: FdbTerminalObserver = {
+      let observed = Arc::clone(&observed);
+      Arc::new(move |_job: &FdbClaimedJob, _success: bool| {
+        let observed = Arc::clone(&observed);
+        Box::pin(async move {
+          observed.fetch_add(1, Ordering::Relaxed);
+        })
+      })
+    };
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+      worker
+        .run(handler, Some(observer), async move {
+          let mut rx = rx;
+          let _ = rx.wait_for(|stop| *stop).await;
+        })
+        .await;
+    });
+    started.notified().await;
+    // Give the worker a moment to enter the deferred wait before shutting down.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), task)
+      .await
+      .expect("shutdown interrupts the deferred wait")
+      .expect("worker exits");
+    let job = client
+      .job(FDB_SCRAPE_QUEUE_NAME, "job-delayed")
+      .expect("job");
+    assert_eq!(job.status, FdbJobStatus::Active);
+    assert_eq!(client.finish_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(observed.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.counters.jobs_completed.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.counters.jobs_failed.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
   async fn claim_next_picks_lowest_priority_job_across_shards() {
     let client = Arc::new(MockFdbClient::new(8));
     client.seed(
@@ -2186,10 +2265,11 @@ mod tests {
   }
 
   #[cfg(not(all(feature = "fdb-native", target_os = "linux")))]
-  #[test]
-  fn native_backend_open_is_unavailable_on_non_native_builds() {
+  #[tokio::test]
+  async fn native_backend_open_is_unavailable_on_non_native_builds() {
     let config = Config::from_env();
     let error = open_native_backend(&config, &FdbRuntimeConfig::default())
+      .await
       .err()
       .expect("non-native build rejects FDB backend");
     assert!(matches!(error, WorkerError::FdbUnavailable(_)));
