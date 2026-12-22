@@ -38,7 +38,11 @@ def main():
     print(f"Source PDF and shared Playwright matched {matches}/74")
     extraction(wcxb)
     expected = {f"{level}-{stack}" for level in ("pilot", "natural", "held") for stack in ("rust", "original")}
-    require(set(burst["samples"]) == set(burst["results"]) == expected, "trial coverage")
+    stages = set(burst["samples"])
+    require(stages == set(burst["results"]), "result keys")
+    if runtime == "ebb46a3":
+        expected |= {"held2-rust", "held2-original", "held3-rust"}
+    require(stages == expected, "trial coverage")
     for stage, rows in burst["samples"].items():
         report = summarize(rows)
         require(report["stage"] == stage and report == burst["results"][stage], stage)

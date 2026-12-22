@@ -1,5 +1,9 @@
 # Performance and correctness
 
+## Latest Redis-based release candidate
+
+[Candidate ebb46a3](VERIFICATION-EBB46A3.md) reran both 74-case profiles on the build with the corrected SearXNG deadline and external uploads. The report includes successful 100,000-request bursts and the gap between client pending counts and TCP overlap confirmations on Rust.
+
 ## 22 December candidate measurements
 
 [Candidate 57438ce](VERIFICATION-57438CE.md) was tested with two 74-case profiles, a 511-page extraction comparison and verified 100,000 pending requests per stack. The report identifies the exact tested binaries and a later search deadline fix.
