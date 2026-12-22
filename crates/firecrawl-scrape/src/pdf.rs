@@ -11,6 +11,8 @@
 //! fetches render their markdown back to HTML for the `html` format via
 //! [`crate::md_html`] — the port of `markdownToHtml.ts`.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use firecrawl_types::options::{Parser, PdfMode};
 use firecrawl_types::{ProxyUsed, ScrapeFailure};
@@ -29,6 +31,18 @@ pub const MILLISECONDS_PER_PAGE: u64 = 150;
 
 /// `PDF_SNIFF_WINDOW`: bytes inspected for the `%PDF` magic.
 pub const PDF_SNIFF_WINDOW: usize = 1024;
+
+/// `PDF_PARSE_MAX_PAGES`: the fallback parser caps how many pages it walks
+/// when the request sets no `maxPages` of its own.
+pub const PDF_PARSE_MAX_PAGES: u32 = 1000;
+
+/// Decompressed stream ceiling per page for the pure-Rust fallback, matching
+/// the content-stream order reader's bound.
+const FALLBACK_STREAM_LIMIT: usize = 16 * 1024 * 1024;
+
+/// `DEFAULT_TIMEOUT_MS` of `runPdfParseIsolated`: a fallback extraction may
+/// not run forever on a malformed page tree.
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const PDF_MAGIC: &[u8] = b"%PDF";
 static NATIVE_PDF_SLOTS: Semaphore = Semaphore::const_new(4);
@@ -329,10 +343,15 @@ pub(crate) async fn extract_pdf_path(
   }
   let scanned = matches!(pdf_kind.as_deref(), Some("Scanned" | "ImageBased"));
   if !scanned && !has_text(&markdown) {
-    match isolated_fallback(path, max_pages).await {
+    match fallback_extract(path, max_pages, meta.options.timeout).await {
       Ok(fallback) => {
-        total_page_count = Some(fallback.total_pages);
-        effective_page_count = fallback.pages;
+        // `pageCount.ts`: the fallback only lowers the native page count; a
+        // failed native detection (0) stays 0, while a missing total count is
+        // filled from the fallback's document page count.
+        if total_page_count.is_none() {
+          total_page_count = Some(fallback.total_pages);
+        }
+        effective_page_count = reconcile_page_count(effective_page_count, Some(fallback.pages));
         if title.is_none() {
           title = fallback.title;
         }
@@ -340,7 +359,7 @@ pub(crate) async fn extract_pdf_path(
           markdown = Some(fallback.markdown);
         }
       }
-      Err(error) => tracing::warn!(%error, "Isolated PDF fallback failed"),
+      Err(error) => tracing::warn!(%error, "Independent PDF fallback failed"),
     }
   }
   if mode != PdfMode::Fast {
@@ -495,6 +514,11 @@ fn has_text(markdown: &Option<String>) -> bool {
     .is_some_and(|text| !text.trim().is_empty())
 }
 
+/// What an independent fallback extractor produced, mirroring the original's
+/// `PDFProcessorResult`: the text, the pages it actually processed
+/// (`pagesProcessed`, capped by `maxPages`), the document's total page count
+/// (`pageCount`) and the title when the file carries one.
+#[derive(Debug, Clone, PartialEq)]
 struct FallbackPdf {
   markdown: String,
   total_pages: i32,
@@ -502,6 +526,82 @@ struct FallbackPdf {
   title: Option<String>,
 }
 
+/// `getPDFMaxPages` over the fallback's cap: the request's cap when positive,
+/// else [`PDF_PARSE_MAX_PAGES`], clamped to the document length.
+fn fallback_page_limit(total_pages: i32, max_pages: Option<u32>) -> i32 {
+  let max = max_pages
+    .filter(|max| *max > 0)
+    .unwrap_or(PDF_PARSE_MAX_PAGES);
+  total_pages.min(i32::try_from(max).unwrap_or(i32::MAX))
+}
+
+fn fallback_budget(timeout_ms: Option<u64>) -> Duration {
+  timeout_ms
+    .map(Duration::from_millis)
+    .map_or(FALLBACK_TIMEOUT, |timeout| timeout.min(FALLBACK_TIMEOUT))
+}
+
+/// The PDF's `/Info /Title` string, decoded the way PDF text strings are.
+fn lopdf_title(document: &lopdf::Document) -> Option<String> {
+  let info = document.trailer.get(b"Info").ok()?;
+  let dictionary = match info {
+    lopdf::Object::Reference(id) => document.get_dictionary(*id).ok()?,
+    lopdf::Object::Dictionary(dictionary) => dictionary,
+    _ => return None,
+  };
+  let title = lopdf::decode_text_string(dictionary.get(b"Title").ok()?).ok()?;
+  let title = title.trim();
+  (!title.is_empty()).then(|| title.to_string())
+}
+
+/// The pure-Rust independent fallback (lopdf), the analogue of upstream's
+/// pdf-parse/pdf.js worker: it does not share the native pdf-inspector
+/// extractor, runs with bounded stream decompression and handles PDFs
+/// encrypted with an empty user password. It runs inside `spawn_blocking`
+/// under a timeout in [`fallback_extract`].
+fn lopdf_fallback(path: &str, max_pages: Option<u32>) -> Result<FallbackPdf, String> {
+  let mut document = lopdf::Document::load_with_options(
+    path,
+    lopdf::LoadOptions::with_max_decompressed_size(FALLBACK_STREAM_LIMIT),
+  )
+  .map_err(|error| format!("lopdf could not load the PDF: {error}"))?;
+  if document.is_encrypted() {
+    document
+      .decrypt("")
+      .map_err(|error| format!("encrypted PDF requires a password: {error}"))?;
+  }
+  let total_pages = i32::try_from(document.get_pages().len()).unwrap_or(i32::MAX);
+  if total_pages <= 0 {
+    return Err("lopdf found no pages".to_string());
+  }
+  let pages = fallback_page_limit(total_pages, max_pages);
+  let mut parts = Vec::new();
+  let mut last_error = None;
+  for page in 1..=u32::try_from(pages).unwrap_or(0) {
+    match document.extract_text_with_limit(&[page], FALLBACK_STREAM_LIMIT) {
+      Ok(text) => {
+        let text = text.trim();
+        if !text.is_empty() {
+          parts.push(text.to_string());
+        }
+      }
+      Err(error) => last_error = Some(format!("lopdf could not extract page {page}: {error}")),
+    }
+  }
+  if parts.is_empty()
+    && let Some(error) = last_error
+  {
+    return Err(error);
+  }
+  Ok(FallbackPdf {
+    markdown: parts.join("\n\n"),
+    total_pages,
+    pages,
+    title: lopdf_title(&document),
+  })
+}
+
+/// Process-isolated Poppler fallback (`pdfinfo` + `pdftotext -layout`).
 async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<FallbackPdf, String> {
   let mut info = Command::new("pdfinfo");
   info.arg(path).env("LC_ALL", "C");
@@ -515,9 +615,7 @@ async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<Fallbac
     .and_then(|pages| pages.parse().ok())
     .filter(|pages| *pages > 0)
     .ok_or("pdfinfo returned no page count")?;
-  let pages = max_pages.filter(|max| *max > 0).map_or(total_pages, |max| {
-    total_pages.min(i32::try_from(max).unwrap_or(i32::MAX))
-  });
+  let pages = fallback_page_limit(total_pages, max_pages);
   let mut extract = Command::new("pdftotext");
   extract
     .args([
@@ -546,6 +644,50 @@ async fn isolated_fallback(path: &str, max_pages: Option<u32>) -> Result<Fallbac
       .filter(|title| !title.is_empty())
       .map(str::to_string),
   })
+}
+
+/// Run the independent fallbacks when the native extractor failed or produced
+/// no text. The pure-Rust lopdf pass runs first (deterministic and available
+/// everywhere); Poppler runs when that fails or yields no text. Both are
+/// bounded by the request timeout, capped at the upstream 60-second worker
+/// timeout.
+async fn fallback_extract(
+  path: &str,
+  max_pages: Option<u32>,
+  timeout_ms: Option<u64>,
+) -> Result<FallbackPdf, String> {
+  let budget = fallback_budget(timeout_ms);
+  let lopdf_path = path.to_string();
+  let lopdf_result = match tokio::time::timeout(
+    budget,
+    tokio::task::spawn_blocking(move || lopdf_fallback(&lopdf_path, max_pages)),
+  )
+  .await
+  {
+    Ok(Ok(result)) => result,
+    Ok(Err(join_error)) => Err(format!("lopdf fallback task failed: {join_error}")),
+    Err(_) => Err("lopdf fallback timed out".to_string()),
+  };
+  if let Ok(fallback) = &lopdf_result
+    && !fallback.markdown.trim().is_empty()
+  {
+    return Ok(fallback.clone());
+  }
+
+  let poppler_result = match tokio::time::timeout(budget, isolated_fallback(path, max_pages)).await
+  {
+    Ok(result) => result,
+    Err(_) => Err("Poppler fallback timed out".to_string()),
+  };
+  match (lopdf_result, poppler_result) {
+    (Ok(lopdf), Ok(poppler)) if !poppler.markdown.trim().is_empty() => Ok(FallbackPdf {
+      title: poppler.title.or(lopdf.title),
+      ..poppler
+    }),
+    (Ok(lopdf), _) => Ok(lopdf),
+    (Err(_), Ok(poppler)) => Ok(poppler),
+    (Err(lopdf_error), Err(poppler_error)) => Err(format!("{lopdf_error}; {poppler_error}")),
+  }
 }
 
 /// Reads the first [`PDF_SNIFF_WINDOW`] bytes of the temp file for the magic
@@ -588,6 +730,380 @@ fn insufficient_time(page_count: i32, timeout_ms: Option<u64>) -> Option<ScrapeF
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::path::{Path, PathBuf};
+
+  fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../scripts/parity/fx")
+      .join(name)
+  }
+
+  fn temp_pdf(name: &str, bytes: &[u8]) -> TempPdf {
+    let path = std::env::temp_dir().join(format!("pdf-test-{}-{name}", uuid::Uuid::now_v7()));
+    std::fs::write(&path, bytes).expect("write temp PDF");
+    TempPdf(path.to_string_lossy().into_owned())
+  }
+
+  /// A minimal valid PDF with one text line per page and an optional title.
+  fn build_pdf(pages: &[&str], title: Option<&str>) -> Vec<u8> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+      "Type" => "Font",
+      "Subtype" => "Type1",
+      "BaseFont" => "Courier",
+    });
+    let resources_id = doc.add_object(dictionary! {
+      "Font" => dictionary! { "F1" => font_id },
+    });
+    let mut page_ids = Vec::new();
+    for text in pages {
+      let content = Content {
+        operations: vec![
+          Operation::new("BT", vec![]),
+          Operation::new("Tf", vec!["F1".into(), 12.into()]),
+          Operation::new("Td", vec![72.into(), 720.into()]),
+          Operation::new("Tj", vec![Object::string_literal(*text)]),
+          Operation::new("ET", vec![]),
+        ],
+      };
+      let content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        content.encode().expect("encode content"),
+      ));
+      let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+      });
+      page_ids.push(page_id);
+    }
+    let count = i64::try_from(page_ids.len()).expect("page count");
+    doc.objects.insert(
+      pages_id,
+      Object::Dictionary(dictionary! {
+        "Type" => "Pages",
+        "Kids" => page_ids
+          .into_iter()
+          .map(Object::Reference)
+          .collect::<Vec<_>>(),
+        "Count" => count,
+      }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+      "Type" => "Catalog",
+      "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set(
+      "ID",
+      Object::Array(vec![
+        Object::string_literal(b"PDFTEST000000001"),
+        Object::string_literal(b"PDFTEST000000001"),
+      ]),
+    );
+    if let Some(title) = title {
+      let info_id = doc.add_object(dictionary! {
+        "Title" => Object::string_literal(title),
+      });
+      doc.trailer.set("Info", info_id);
+    }
+    let mut bytes = Vec::new();
+    // Classic xref table + trailer so corruption tests can target the table
+    // while lopdf can still reconstruct it from the intact trailer.
+    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    doc.save_to(&mut bytes).expect("save generated PDF");
+    bytes
+  }
+
+  fn encrypt_pdf(bytes: &[u8], user_password: &str) -> Vec<u8> {
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Permissions};
+
+    let mut doc = Document::load_mem(bytes).expect("load PDF to encrypt");
+    let state = EncryptionState::try_from(EncryptionVersion::V1 {
+      document: &doc,
+      owner_password: "owner-secret",
+      user_password,
+      permissions: Permissions::default(),
+    })
+    .expect("build encryption state");
+    doc.encrypt(&state).expect("encrypt PDF");
+    let mut encrypted = Vec::new();
+    doc.save_to(&mut encrypted).expect("save encrypted PDF");
+    encrypted
+  }
+
+  fn test_meta(options: firecrawl_types::ScrapeOptions) -> ScrapeMeta {
+    use crate::internal::InternalOptions;
+    ScrapeMeta::new(
+      "pdf-test".to_string(),
+      "https://example.com/doc.pdf".to_string(),
+      options,
+      InternalOptions::default(),
+    )
+  }
+
+  // ---- independent fallback (lopdf) --------------------------------------
+
+  #[test]
+  fn lopdf_fallback_reads_all_pages_and_caps_at_max_pages() {
+    let bytes = build_pdf(
+      &["ALPHA-PAGE", "BRAVO-PAGE", "CHARLIE-PAGE"],
+      Some("Three Pages"),
+    );
+    let temp = temp_pdf("three.pdf", &bytes);
+
+    let full = lopdf_fallback(&temp.0, None).expect("read three-page PDF");
+    assert_eq!(full.total_pages, 3);
+    assert_eq!(full.pages, 3);
+    assert_eq!(full.title.as_deref(), Some("Three Pages"));
+    assert!(full.markdown.contains("ALPHA-PAGE"), "{}", full.markdown);
+    assert!(full.markdown.contains("BRAVO-PAGE"), "{}", full.markdown);
+    assert!(full.markdown.contains("CHARLIE-PAGE"), "{}", full.markdown);
+
+    let capped = lopdf_fallback(&temp.0, Some(2)).expect("read capped PDF");
+    assert_eq!(capped.total_pages, 3);
+    assert_eq!(capped.pages, 2);
+    assert!(capped.markdown.contains("ALPHA-PAGE"));
+    assert!(capped.markdown.contains("BRAVO-PAGE"));
+    assert!(
+      !capped.markdown.contains("CHARLIE-PAGE"),
+      "{}",
+      capped.markdown
+    );
+
+    // A zero cap is the invalid "no cap" value, like the original's falsy check.
+    let uncapped = lopdf_fallback(&temp.0, Some(0)).expect("read uncapped PDF");
+    assert_eq!(uncapped.pages, 3);
+    assert!(uncapped.markdown.contains("CHARLIE-PAGE"));
+  }
+
+  #[test]
+  fn lopdf_fallback_handles_empty_password_encryption_and_rejects_passwords() {
+    let plain = build_pdf(&["ENCRYPTED-TEXT"], Some("Encrypted"));
+    let open = temp_pdf("encrypted-open.pdf", &encrypt_pdf(&plain, ""));
+    let fallback = lopdf_fallback(&open.0, None).expect("empty-password PDF opens");
+    assert!(
+      fallback.markdown.contains("ENCRYPTED-TEXT"),
+      "{}",
+      fallback.markdown
+    );
+    assert_eq!(fallback.title.as_deref(), Some("Encrypted"));
+
+    let locked = temp_pdf("encrypted-locked.pdf", &encrypt_pdf(&plain, "secret"));
+    let error = lopdf_fallback(&locked.0, None).expect_err("password-protected PDF fails");
+    assert!(error.contains("password"), "{error}");
+  }
+
+  #[test]
+  fn fallback_page_limit_matches_pdf_parse_max_pages() {
+    assert_eq!(fallback_page_limit(24, Some(3)), 3);
+    assert_eq!(fallback_page_limit(24, None), 24);
+    assert_eq!(fallback_page_limit(24, Some(0)), 24);
+    assert_eq!(fallback_page_limit(5000, None), PDF_PARSE_MAX_PAGES as i32);
+    assert_eq!(fallback_page_limit(5000, Some(1001)), 1001);
+    assert_eq!(fallback_page_limit(0, Some(3)), 0);
+  }
+
+  #[tokio::test]
+  async fn extraction_reports_one_and_three_page_counts_with_max_pages() {
+    let one = temp_pdf("one.pdf", &build_pdf(&["ONLY-PAGE"], Some("One Page")));
+    let (markdown, metadata, _) =
+      extract_pdf_path(&test_meta(Default::default()), &one.0, None, PdfMode::Auto)
+        .await
+        .expect("extract one-page PDF");
+    assert!(markdown.unwrap_or_default().contains("ONLY-PAGE"));
+    assert_eq!(metadata.num_pages, Some(1));
+    assert_eq!(metadata.total_pages, Some(1));
+    assert_eq!(metadata.title.as_deref(), Some("One Page"));
+
+    let three_bytes = build_pdf(
+      &["FIRST-PAGE", "SECOND-PAGE", "THIRD-PAGE"],
+      Some("Three Pages"),
+    );
+    let three = temp_pdf("three-extract.pdf", &three_bytes);
+    let (markdown, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &three.0,
+      None,
+      PdfMode::Auto,
+    )
+    .await
+    .expect("extract three-page PDF");
+    let markdown = markdown.expect("three-page markdown");
+    assert!(markdown.contains("FIRST-PAGE"));
+    assert!(markdown.contains("SECOND-PAGE"));
+    assert!(markdown.contains("THIRD-PAGE"));
+    assert_eq!(metadata.num_pages, Some(3));
+    assert_eq!(metadata.total_pages, Some(3));
+    assert_eq!(metadata.title.as_deref(), Some("Three Pages"));
+
+    // maxPages below the document length caps numPages but keeps totalPages.
+    let (markdown, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &three.0,
+      Some(2),
+      PdfMode::Auto,
+    )
+    .await
+    .expect("extract capped three-page PDF");
+    let markdown = markdown.expect("capped markdown");
+    assert!(markdown.contains("FIRST-PAGE"));
+    assert!(markdown.contains("SECOND-PAGE"));
+    assert!(!markdown.contains("THIRD-PAGE"), "{markdown}");
+    assert_eq!(metadata.num_pages, Some(2));
+    assert_eq!(metadata.total_pages, Some(3));
+
+    // An invalid zero cap behaves like no cap.
+    let (_, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &three.0,
+      Some(0),
+      PdfMode::Auto,
+    )
+    .await
+    .expect("extract with zero cap");
+    assert_eq!(metadata.num_pages, Some(3));
+    assert_eq!(metadata.total_pages, Some(3));
+  }
+
+  #[test]
+  fn reconcile_rejects_invalid_fallback_counts() {
+    // A fallback that reports zero or negative pages processed can only lower
+    // the count, never raise or keep it.
+    assert_eq!(reconcile_page_count(3, Some(0)), 0);
+    assert_eq!(reconcile_page_count(3, Some(-2)), -2);
+    assert_eq!(reconcile_page_count(1, Some(3)), 1);
+    assert_eq!(reconcile_page_count(3, Some(2)), 2);
+  }
+
+  #[tokio::test]
+  async fn independent_fallback_recovers_a_pdf_with_a_damaged_xref_table() {
+    // Damage every cross-reference entry while leaving the indirect objects
+    // and trailer dictionary intact: the independent lopdf fallback rebuilds
+    // the reference table by scanning objects.
+    let valid = build_pdf(&["RECOVERED-BY-FALLBACK"], Some("Broken Xref"));
+    let startxref = valid
+      .windows(9)
+      .rposition(|window| window == b"startxref")
+      .expect("generated PDF has startxref");
+    let trailer = valid[..startxref]
+      .windows(7)
+      .rposition(|window| window == b"trailer")
+      .expect("generated PDF has a trailer");
+    let xref = valid[..trailer]
+      .windows(4)
+      .rposition(|window| window == b"xref")
+      .expect("generated PDF has an xref table");
+    let mut damaged = valid.clone();
+    for byte in &mut damaged[xref + 4..trailer] {
+      *byte = b'X';
+    }
+    let broken = temp_pdf("broken-xref.pdf", &damaged);
+
+    let fallback = fallback_extract(&broken.0, None, Some(5_000))
+      .await
+      .expect("independent fallback recovers the damaged-xref PDF");
+    assert_eq!(fallback.total_pages, 1);
+    assert_eq!(fallback.pages, 1);
+    assert!(
+      fallback.markdown.contains("RECOVERED-BY-FALLBACK"),
+      "{}",
+      fallback.markdown
+    );
+
+    let (markdown, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &broken.0,
+      None,
+      PdfMode::Auto,
+    )
+    .await
+    .expect("extract damaged-xref PDF");
+    assert!(
+      markdown
+        .unwrap_or_default()
+        .contains("RECOVERED-BY-FALLBACK")
+    );
+    assert_eq!(metadata.total_pages, Some(1));
+  }
+
+  #[tokio::test]
+  async fn malformed_garbage_fails_both_native_and_fallback() {
+    let garbage = temp_pdf("garbage.pdf", b"%PDF-1.4\nthis is not a PDF body\n");
+    assert!(firecrawl_core::parsers::pdf::process_pdf_file(&garbage.0, None).is_err());
+    assert!(
+      fallback_extract(&garbage.0, None, Some(5_000))
+        .await
+        .is_err()
+    );
+    // Auto extraction does not panic or invent text; it reports no pages.
+    let (markdown, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &garbage.0,
+      None,
+      PdfMode::Auto,
+    )
+    .await
+    .expect("malformed extraction returns an empty result");
+    assert!(markdown.is_none());
+    assert_eq!(metadata.total_pages, None);
+  }
+
+  #[tokio::test]
+  async fn encrypted_pdf_is_extracted_when_the_user_password_is_empty() {
+    let plain = build_pdf(&["SECRET-PAGE"], Some("Encrypted"));
+    let open = temp_pdf("open-encrypted.pdf", &encrypt_pdf(&plain, ""));
+    let (markdown, metadata, _) =
+      extract_pdf_path(&test_meta(Default::default()), &open.0, None, PdfMode::Auto)
+        .await
+        .expect("extract empty-password encrypted PDF");
+    assert!(markdown.unwrap_or_default().contains("SECRET-PAGE"));
+    assert_eq!(metadata.num_pages, Some(1));
+    assert_eq!(metadata.total_pages, Some(1));
+    assert_eq!(metadata.title.as_deref(), Some("Encrypted"));
+
+    let locked = temp_pdf("locked-encrypted.pdf", &encrypt_pdf(&plain, "secret"));
+    let (markdown, metadata, _) = extract_pdf_path(
+      &test_meta(Default::default()),
+      &locked.0,
+      None,
+      PdfMode::Auto,
+    )
+    .await
+    .expect("password-protected extraction returns an empty result");
+    assert!(markdown.is_none());
+    assert_eq!(metadata.total_pages, None);
+  }
+
+  #[tokio::test]
+  async fn scanned_pdf_requires_ocr_in_fast_mode() {
+    let path = fixture("parse-scanned.pdf");
+    let path = path.to_str().expect("fixture path");
+    let failure = extract_pdf_path(&test_meta(Default::default()), path, None, PdfMode::Fast)
+      .await
+      .expect_err("fast mode refuses scanned PDFs");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::PdfOcrRequired { ref pdf_kind }
+        if pdf_kind == "Scanned" || pdf_kind == "ImageBased"
+    ));
+    assert_eq!(
+      failure.code().map(|code| code.as_str()),
+      Some("SCRAPE_PDF_OCR_REQUIRED")
+    );
+
+    // The pure-Rust text fallback finds no text in an image-only PDF; the
+    // scanned path goes to OCR instead of treating it as text-based.
+    let fallback = lopdf_fallback(path, None).expect("lopdf loads scanned PDF");
+    assert!(fallback.markdown.trim().is_empty());
+    assert_eq!(fallback.total_pages, 1);
+  }
 
   // ---- isPdfBuffer, ported from __tests__/isPdfBuffer.test.ts ----------
 
@@ -824,5 +1340,358 @@ mod tests {
       not_pdf_failure(&discovered),
       ScrapeFailure::EngineUnsuccessful { engine } if engine == "pdf"
     ));
+  }
+
+  // ---- public entry points: upload and URL PDF inputs ---------------------
+
+  use crate::internal::{InternalOptions, UploadedFile, UploadedFileKind};
+  use firecrawl_types::options::{Format, ScrapeOptions};
+  use firecrawl_types::{Config, Document};
+
+  fn pdf_config() -> Config {
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = true;
+    config.proxy_server = None;
+    config.playwright_microservice_url = None;
+    config
+  }
+
+  fn uploaded_pdf(filename: &str, bytes: &[u8]) -> InternalOptions {
+    InternalOptions {
+      is_parse: true,
+      unnormalized_source_url: Some(filename.to_string()),
+      uploaded_file: Some(UploadedFile {
+        filename: filename.to_string(),
+        content_type: Some("application/pdf".to_string()),
+        kind: UploadedFileKind::Pdf,
+        data: bytes.to_vec(),
+      }),
+      ..InternalOptions::default()
+    }
+  }
+
+  async fn serve_pdf_once(bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind fixture");
+    let addr = listener.local_addr().expect("fixture address");
+    let url = format!("http://{addr}/doc.pdf");
+    let server = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.expect("accept request");
+      let mut request = Vec::new();
+      let mut buf = [0u8; 1024];
+      while !request.ends_with(b"\r\n\r\n") {
+        let received = socket.read(&mut buf).await.expect("read request");
+        if received == 0 {
+          break;
+        }
+        request.extend_from_slice(&buf[..received]);
+      }
+      let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+      )
+      .into_bytes();
+      response.extend_from_slice(&bytes);
+      socket.write_all(&response).await.expect("write fixture");
+    });
+    (url, server)
+  }
+
+  async fn scrape_pdf_url(
+    bytes: Vec<u8>,
+    options: ScrapeOptions,
+    config: &Config,
+  ) -> Result<Document, ScrapeFailure> {
+    let (url, server) = serve_pdf_once(bytes).await;
+    let result = crate::scrape(
+      "pdf-url".to_string(),
+      url,
+      options,
+      InternalOptions::default(),
+      config,
+    )
+    .await;
+    server.await.expect("fixture response");
+    result
+  }
+
+  async fn scrape_pdf_upload(
+    filename: &str,
+    bytes: &[u8],
+    options: ScrapeOptions,
+    config: &Config,
+  ) -> Result<Document, ScrapeFailure> {
+    crate::scrape(
+      "pdf-upload".to_string(),
+      format!("https://parse.firecrawl.dev/uploads/{filename}"),
+      options,
+      uploaded_pdf(filename, bytes),
+      config,
+    )
+    .await
+  }
+
+  fn markdown_only() -> ScrapeOptions {
+    ScrapeOptions {
+      formats: vec![Format::markdown()],
+      ..ScrapeOptions::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn readable_pdf_upload_and_url_share_extraction_and_metadata() {
+    let config = pdf_config();
+    let text = std::fs::read(fixture("parse-text.pdf")).expect("read fixture");
+    let expected_title = firecrawl_core::parsers::pdf::detect_pdf_file(
+      fixture("parse-text.pdf").to_str().expect("path"),
+    )
+    .ok()
+    .and_then(|detected| detected.title);
+
+    let upload = scrape_pdf_upload("parse-text.pdf", &text, markdown_only(), &config)
+      .await
+      .expect("readable PDF upload");
+    assert!(
+      upload
+        .markdown
+        .as_deref()
+        .is_some_and(|markdown| markdown.contains("Quarterly Field Notes"))
+    );
+    assert_eq!(upload.metadata.num_pages, Some(1));
+    assert_eq!(upload.metadata.total_pages, Some(1));
+    assert_eq!(upload.metadata.title, expected_title);
+    assert_eq!(
+      upload.metadata.content_type.as_deref(),
+      Some("application/pdf")
+    );
+
+    let url = scrape_pdf_url(text, markdown_only(), &config)
+      .await
+      .expect("readable PDF URL");
+    assert!(
+      url
+        .markdown
+        .as_deref()
+        .is_some_and(|markdown| markdown.contains("Quarterly Field Notes"))
+    );
+    assert_eq!(url.metadata.num_pages, Some(1));
+    assert_eq!(url.metadata.total_pages, Some(1));
+    assert_eq!(url.metadata.title, expected_title);
+  }
+
+  #[tokio::test]
+  async fn grouped_header_order_and_numeric_cells_survive_public_scrape() {
+    let config = Config {
+      pdf_source_text: true,
+      ..pdf_config()
+    };
+    let tables = std::fs::read(fixture("parse-tables.pdf")).expect("read tables fixture");
+    for document in [
+      scrape_pdf_upload("parse-tables.pdf", &tables, markdown_only(), &config)
+        .await
+        .expect("tables upload"),
+      scrape_pdf_url(tables, markdown_only(), &config)
+        .await
+        .expect("tables URL"),
+    ] {
+      let markdown = document.markdown.as_deref().expect("tables markdown");
+      let region = markdown.find("Region").expect("Region header");
+      let sales = markdown.find("Sales").expect("Sales header");
+      let north = markdown.find("North").expect("North row");
+      assert!(region < sales, "Region must precede Sales: {markdown}");
+      assert!(
+        sales < north,
+        "headers must precede numeric rows: {markdown}"
+      );
+      assert!(
+        markdown.contains("Region\nSales"),
+        "grouped header order: {markdown}"
+      );
+      assert!(
+        markdown.contains("North120135"),
+        "numeric cells preserved: {markdown}"
+      );
+      assert!(markdown.contains("Pears17"), "numeric cells: {markdown}");
+      assert_eq!(document.metadata.title.as_deref(), Some("parse-tables.pdf"));
+      assert_eq!(document.metadata.num_pages, Some(1));
+      assert_eq!(document.metadata.total_pages, Some(1));
+    }
+  }
+
+  #[tokio::test]
+  async fn encrypted_and_malformed_pdf_uploads_and_urls_match_error_variants() {
+    let config = pdf_config();
+    let plain = build_pdf(&["FALLBACK-SECRET"], Some("Encrypted"));
+    let open = encrypt_pdf(&plain, "");
+    let locked = encrypt_pdf(&plain, "secret");
+    let garbage = b"%PDF-1.4\nthis is not a PDF body\n".to_vec();
+
+    // Empty user password: both input paths extract through the independent
+    // parser when the native one cannot read the encryption.
+    for document in [
+      scrape_pdf_upload("open.pdf", &open, markdown_only(), &config)
+        .await
+        .expect("empty-password encrypted upload"),
+      scrape_pdf_url(open, markdown_only(), &config)
+        .await
+        .expect("empty-password encrypted URL"),
+    ] {
+      assert!(
+        document
+          .markdown
+          .as_deref()
+          .is_some_and(|markdown| markdown.contains("FALLBACK-SECRET")),
+        "encrypted markdown: {:?}",
+        document.markdown
+      );
+      assert_eq!(document.metadata.num_pages, Some(1));
+      assert_eq!(document.metadata.total_pages, Some(1));
+      assert_eq!(document.metadata.title.as_deref(), Some("Encrypted"));
+    }
+
+    // Password-protected and malformed inputs exhaust the PDF engine.
+    for (filename, bytes) in [("locked.pdf", locked), ("garbage.pdf", garbage)] {
+      let upload = scrape_pdf_upload(filename, &bytes, markdown_only(), &config)
+        .await
+        .expect_err("invalid upload must fail");
+      assert!(
+        matches!(upload, ScrapeFailure::NoEnginesLeft { .. }),
+        "{filename} upload: {upload:?}"
+      );
+      let url = scrape_pdf_url(bytes, markdown_only(), &config)
+        .await
+        .expect_err("invalid URL must fail");
+      assert!(
+        matches!(url, ScrapeFailure::NoEnginesLeft { .. }),
+        "{filename} URL: {url:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn scanned_pdf_uploads_and_urls_report_ocr_required_in_fast_mode() {
+    let config = pdf_config();
+    let scanned = std::fs::read(fixture("parse-scanned.pdf")).expect("read scanned fixture");
+    let options = ScrapeOptions {
+      parsers: Some(vec![Parser::Pdf {
+        mode: PdfMode::Fast,
+        max_pages: None,
+      }]),
+      formats: vec![Format::markdown()],
+      ..ScrapeOptions::default()
+    };
+    for result in [
+      scrape_pdf_upload("parse-scanned.pdf", &scanned, options.clone(), &config).await,
+      scrape_pdf_url(scanned, options, &config).await,
+    ] {
+      let failure = result.expect_err("fast mode must require OCR for scanned PDFs");
+      assert!(matches!(
+        failure,
+        ScrapeFailure::PdfOcrRequired { ref pdf_kind }
+          if pdf_kind == "Scanned" || pdf_kind == "ImageBased"
+      ));
+      assert_eq!(
+        failure.code().map(|code| code.as_str()),
+        Some("SCRAPE_PDF_OCR_REQUIRED")
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn pdf_metadata_serializes_absent_fields_as_omitted_and_tracks_page_caps() {
+    let config = pdf_config();
+    let three = build_pdf(&["PAGE-A", "PAGE-B", "PAGE-C"], Some("Metadata Pages"));
+    let options = ScrapeOptions {
+      parsers: Some(vec![Parser::Pdf {
+        mode: PdfMode::Auto,
+        max_pages: Some(2),
+      }]),
+      formats: vec![Format::markdown()],
+      ..ScrapeOptions::default()
+    };
+    let document = scrape_pdf_upload("three.pdf", &three, options, &config)
+      .await
+      .expect("three-page upload");
+    let json = serde_json::to_value(&document).expect("serialize document");
+    let metadata = json.get("metadata").expect("metadata object");
+    assert_eq!(metadata.get("numPages"), Some(&serde_json::json!(2)));
+    assert_eq!(metadata.get("totalPages"), Some(&serde_json::json!(3)));
+    assert_eq!(
+      metadata.get("title"),
+      Some(&serde_json::json!("Metadata Pages"))
+    );
+    assert!(
+      !metadata
+        .as_object()
+        .expect("metadata")
+        .contains_key("error"),
+      "absent error must be omitted, not null: {metadata}"
+    );
+
+    // A PDF without /Info /Title leaves title absent rather than empty.
+    let untitled = build_pdf(&["NO-TITLE"], None);
+    let document = scrape_pdf_upload("untitled.pdf", &untitled, markdown_only(), &config)
+      .await
+      .expect("untitled upload");
+    let json = serde_json::to_value(&document).expect("serialize document");
+    let metadata = json.get("metadata").expect("metadata object");
+    assert!(
+      !metadata
+        .as_object()
+        .expect("metadata")
+        .contains_key("title"),
+      "absent title must be omitted, not null: {metadata}"
+    );
+    assert_eq!(metadata.get("numPages"), Some(&serde_json::json!(1)));
+    assert_eq!(metadata.get("totalPages"), Some(&serde_json::json!(1)));
+  }
+
+  #[tokio::test]
+  async fn pdf_engine_prefetch_error_variants_are_preserved() {
+    // Non-PDF bytes behind a PDF upload name keep PDFPrefetchFailed.
+    let config = pdf_config();
+    let failure = scrape_pdf_upload(
+      "spoof.pdf",
+      b"<html>not a pdf</html>",
+      markdown_only(),
+      &config,
+    )
+    .await
+    .expect_err("spoof upload fails");
+    assert!(matches!(failure, ScrapeFailure::PdfPrefetchFailed));
+    assert_eq!(
+      failure.code().map(|code| code.as_str()),
+      Some("SCRAPE_PDF_PREFETCH_FAILED")
+    );
+
+    // A PDF whose page budget exceeds the request timeout reports
+    // PDFInsufficientTime with the page-derived minimum.
+    let pages: Vec<&str> = vec!["BUDGET-PAGE"; 10];
+    let ten = build_pdf(&pages, None);
+    let options = ScrapeOptions {
+      timeout: Some(500),
+      formats: vec![Format::markdown()],
+      ..ScrapeOptions::default()
+    };
+    let failure = scrape_pdf_upload("ten.pdf", &ten, options, &config)
+      .await
+      .expect_err("insufficient timeout");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::PdfInsufficientTime {
+        page_count: 10,
+        min_timeout: 6_500,
+        min_timeout_seconds: 7,
+        generous_seconds: 11,
+      }
+    ));
+    assert_eq!(
+      failure.code().map(|code| code.as_str()),
+      Some("SCRAPE_PDF_INSUFFICIENT_TIME_ERROR")
+    );
   }
 }

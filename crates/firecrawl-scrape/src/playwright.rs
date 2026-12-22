@@ -17,8 +17,8 @@
 //!   `waitAfterLoad`, header, cookie and status handling of the TypeScript
 //!   service's `/scrape` handler in `apps/playwright-service-ts/api.ts`.
 
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
@@ -95,6 +95,224 @@ struct PlaywrightScrapeResponse {
   content_is_raw_markdown: bool,
   #[serde(default)]
   url: Option<String>,
+  /// Capability names advertised by extended browser sidecars. Absent for
+  /// the upstream TypeScript playwright-service.
+  #[serde(default)]
+  capabilities: Option<Vec<String>>,
+}
+
+/// Capabilities a browser sidecar advertises on `/health` and `/scrape`.
+///
+/// The upstream TypeScript `playwright-service-ts` only understands `url`,
+/// `wait_after_load`, `timeout`, `headers`, `check_selector` and
+/// `skip_tls_verification`, so a sidecar without an advertisement is treated
+/// as base. The bundled Rust browser service advertises the extended set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SidecarCapabilities {
+  pub screenshot: bool,
+  pub actions: bool,
+  pub include_frames: bool,
+  pub network: bool,
+  pub dismiss_overlays: bool,
+  pub wait_for_selector: bool,
+}
+
+impl SidecarCapabilities {
+  /// Upstream `playwright-service-ts` capabilities.
+  pub const fn base() -> Self {
+    Self {
+      screenshot: false,
+      actions: false,
+      include_frames: false,
+      network: false,
+      dismiss_overlays: false,
+      wait_for_selector: true,
+    }
+  }
+
+  /// The bundled Rust browser service capabilities.
+  pub const fn extended() -> Self {
+    Self {
+      screenshot: true,
+      actions: true,
+      include_frames: true,
+      network: true,
+      dismiss_overlays: true,
+      wait_for_selector: true,
+    }
+  }
+
+  pub fn from_names(names: &[String]) -> Self {
+    let mut capabilities = Self::base();
+    for name in names {
+      match name.as_str() {
+        "screenshot" => capabilities.screenshot = true,
+        "actions" => capabilities.actions = true,
+        "includeFrames" => capabilities.include_frames = true,
+        "network" => capabilities.network = true,
+        "dismissOverlays" => capabilities.dismiss_overlays = true,
+        "waitForSelector" => capabilities.wait_for_selector = true,
+        _ => {}
+      }
+    }
+    capabilities
+  }
+}
+
+const DEFAULT_SIDECAR_URL: &str = "http://playwright-service:3000/scrape";
+const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn sidecar_capabilities_cache() -> &'static Mutex<HashMap<String, SidecarCapabilities>> {
+  static CACHE: OnceLock<Mutex<HashMap<String, SidecarCapabilities>>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_sidecar_capabilities(url: &str) -> Option<SidecarCapabilities> {
+  sidecar_capabilities_cache()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .get(url)
+    .copied()
+}
+
+fn remember_sidecar_capabilities(url: &str, capabilities: SidecarCapabilities) {
+  sidecar_capabilities_cache()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .insert(url.to_string(), capabilities);
+}
+
+/// What to assume when a sidecar cannot be probed: the bundled Compose
+/// endpoint and `RUSTCRAWL_BROWSER_EXTENSIONS=true` opt into the extended Rust
+/// browser service, everything else follows the upstream base service.
+fn default_sidecar_capabilities(url: &str) -> SidecarCapabilities {
+  let extensions_enabled =
+    std::env::var("RUSTCRAWL_BROWSER_EXTENSIONS").is_ok_and(|value| value == "true");
+  if url == DEFAULT_SIDECAR_URL || extensions_enabled {
+    SidecarCapabilities::extended()
+  } else {
+    SidecarCapabilities::base()
+  }
+}
+
+/// Derive the `/health` URL from a `/scrape` microservice URL.
+fn sidecar_health_url(microservice_url: &str) -> Option<String> {
+  let mut url = Url::parse(microservice_url).ok()?;
+  let path = url.path().trim_end_matches('/');
+  let prefix = path.strip_suffix("/scrape")?;
+  url.set_path(&format!("{prefix}/health"));
+  url.set_query(None);
+  Some(url.to_string())
+}
+
+fn capabilities_from_health(payload: &serde_json::Value) -> SidecarCapabilities {
+  match payload.get("capabilities") {
+    Some(serde_json::Value::Array(items)) => {
+      let names: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+      SidecarCapabilities::from_names(&names)
+    }
+    // A health response without a capability advertisement is the upstream
+    // TypeScript service (or an older build): base capabilities only.
+    _ => SidecarCapabilities::base(),
+  }
+}
+
+async fn probe_sidecar_capabilities(
+  client: &reqwest::Client,
+  microservice_url: &str,
+) -> SidecarCapabilities {
+  let fallback = default_sidecar_capabilities(microservice_url);
+  let Some(health_url) = sidecar_health_url(microservice_url) else {
+    return fallback;
+  };
+  let response = match client
+    .get(&health_url)
+    .timeout(CAPABILITY_PROBE_TIMEOUT)
+    .send()
+    .await
+  {
+    Ok(response) => response,
+    Err(_) => return fallback,
+  };
+  if !response.status().is_success() {
+    return fallback;
+  }
+  match response.json::<serde_json::Value>().await {
+    Ok(payload) => capabilities_from_health(&payload),
+    Err(_) => fallback,
+  }
+}
+
+/// Negotiate capabilities once per sidecar URL. The result is cached for the
+/// process and refreshed from `/scrape` responses when they advertise
+/// capabilities.
+async fn negotiate_sidecar_capabilities(
+  client: &reqwest::Client,
+  microservice_url: &str,
+) -> SidecarCapabilities {
+  if let Some(cached) = cached_sidecar_capabilities(microservice_url) {
+    return cached;
+  }
+  let capabilities = probe_sidecar_capabilities(client, microservice_url).await;
+  remember_sidecar_capabilities(microservice_url, capabilities);
+  capabilities
+}
+
+/// Return the failure for the first requested browser feature the negotiated
+/// sidecar cannot serve. Actions get their dedicated error; other rendering
+/// capabilities make the engine decline so the waterfall can pick another.
+fn unsupported_capability(
+  options: &firecrawl_types::ScrapeOptions,
+  capabilities: SidecarCapabilities,
+  sidecar_url: &str,
+) -> Option<ScrapeFailure> {
+  let has_actions = options
+    .actions
+    .as_ref()
+    .is_some_and(|actions| !actions.is_empty());
+  if has_actions && !capabilities.actions {
+    return Some(ScrapeFailure::ActionsNotSupported {
+      message: format!(
+        "Actions are not supported by the browser sidecar at {sidecar_url}. Use a sidecar that advertises the actions capability."
+      ),
+    });
+  }
+  if options.has_format("screenshot") && !capabilities.screenshot {
+    return Some(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  if matches!(
+    options.include_frames,
+    Some(firecrawl_types::options::IncludeFrames::Flag(true))
+      | Some(firecrawl_types::options::IncludeFrames::Auto(_))
+  ) && !capabilities.include_frames
+  {
+    return Some(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  if options.has_format("network") && !capabilities.network {
+    return Some(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  if (options.dismiss_cookies == Some(true) || options.dismiss_popups == Some(true))
+    && !capabilities.dismiss_overlays
+  {
+    return Some(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  if options.wait_for.selector().is_some() && !capabilities.wait_for_selector {
+    return Some(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  None
 }
 
 /// `scrapeURLWithPlaywright`: the microservice HTTP client when configured,
@@ -148,6 +366,17 @@ async fn scrape_url_with_microservice(
   // bypasses the guard; the service guards the target itself.
   static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
   let client = CLIENT.get_or_init(reqwest::Client::new);
+  // Negotiate once per sidecar: probe `/health` for advertised capabilities,
+  // falling back to the deployment defaults when the sidecar cannot answer.
+  let mut capabilities = negotiate_sidecar_capabilities(client, microservice_url).await;
+  if let Some(failure) = unsupported_capability(&meta.options, capabilities, microservice_url) {
+    return Err(failure);
+  }
+  let has_actions = meta
+    .options
+    .actions
+    .as_ref()
+    .is_some_and(|actions| !actions.is_empty());
   let mut request = client.post(microservice_url).json(&body);
   if let Some(timeout) = meta.options.timeout {
     request = request.timeout(Duration::from_millis(timeout));
@@ -182,8 +411,14 @@ async fn scrape_url_with_microservice(
     })?;
 
   // `robustFetch` throws on failure statuses and malformed JSON; both are
-  // unexpected engine errors the waterfall logs and moves on from.
+  // unexpected engine errors the waterfall logs and moves on from. A failed
+  // request that asked for actions is surfaced as the action error.
   if !status.is_success() {
+    if has_actions {
+      return Err(ScrapeFailure::Action {
+        error_code: "BROWSER_ACTION_FAILED".to_string(),
+      });
+    }
     return Err(ScrapeFailure::Unknown {
       inner: format!("Playwright microservice sent failure status {status}: {payload}"),
     });
@@ -194,6 +429,42 @@ async fn scrape_url_with_microservice(
         "Playwright microservice response does not match the expected schema: {error}"
       ),
     })?;
+
+  // Refresh the negotiated capabilities from the response: an explicit
+  // advertisement wins; otherwise any extended output the sidecar returned
+  // proves it supports that feature.
+  if let Some(advertised) = parsed.capabilities.as_deref() {
+    capabilities = SidecarCapabilities::from_names(advertised);
+  } else {
+    if parsed.screenshot.is_some() {
+      capabilities.screenshot = true;
+    }
+    if parsed.actions.is_some() {
+      capabilities.actions = true;
+    }
+    if parsed.network.is_some() {
+      capabilities.network = true;
+    }
+  }
+  remember_sidecar_capabilities(microservice_url, capabilities);
+  if let Some(failure) = unsupported_capability(&meta.options, capabilities, microservice_url) {
+    return Err(failure);
+  }
+  if has_actions && parsed.actions.is_none() {
+    return Err(ScrapeFailure::Action {
+      error_code: "BROWSER_ACTION_FAILED".to_string(),
+    });
+  }
+  if meta.options.has_format("screenshot") && parsed.screenshot.is_none() {
+    return Err(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
+  if meta.options.has_format("network") && parsed.network.is_none() {
+    return Err(ScrapeFailure::EngineUnsuccessful {
+      engine: "playwright".to_string(),
+    });
+  }
 
   let mut content = parsed.content;
   if let Some(json) = unwrap_json_content(parsed.content_type.as_deref(), &content) {
@@ -1690,5 +1961,677 @@ mod tests {
     assert_eq!(pdf_paper_size(PdfFormat::Letter), (8.5, 11.0));
     assert_eq!(pdf_paper_size(PdfFormat::A4), (8.27, 11.69));
     assert_eq!(pdf_paper_size(PdfFormat::Legal), (8.5, 14.0));
+  }
+
+  // ---- sidecar capability negotiation ------------------------------------
+
+  #[test]
+  fn sidecar_capabilities_parse_names_and_health_urls() {
+    assert_eq!(
+      SidecarCapabilities::base(),
+      SidecarCapabilities {
+        screenshot: false,
+        actions: false,
+        include_frames: false,
+        network: false,
+        dismiss_overlays: false,
+        wait_for_selector: true,
+      }
+    );
+    let all = SidecarCapabilities::from_names(
+      &[
+        "screenshot",
+        "actions",
+        "includeFrames",
+        "network",
+        "dismissOverlays",
+        "waitForSelector",
+      ]
+      .map(str::to_string),
+    );
+    assert_eq!(all, SidecarCapabilities::extended());
+    let partial = SidecarCapabilities::from_names(&["screenshot".to_string()]);
+    assert!(partial.screenshot);
+    assert!(!partial.actions && !partial.include_frames && partial.wait_for_selector);
+
+    assert_eq!(
+      sidecar_health_url("http://playwright-service:3000/scrape").as_deref(),
+      Some("http://playwright-service:3000/health")
+    );
+    assert_eq!(
+      sidecar_health_url("http://localhost:3003/api/scrape/").as_deref(),
+      Some("http://localhost:3003/api/health")
+    );
+    assert_eq!(sidecar_health_url("http://localhost:3003/custom"), None);
+
+    let base_health =
+      serde_json::json!({"status": "healthy", "maxConcurrentPages": 10, "activePages": 0});
+    assert_eq!(
+      capabilities_from_health(&base_health),
+      SidecarCapabilities::base()
+    );
+    let extended_health = serde_json::json!({
+      "status": "healthy",
+      "capabilities": ["screenshot", "actions", "includeFrames", "network", "dismissOverlays", "waitForSelector"],
+    });
+    assert_eq!(
+      capabilities_from_health(&extended_health),
+      SidecarCapabilities::extended()
+    );
+  }
+
+  #[test]
+  fn unsupported_capability_classifies_requested_features() {
+    use firecrawl_types::options::{Format, IncludeFrames, NetworkOptions, WaitFor};
+    let base = SidecarCapabilities::base();
+    let extended = SidecarCapabilities::extended();
+
+    let actions = ScrapeOptions {
+      actions: Some(vec![Action::Click {
+        selector: "#go".into(),
+        all: false,
+      }]),
+      ..ScrapeOptions::default()
+    };
+    assert!(matches!(
+      unsupported_capability(&actions, base, "http://sidecar/scrape"),
+      Some(ScrapeFailure::ActionsNotSupported { .. })
+    ));
+    assert!(unsupported_capability(&actions, extended, "http://sidecar/scrape").is_none());
+
+    let screenshot = ScrapeOptions {
+      formats: vec![Format::Screenshot {
+        full_page: false,
+        quality: None,
+        viewport: None,
+        capture: Default::default(),
+      }],
+      ..ScrapeOptions::default()
+    };
+    assert!(matches!(
+      unsupported_capability(&screenshot, base, "http://sidecar/scrape"),
+      Some(ScrapeFailure::EngineUnsuccessful { .. })
+    ));
+    assert!(unsupported_capability(&screenshot, extended, "http://sidecar/scrape").is_none());
+
+    let frames = ScrapeOptions {
+      include_frames: Some(IncludeFrames::Flag(true)),
+      ..ScrapeOptions::default()
+    };
+    assert!(unsupported_capability(&frames, base, "http://sidecar/scrape").is_some());
+    assert!(unsupported_capability(&frames, extended, "http://sidecar/scrape").is_none());
+    let frames_off = ScrapeOptions {
+      include_frames: Some(IncludeFrames::Flag(false)),
+      ..ScrapeOptions::default()
+    };
+    assert!(unsupported_capability(&frames_off, base, "http://sidecar/scrape").is_none());
+
+    let network = ScrapeOptions {
+      formats: vec![Format::Network(NetworkOptions {
+        urls: vec!["https://example.com/*".into()],
+      })],
+      ..ScrapeOptions::default()
+    };
+    assert!(unsupported_capability(&network, base, "http://sidecar/scrape").is_some());
+    assert!(unsupported_capability(&network, extended, "http://sidecar/scrape").is_none());
+
+    let dismiss = ScrapeOptions {
+      dismiss_cookies: Some(true),
+      ..ScrapeOptions::default()
+    };
+    assert!(unsupported_capability(&dismiss, base, "http://sidecar/scrape").is_some());
+    assert!(unsupported_capability(&dismiss, extended, "http://sidecar/scrape").is_none());
+
+    let selector = ScrapeOptions {
+      wait_for: WaitFor::Selector("#ready".into()),
+      ..ScrapeOptions::default()
+    };
+    assert!(unsupported_capability(&selector, base, "http://sidecar/scrape").is_none());
+    let no_selector = SidecarCapabilities {
+      wait_for_selector: false,
+      ..SidecarCapabilities::base()
+    };
+    assert!(unsupported_capability(&selector, no_selector, "http://sidecar/scrape").is_some());
+  }
+
+  #[derive(Debug, Clone)]
+  struct RecordedRequest {
+    method: String,
+    path: String,
+    body: String,
+  }
+
+  /// A minimal HTTP sidecar fixture: answers GET `/health` and POST `/scrape`
+  /// with scripted responses and records every request.
+  async fn sidecar_fixture(
+    health: (u16, String),
+    scrape: (u16, String),
+  ) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+    tokio::task::JoinHandle<()>,
+  ) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind sidecar");
+    let addr = listener.local_addr().expect("sidecar address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&recorded);
+    let task = tokio::spawn(async move {
+      loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+          break;
+        };
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+          let received = match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => break None,
+            Ok(received) => received,
+          };
+          raw.extend_from_slice(&buf[..received]);
+          if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break Some(pos + 4);
+          }
+        };
+        let Some(header_end) = header_end else {
+          continue;
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_length = headers
+          .lines()
+          .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name
+              .eq_ignore_ascii_case("content-length")
+              .then(|| value.trim().parse::<usize>().ok())
+              .flatten()
+          })
+          .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+          match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(received) => raw.extend_from_slice(&buf[..received]),
+          }
+        }
+        let request_line = headers.lines().next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let body_end = (header_end + content_length).min(raw.len());
+        let body = String::from_utf8_lossy(&raw[header_end..body_end]).to_string();
+        log.lock().unwrap().push(RecordedRequest {
+          method,
+          path: path.clone(),
+          body,
+        });
+        let (status, response_body) = if path.starts_with("/health") {
+          &health
+        } else {
+          &scrape
+        };
+        let reason = match status {
+          200 => "OK",
+          404 => "Not Found",
+          422 => "Unprocessable Entity",
+          500 => "Internal Server Error",
+          _ => "Status",
+        };
+        let response = format!(
+          "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+          response_body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+      }
+    });
+    (format!("http://{addr}/scrape"), recorded, task)
+  }
+
+  fn sidecar_meta(options: ScrapeOptions) -> ScrapeMeta {
+    ScrapeMeta::new(
+      "sidecar-test".to_string(),
+      "https://example.com/page".to_string(),
+      options,
+      InternalOptions::default(),
+    )
+  }
+
+  fn screenshot_format() -> firecrawl_types::options::Format {
+    firecrawl_types::options::Format::Screenshot {
+      full_page: false,
+      quality: None,
+      viewport: None,
+      capture: Default::default(),
+    }
+  }
+
+  const EXTENDED_CAPABILITIES: &str =
+    r#"["screenshot","actions","includeFrames","network","dismissOverlays","waitForSelector"]"#;
+
+  #[tokio::test]
+  async fn extended_sidecar_serves_screenshots_and_actions() {
+    let scrape_body = format!(
+      r#"{{"content":"<html><body>ok</body></html>","pageStatusCode":200,"screenshot":"data:image/png;base64,AAAA","actions":{{"outcomes":[{{"index":0,"type":"click","status":"applied"}}],"screenshots":[],"scrapes":[],"javascriptReturns":[],"pdfs":[]}},"capabilities":{EXTENDED_CAPABILITIES}}}"#
+    );
+    let (url, recorded, server) = sidecar_fixture(
+      (
+        200,
+        format!(r#"{{"status":"healthy","capabilities":{EXTENDED_CAPABILITIES}}}"#),
+      ),
+      (200, scrape_body),
+    )
+    .await;
+    let meta = sidecar_meta(ScrapeOptions {
+      formats: vec![screenshot_format()],
+      actions: Some(vec![Action::Click {
+        selector: "#go".into(),
+        all: false,
+      }]),
+      ..ScrapeOptions::default()
+    });
+    let result = scrape_url_with_microservice(&meta, &url)
+      .await
+      .expect("extended sidecar scrape");
+    server.abort();
+    assert_eq!(
+      result.screenshot.as_deref(),
+      Some("data:image/png;base64,AAAA")
+    );
+    let actions = result.actions.expect("action results");
+    assert_eq!(actions.outcomes.len(), 1);
+    assert_eq!(result.status_code, 200);
+
+    let requests = recorded.lock().unwrap();
+    assert_eq!(requests.len(), 2, "health probe + scrape");
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/health");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/scrape");
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).expect("request JSON");
+    assert_eq!(
+      body.get("actions").and_then(|a| a.as_array()).map(Vec::len),
+      Some(1)
+    );
+    assert!(
+      body.get("screenshot").is_some(),
+      "screenshot request field: {body}"
+    );
+  }
+
+  #[tokio::test]
+  async fn base_sidecar_rejects_unsupported_actions_and_frames_without_posting() {
+    let base_health = r#"{"status":"healthy","maxConcurrentPages":10,"activePages":0}"#.to_string();
+    let ok_body = r#"{"content":"<html>ok</html>","pageStatusCode":200}"#.to_string();
+
+    // Actions: dedicated ActionsNotSupported error before any scrape request.
+    let (url, recorded, server) =
+      sidecar_fixture((200, base_health.clone()), (200, ok_body.clone())).await;
+    let meta = sidecar_meta(ScrapeOptions {
+      actions: Some(vec![Action::Click {
+        selector: "#go".into(),
+        all: false,
+      }]),
+      ..ScrapeOptions::default()
+    });
+    let failure = scrape_url_with_microservice(&meta, &url)
+      .await
+      .expect_err("base sidecar cannot run actions");
+    assert!(matches!(failure, ScrapeFailure::ActionsNotSupported { .. }));
+    assert_eq!(
+      failure.code().map(|code| code.as_str()),
+      Some("SCRAPE_ACTIONS_NOT_SUPPORTED")
+    );
+    assert!(
+      recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.method == "GET" && request.path == "/health"),
+      "no scrape request may be posted to a base sidecar for actions"
+    );
+    server.abort();
+
+    // Screenshot: engine declines before posting.
+    let (url, recorded, server) =
+      sidecar_fixture((200, base_health.clone()), (200, ok_body.clone())).await;
+    let meta = sidecar_meta(ScrapeOptions {
+      formats: vec![screenshot_format()],
+      ..ScrapeOptions::default()
+    });
+    let failure = scrape_url_with_microservice(&meta, &url)
+      .await
+      .expect_err("base sidecar cannot capture screenshots");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::EngineUnsuccessful { ref engine } if engine == "playwright"
+    ));
+    assert!(
+      recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.method == "GET")
+    );
+    server.abort();
+
+    // Frames: base sidecar lacks the includeFrames capability.
+    let (url, recorded, server) = sidecar_fixture((200, base_health.clone()), (200, ok_body)).await;
+    let meta = sidecar_meta(ScrapeOptions {
+      include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(true)),
+      ..ScrapeOptions::default()
+    });
+    let failure = scrape_url_with_microservice(&meta, &url)
+      .await
+      .expect_err("base sidecar cannot include frames");
+    assert!(matches!(failure, ScrapeFailure::EngineUnsuccessful { .. }));
+    assert!(
+      recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.method == "GET")
+    );
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn extended_sidecar_action_failures_and_missing_outputs_are_reported() {
+    let health = (
+      200,
+      format!(r#"{{"status":"healthy","capabilities":{EXTENDED_CAPABILITIES}}}"#),
+    );
+    let actions = Some(vec![Action::Click {
+      selector: "#go".into(),
+      all: false,
+    }]);
+
+    // Sidecar 500 during an action request -> action error.
+    let (url, _recorded, server) = sidecar_fixture(
+      health.clone(),
+      (
+        500,
+        r#"{"error":"An error occurred while fetching the page."}"#.into(),
+      ),
+    )
+    .await;
+    let failure = scrape_url_with_microservice(
+      &sidecar_meta(ScrapeOptions {
+        actions: actions.clone(),
+        ..ScrapeOptions::default()
+      }),
+      &url,
+    )
+    .await
+    .expect_err("500 must fail");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
+    ));
+    assert_eq!(
+      failure.code().map(|code| code.as_str()),
+      Some("SCRAPE_ACTION_ERROR")
+    );
+    server.abort();
+
+    // Sidecar claims actions but returns no action results -> action error.
+    let (url, _recorded, server) = sidecar_fixture(
+      health.clone(),
+      (
+        200,
+        format!(
+          r#"{{"content":"<html>ok</html>","pageStatusCode":200,"capabilities":{EXTENDED_CAPABILITIES}}}"#
+        ),
+      ),
+    )
+    .await;
+    let failure = scrape_url_with_microservice(
+      &sidecar_meta(ScrapeOptions {
+        actions,
+        ..ScrapeOptions::default()
+      }),
+      &url,
+    )
+    .await
+    .expect_err("missing action output must fail");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
+    ));
+    server.abort();
+
+    // Sidecar claims screenshots but returns none -> engine declines.
+    let (url, _recorded, server) = sidecar_fixture(
+      health,
+      (
+        200,
+        format!(
+          r#"{{"content":"<html>ok</html>","pageStatusCode":200,"capabilities":{EXTENDED_CAPABILITIES}}}"#
+        ),
+      ),
+    )
+    .await;
+    let failure = scrape_url_with_microservice(
+      &sidecar_meta(ScrapeOptions {
+        formats: vec![screenshot_format()],
+        ..ScrapeOptions::default()
+      }),
+      &url,
+    )
+    .await
+    .expect_err("missing screenshot output must fail");
+    assert!(matches!(failure, ScrapeFailure::EngineUnsuccessful { .. }));
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn scrape_response_capabilities_update_the_cached_negotiation() {
+    // Health endpoint missing: the non-default sidecar starts as base, then
+    // its scrape response advertises screenshot support for the next request.
+    let advertised = r#"{"content":"<html>ok</html>","pageStatusCode":200,"screenshot":"data:image/png;base64,BBBB","capabilities":["screenshot","waitForSelector"]}"#;
+    let (url, recorded, server) =
+      sidecar_fixture((404, "{}".into()), (200, advertised.into())).await;
+    let plain = scrape_url_with_microservice(&sidecar_meta(ScrapeOptions::default()), &url)
+      .await
+      .expect("plain scrape on base sidecar");
+    assert_eq!(plain.status_code, 200);
+    let captured = scrape_url_with_microservice(
+      &sidecar_meta(ScrapeOptions {
+        formats: vec![screenshot_format()],
+        ..ScrapeOptions::default()
+      }),
+      &url,
+    )
+    .await
+    .expect("screenshot after response negotiation");
+    assert_eq!(
+      captured.screenshot.as_deref(),
+      Some("data:image/png;base64,BBBB")
+    );
+    let requests = recorded.lock().unwrap();
+    let posts = requests
+      .iter()
+      .filter(|request| request.method == "POST")
+      .count();
+    assert_eq!(posts, 2, "capabilities cached after the first response");
+    drop(requests);
+    server.abort();
+  }
+
+  // ---- live built-in browser checks (require a local Chrome) --------------
+
+  async fn live_browser_meta(
+    url: String,
+    options: ScrapeOptions,
+    config: &Config,
+  ) -> Result<EngineScrapeResult, ScrapeFailure> {
+    let meta = ScrapeMeta::new(
+      "live-browser".to_string(),
+      url,
+      ScrapeOptions {
+        timeout: Some(15_000),
+        ..options
+      },
+      InternalOptions::default(),
+    )
+    .with_config(config);
+    scrape_url_with_local_browser(&meta, config).await
+  }
+
+  async fn html_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind html fixture");
+    let addr = listener.local_addr().expect("fixture address");
+    let task = tokio::spawn(async move {
+      loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+          break;
+        };
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !raw.ends_with(b"\r\n\r\n") {
+          let received = match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(received) => received,
+          };
+          raw.extend_from_slice(&buf[..received]);
+        }
+        let request_line = String::from_utf8_lossy(&raw)
+          .lines()
+          .next()
+          .unwrap_or_default()
+          .to_string();
+        let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+        let (content_type, body) = if path == "/inner.html" {
+          (
+            "text/html",
+            "<html><body><p>SAME-ORIGIN-FRAME</p></body></html>".to_string(),
+          )
+        } else if path == "/frame.html" {
+          (
+            "text/html",
+            "<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string(),
+          )
+        } else {
+          ("text/html", body.clone())
+        };
+        let response = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+      }
+    });
+    (format!("http://{addr}"), task)
+  }
+
+  fn live_config() -> Config {
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = true;
+    config.proxy_server = None;
+    config.playwright_microservice_url = None;
+    config
+  }
+
+  #[tokio::test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  async fn built_in_browser_flattens_same_origin_and_skips_cross_origin_frames() {
+    let config = live_config();
+    let (cross_origin_base, cross_server) =
+      html_server("<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string()).await;
+    let cross_origin_url = format!("{cross_origin_base}/frame.html");
+    let page = format!(
+      "<html><body><main><h1>Frames</h1><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe></main></body></html>"
+    );
+    let (base, same_server) = html_server(page).await;
+    let url = format!("{base}/page.html");
+    let result = live_browser_meta(
+      url,
+      ScrapeOptions {
+        include_frames: Some(firecrawl_types::options::IncludeFrames::Flag(true)),
+        ..ScrapeOptions::default()
+      },
+      &config,
+    )
+    .await;
+    shutdown_browser().await;
+    same_server.abort();
+    cross_server.abort();
+    let result = result.expect("frame scrape");
+    assert!(result.html.contains("SAME-ORIGIN-FRAME"), "{}", result.html);
+    assert!(
+      !result.html.contains("CROSS-ORIGIN-FRAME"),
+      "{}",
+      result.html
+    );
+    assert!(result.html.contains("Frames"));
+  }
+
+  #[tokio::test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  async fn built_in_browser_captures_screenshots_and_reports_action_failures() {
+    let config = live_config();
+    let page = "<html><body><button id=\"btn\" onclick=\"document.getElementById('count').textContent='1'\">Go</button><span id=\"count\">0</span></body></html>".to_string();
+    let (base, server) = html_server(page).await;
+    let url = format!("{base}/page.html");
+    let result = live_browser_meta(
+      url.clone(),
+      ScrapeOptions {
+        formats: vec![screenshot_format()],
+        actions: Some(vec![
+          Action::Click {
+            selector: "#btn".into(),
+            all: false,
+          },
+          Action::ExecuteJavascript {
+            script: "document.getElementById('count').textContent".into(),
+          },
+        ]),
+        ..ScrapeOptions::default()
+      },
+      &config,
+    )
+    .await;
+    let failure = live_browser_meta(
+      url,
+      ScrapeOptions {
+        actions: Some(vec![Action::Click {
+          selector: "#does-not-exist".into(),
+          all: false,
+        }]),
+        ..ScrapeOptions::default()
+      },
+      &config,
+    )
+    .await;
+    shutdown_browser().await;
+    server.abort();
+    let result = result.expect("action scrape");
+    assert!(
+      result
+        .screenshot
+        .as_deref()
+        .is_some_and(|shot| shot.starts_with("data:image/png;base64,")),
+      "screenshot missing"
+    );
+    let actions = result.actions.expect("actions result");
+    assert_eq!(actions.outcomes.len(), 2);
+    assert_eq!(
+      actions.javascript_returns.first().map(|ret| &ret.value),
+      Some(&serde_json::json!("1"))
+    );
+    let failure = failure.expect_err("missing action target must fail");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
+    ));
   }
 }
