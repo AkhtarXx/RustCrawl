@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-use firecrawl_nuq_fdb::{Client, NewStandaloneJob, Outcome};
+use firecrawl_nuq_fdb::{Client, GroupOptions, NewStandaloneJob, Outcome};
 use std::{error::Error, io::Read, time::Duration};
 
 #[derive(serde::Deserialize)]
@@ -17,6 +17,13 @@ struct EnqueueInput {
   #[serde(default)]
   zero_data_retention: bool,
   payload: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct GroupInput {
+  owner: String,
+  #[serde(flatten)]
+  options: GroupOptions,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -132,6 +139,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await?;
       println!("{}", serde_json::json!({"finished":finished}));
     }
+    [command, queue, id] if command == "create-group" => {
+      let input: GroupInput = read_json()?;
+      let group = client
+        .create_group(queue, id, &input.owner, input.options)
+        .await?;
+      println!("{}", serde_json::to_string(&group)?);
+    }
+    [command, queue, id] if command == "inspect-group" => {
+      let group = client.read_group(queue, id).await?;
+      println!("{}", serde_json::to_string(&group)?);
+    }
+    [command, queue, id] if command == "cancel-group" => {
+      let cancelled = client.cancel_group(queue, id).await?;
+      println!("{}", serde_json::json!({"cancelled":cancelled}));
+    }
     _ => {
       return Err(
         concat!(
@@ -140,7 +162,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
           "requeue-expired-standalone QUEUE ID TIME_BUCKETS EXPIRY_MS READY_SHARDS | ",
           "claim-standalone QUEUE SHARD READY_SHARDS TIME_BUCKETS TTL_MS (fresh token on stdin) | ",
           "enqueue-standalone QUEUE ID READY_SHARDS (job JSON on stdin) | ",
-          "finish-standalone QUEUE ID TIME_BUCKETS STATUS (token and value JSON on stdin)",
+          "finish-standalone QUEUE ID TIME_BUCKETS STATUS (token and value JSON on stdin) | ",
+          "create-group QUEUE ID (owner and optional limits JSON on stdin) | ",
+          "inspect-group QUEUE ID | cancel-group QUEUE ID",
         )
         .into(),
       );

@@ -55,7 +55,7 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers and BullMQ on Redis |
 
-The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 91 have a Rust reimplementation, 56 have a replacement, 75 are partial, and 4 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 91 have a Rust reimplementation, 56 have a replacement, 76 are partial, and 3 have an identified gap. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 

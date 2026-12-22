@@ -153,7 +153,9 @@ NuQ job's metadata and status at one snapshot. It requires the FoundationDB
 client library and a cluster file. The API and worker continue to use Redis.
 The executable can enqueue, claim, renew and finish ungated standalone jobs
 in inline-results queues. It can also requeue a known expired standalone job
-below the stall limit. The write commands change the selected database. Use
+below the stall limit. Group commands create, inspect and mark a group for
+cancellation. An upstream sweeper can drain these cancellation markers.
+The write commands change the selected database. Use
 the queue's configured shard and time bucket counts. The diagnostic deadline
 defaults to two seconds and can be set with NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS.
 

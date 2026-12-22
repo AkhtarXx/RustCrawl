@@ -12,8 +12,8 @@ The [38-commit review](UPSTREAM-REVIEW.md) explains the changes since the previo
 | --- | ---: |
 | Rust reimplementation | 91 |
 | Replacement with a corresponding runtime role | 56 |
-| Partial implementation | 75 |
-| Identified gap | 4 |
+| Partial implementation | 76 |
+| Identified gap | 3 |
 | **In-scope total** | **226** |
 
 A replacement can change observable behavior. For example, BullMQ on Redis replaces the NuQ backend. File coverage measures the presence of implementations. [Benchmarks and fault tests](BENCHMARKS.md) supply separate evidence about behavior.
@@ -28,9 +28,9 @@ The latest review revisited the 14 missing and 71 partial files recorded for `01
 | --- | --- | ---: | --- |
 | Gap | Reimplemented | 1 | Optional agent field and highlights parsers. Metadata alone never changes access or billing. |
 | Gap | Replacement | 2 | Queue registration with an authenticated JSON view, plus Tokio and process metrics. |
-| Gap | Partial | 7 | Scrape hooks, search planning, NuQ keyspace, external slots, native client, standalone queue transitions, and expired lease requeue. |
+| Gap | Partial | 8 | Scrape hooks, search planning, NuQ keyspace, external slots, native client, standalone queue transitions, expired lease requeue, and group metadata. |
 | Partial | Reimplemented | 3 | File-type handoff flags, UUID owner normalization, and bounded image Base64 signature detection. |
-| Gap | Gap | 4 | FoundationDB groups, admission and promotion, backend registration, and worker. |
+| Gap | Gap | 3 | FoundationDB admission and promotion, backend registration, and worker. |
 | Partial | Partial | 68 | See the [file ledger](upstream-file-ledger.csv) for each remaining difference. |
 
 ### NuQ and FoundationDB
@@ -59,8 +59,8 @@ cargo test --locked -p firecrawl-queue --features nuq-wire
 | --- | ---: |
 | Reimplemented | 94 |
 | Replaced | 90 |
-| Partial | 75 |
-| Gap | 4 |
+| Partial | 76 |
+| Gap | 3 |
 | Rust retained | 12 |
 | Rust adapted | 3 |
 | Parallel Rust | 9 |

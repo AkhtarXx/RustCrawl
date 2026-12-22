@@ -6,4 +6,10 @@
 mod database;
 
 #[cfg(feature = "native")]
+mod groups;
+
+#[cfg(feature = "native")]
 pub use database::{ClaimedJob, Client, Error, JobSnapshot, NewStandaloneJob, Outcome};
+
+#[cfg(feature = "native")]
+pub use groups::GroupOptions;

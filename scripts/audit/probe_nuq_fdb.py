@@ -221,6 +221,31 @@ def main():
                          "; ".join(f"get {key}" for key in keys)).stdout
             assert cli.count("not found") == len(keys), cli
             print("FoundationDB diagnostics and standalone lifecycle: 32/32 live checks")
+
+            def create_group(namespace, group, ttl):
+                result = client("create-group", namespace, group, input_text=json.dumps({
+                    "owner": "test-owner", "ttlMs": ttl, "maxConcurrency": 3,
+                }))
+                return json.loads(result.stdout)
+
+            def read_group(namespace, group):
+                return json.loads(client("inspect-group", namespace, group).stdout)
+
+            def cancel_group(namespace, group):
+                return json.loads(client("cancel-group", namespace, group).stdout)["cancelled"]
+
+            assert read_group(queue, "missing") is None
+            assert not cancel_group(queue, "missing")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                groups = list(pool.map(lambda ttl: create_group(queue, "group", ttl), [2000, 4000]))
+            assert groups[0] == groups[1] and groups[0]["s"] == "active", groups
+            assert read_group(queue, "group") == groups[0]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: cancel_group(queue, "group"), range(2)))
+            assert sorted(results) == [False, True], results
+            assert read_group(queue, "group") == {**groups[0], "s": "cancelled"}
+            print("FoundationDB group creation, reads and cancellation markers: 6/6 live checks")
+
             if args.with_original:
                 ns = queue + "-original"
                 script = Path(__file__).with_name("probe_nuq_fdb_original.cjs").read_text(encoding="utf-8")
@@ -256,6 +281,14 @@ def main():
                 status = client("inspect-job", ns, "rust-for-original")
                 assert json.loads(status.stdout)["status"] == "completed"
                 print("Pinned Firecrawl and Rust standalone queue interoperability: 2/2 directions")
+                assert create_group(ns, "rust-group", 2000)["s"] == "active"
+                original("groups")
+                assert read_group(ns, "rust-group")["s"] == "cancelled"
+                imported = read_group(ns, "original-group")
+                assert imported["m"] == 5 and imported["d"] == 0.25, imported
+                assert cancel_group(ns, "original-group")
+                original("read-cancelled-group")
+                print("Pinned Firecrawl and Rust group metadata interoperability: 2/2 directions")
     finally:
         docker("stop", database, check=False)
 

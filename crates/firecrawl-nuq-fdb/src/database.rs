@@ -102,8 +102,8 @@ impl<T> std::fmt::Debug for ClaimedJob<T> {
 /// The caller owns the FoundationDB network lifecycle. A single client may
 /// serve multiple reads. Each operation uses its own transaction.
 pub struct Client {
-  database: Database,
-  deadline: Duration,
+  pub(crate) database: Database,
+  pub(crate) deadline: Duration,
 }
 
 impl std::fmt::Debug for Client {
@@ -466,11 +466,7 @@ impl Client {
     let shard = i64::from(time_bucket(job.id, ready_shards));
     let entry = Entry {
       i: job.id.to_owned(),
-      o: job
-        .owner
-        .filter(|owner| !owner.is_empty())
-        .map(normalize_owner_id)
-        .unwrap_or_default(),
+      o: job.owner.map(normalize_owner_id).unwrap_or_default(),
       g: None,
       k: None,
       p: job.priority,
@@ -643,17 +639,19 @@ fn push_ready(
   Ok(())
 }
 
-fn unix_ms() -> Result<i64, Error> {
+pub(crate) fn unix_ms() -> Result<i64, Error> {
   let time = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_err(|_| Error::InvalidTime)?;
   i64::try_from(time.as_millis()).map_err(|_| Error::InvalidTime)
 }
 
-fn custom_error(error: impl std::error::Error + Send + Sync + 'static) -> FdbBindingError {
+pub(crate) fn custom_error(
+  error: impl std::error::Error + Send + Sync + 'static,
+) -> FdbBindingError {
   FdbBindingError::new_custom_error(Box::new(error))
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, FdbBindingError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, FdbBindingError> {
   serde_json::from_slice(value).map_err(custom_error)
 }
