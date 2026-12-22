@@ -321,11 +321,13 @@ pub async fn execute_transformers(
   perform_clean_content(meta, config, &mut document).await?;
   perform_prompt_injection_guard(meta, config, &mut document).await?;
   derive_links_from_html(meta, &mut document);
-  crate::structured::derive(&meta.options, &mut document)?;
-  derive_images_from_html(meta, &mut document);
+  crate::structured::derive_links(&meta.options, &mut document)?;
+  derive_images_from_html(meta, &mut document)?;
   crate::image_details::enrich(meta, config, &mut document).await;
   derive_metadata_from_raw_html(meta, &mut document);
   secondary_steps(meta, config, &mut document).await?;
+  crate::structured::derive_parse(&meta.options, &mut document)?;
+  crate::structured::derive_contacts(&meta.options, &mut document)?;
   if let Some(Format::Markdown(opts)) = meta.options.format_of_type("markdown")
     && let Some(text) = &mut document.markdown
   {
@@ -889,20 +891,28 @@ fn derive_links_from_html(meta: &ScrapeMeta, document: &mut Document) {
   }
 }
 
-fn derive_images_from_html(meta: &ScrapeMeta, document: &mut Document) {
-  if !meta.options.has_format("images") {
-    return;
-  }
-  let html = document.html.clone().unwrap_or_default();
+fn derive_images_from_html(
+  meta: &ScrapeMeta,
+  document: &mut Document,
+) -> Result<(), ScrapeFailure> {
+  let Some(Format::Images(opts)) = meta.options.format_of_type("images") else {
+    return Ok(());
+  };
+  let Some(html) = document.html.as_deref() else {
+    return Err(ScrapeFailure::Unknown {
+      inner: "html is undefined -- this transformer is being called out of order".into(),
+    });
+  };
   let base_url = document
     .metadata
     .url
     .clone()
-    .or(document.metadata.source_url.clone())
+    .or_else(|| document.metadata.source_url.clone())
     .unwrap_or_else(|| meta.rewritten_url_or_url().to_string());
-
-  document.images =
-    Some(firecrawl_core::html::extract_images(&html, &base_url).unwrap_or_default());
+  if crate::image_details::is_plain_images_format(opts) {
+    document.images = Some(crate::image_details::extract_image_urls(html, &base_url));
+  }
+  Ok(())
 }
 
 fn derive_metadata_from_raw_html(meta: &ScrapeMeta, document: &mut Document) {
@@ -970,12 +980,43 @@ fn coerce_fields_to_formats(meta: &ScrapeMeta, mut document: Document) -> Docume
   if !options.has_format("links") {
     document.links = None;
   }
+  let wants_links_with_text = matches!(
+    options.format_of_type("links"),
+    Some(Format::Links { include_text: true })
+  );
+  if !wants_links_with_text {
+    document.links_with_text = None;
+  }
+  if !options.has_format("emails") {
+    document.emails = None;
+  }
+  if !options.has_format("phoneNumbers") {
+    document.phone_numbers = None;
+  }
+  if !options.has_format("parse") {
+    document.parsed = None;
+  }
   if !options.has_format("network") {
     document.network = None;
   }
   if !options.has_format("images") {
     document.images = None;
     document.image_details = None;
+  } else {
+    let keep_details = match options.format_of_type("images") {
+      Some(Format::Images(opts)) => {
+        let plain = opts.detailed != Some(true)
+          && opts.enrich.is_empty()
+          && opts.dedupe != Some(firecrawl_types::options::Dedupe::Visual);
+        !plain && opts.detailed != Some(false)
+      }
+      _ => false,
+    };
+    if !keep_details {
+      document.image_details = None;
+    } else if document.image_details.is_some() {
+      crate::image_details::apply_coercion_warning(options, &mut document);
+    }
   }
 
   // The original's keepJson gate: a json-format request keeps both fields;
