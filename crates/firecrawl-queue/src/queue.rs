@@ -106,11 +106,14 @@ impl fmt::Debug for QueueService {
 /// wins, then the payload's own priority, then the default of 0 — the
 /// original's `addScrapeJob(data, jobId, priority = 0)` fallback. Negative
 /// priorities clamp to 0 (BullMQ priorities are unsigned, lower is first).
-fn resolved_priority(explicit: Option<i32>, data: &ScrapeJobData) -> u32 {
-  u32::try_from(crate::priority::resolve_job_priority(
-    explicit.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY),
-  ))
-  .unwrap_or(0)
+async fn resolved_priority(explicit: Option<i32>, data: &ScrapeJobData) -> u32 {
+  let base = explicit.or(data.priority).unwrap_or(DEFAULT_JOB_PRIORITY);
+  let context = crate::priority::JobPriorityContext::new(data.team_id.clone())
+    .with_zero_data_retention(data.zero_data_retention.unwrap_or(false))
+    .with_crawl_id(data.crawl_id.clone())
+    .with_origin(data.origin.clone());
+  let resolved = crate::priority::resolve_job_priority(&context, base).await;
+  u32::try_from(resolved).unwrap_or(0)
 }
 
 /// Queue-level defaults ported from the BullMQ-era `queue-service.ts`:
@@ -241,7 +244,7 @@ impl QueueService {
     let builder = queue
       .add(data.job_name().as_str(), data)
       .job_id(job_id)
-      .priority(resolved_priority(priority, data));
+      .priority(resolved_priority(priority, data).await);
     let builder = if is_crawl_member(data) {
       builder
         .attempts(CRAWL_MEMBER_ATTEMPTS)
@@ -296,21 +299,20 @@ impl QueueService {
     if jobs.is_empty() {
       return Ok(Vec::new());
     }
-    let bulk: Vec<BulkJob> = jobs
-      .iter()
-      .map(|job| {
-        let builder = BulkJob::new(job.data.job_name().as_str(), &job.data)
-          .job_id(job.job_id.clone())
-          .priority(resolved_priority(job.priority, &job.data));
-        if is_crawl_member(&job.data) {
-          builder
-            .attempts(CRAWL_MEMBER_ATTEMPTS)
-            .backoff(BackoffStrategy::Exponential(CRAWL_MEMBER_BACKOFF_MS))
-        } else {
-          builder
-        }
-      })
-      .collect();
+    let mut bulk: Vec<BulkJob> = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+      let builder = BulkJob::new(job.data.job_name().as_str(), &job.data)
+        .job_id(job.job_id.clone())
+        .priority(resolved_priority(job.priority, &job.data).await);
+      let builder = if is_crawl_member(&job.data) {
+        builder
+          .attempts(CRAWL_MEMBER_ATTEMPTS)
+          .backoff(BackoffStrategy::Exponential(CRAWL_MEMBER_BACKOFF_MS))
+      } else {
+        builder
+      };
+      bulk.push(builder);
+    }
     let added = queue.add_bulk(bulk).await?;
     Ok(added.into_iter().map(|job| job.id().to_string()).collect())
   }
@@ -337,18 +339,46 @@ mod tests {
     assert_eq!(parsed.get_version_num(), 7);
   }
 
-  #[test]
-  fn priority_falls_back_to_payload_then_default() {
+  #[tokio::test]
+  async fn priority_falls_back_to_payload_then_default() {
     let mut data = ScrapeJobData::default();
-    assert_eq!(resolved_priority(None, &data), 0);
+    assert_eq!(resolved_priority(None, &data).await, 0);
 
     data.priority = Some(15);
-    assert_eq!(resolved_priority(None, &data), 15);
-    assert_eq!(resolved_priority(Some(10), &data), 10);
+    assert_eq!(resolved_priority(None, &data).await, 15);
+    assert_eq!(resolved_priority(Some(10), &data).await, 10);
 
     data.priority = Some(-5);
-    assert_eq!(resolved_priority(None, &data), 0);
-    assert_eq!(resolved_priority(Some(-1), &data), 0);
+    assert_eq!(resolved_priority(None, &data).await, 0);
+    assert_eq!(resolved_priority(Some(-1), &data).await, 0);
+  }
+
+  #[tokio::test]
+  async fn queue_priority_resolution_passes_job_context_async() {
+    let resolver: crate::priority::AsyncResolver =
+      std::sync::Arc::new(|ctx, base| -> crate::priority::PriorityFuture {
+        Box::pin(async move {
+          match ctx.team_id.as_str() {
+            "priority-owner-a" => Ok(3),
+            "priority-owner-b" => Ok(40),
+            "priority-failing-owner" => Err("limits backend offline".to_string()),
+            _ => Ok(base),
+          }
+        })
+      });
+    let _ = crate::priority::install_priority_resolver(resolver);
+
+    let mut owner_a = ScrapeJobData::default();
+    owner_a.team_id = "priority-owner-a".to_string();
+    owner_a.zero_data_retention = Some(true);
+    let mut owner_b = ScrapeJobData::default();
+    owner_b.team_id = "priority-owner-b".to_string();
+    let mut failing = ScrapeJobData::default();
+    failing.team_id = "priority-failing-owner".to_string();
+
+    assert_eq!(resolved_priority(Some(10), &owner_a).await, 3);
+    assert_eq!(resolved_priority(Some(10), &owner_b).await, 40);
+    assert_eq!(resolved_priority(Some(10), &failing).await, 10);
   }
 
   #[test]
@@ -385,8 +415,8 @@ mod tests {
     assert_eq!(options.url, "redis://redis:6379");
   }
 
-  #[test]
-  fn scrape_job_carries_the_original_fields() {
+  #[tokio::test]
+  async fn scrape_job_carries_the_original_fields() {
     let job = ScrapeJob {
       job_id: new_job_id(),
       data: ScrapeJobData {
@@ -399,6 +429,6 @@ mod tests {
       priority: None,
     };
     assert_eq!(job.data.job_name(), JobName::Scrape);
-    assert_eq!(resolved_priority(job.priority, &job.data), 21);
+    assert_eq!(resolved_priority(job.priority, &job.data).await, 21);
   }
 }

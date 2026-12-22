@@ -26,21 +26,22 @@ use crate::crawl_state::{
 };
 use crate::webhook::{WebhookEvent, WebhookPayload, spawn_webhook_event};
 
-/// `serializeThrownError` reduced to its transportable core:
-/// `CODE|{"message"}`. The queue keeps this whole, and readers parse the
-/// code back off the `|`.
+/// `serializeThrownError` for a pipeline failure: `CODE|JSON` with the
+/// subclass-specific fields its registered class serializes (timeout
+/// `processing`, denial `reason`/`robotsBlockedUrl`, SSL flags, retry stats,
+/// engine fallback list, …), kept within the queue's 90 KiB reason limit.
 pub(crate) fn serialize_failure(failure: &ScrapeFailure) -> String {
-  let code = failure
-    .code()
-    .map(|code| code.as_str())
-    .unwrap_or("UNKNOWN_ERROR");
-  TransportedFailure::for_message(code, &failure.message()).serialize()
+  TransportedFailure::from_failure(failure).serialize()
 }
 
 /// `serializeThrownError` for plain `Error` throws (e.g. "Crawl not found"):
-/// they cross the queue as `UNKNOWN_ERROR`.
+/// they cross the queue as `UNKNOWN_ERROR` wrapped by the original
+/// `UnknownError` constructor.
 pub(crate) fn serialize_plain_error(message: &str) -> String {
-  TransportedFailure::for_message("UNKNOWN_ERROR", message).serialize()
+  TransportedFailure::from_failure(&ScrapeFailure::Unknown {
+    inner: message.to_string(),
+  })
+  .serialize()
 }
 
 /// Fails a job terminally: `Unrecoverable` skips BullMQ retries and its
@@ -954,4 +955,105 @@ pub(crate) async fn handle_scrape_failure(
   }
 
   job_error(serialize_failure(&failure))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use firecrawl_types::error::{
+    JobProcessingStatus, ScrapeRetryLimitReason, ScrapeRetryStats, TimeoutProcessing,
+    TimeoutProcessingState,
+  };
+  use firecrawl_types::error_transport::{TransportedFailure, class_for_code};
+
+  #[test]
+  fn worker_failure_serialization_round_trips_subclass_fields() {
+    let processing = TimeoutProcessing {
+      state: TimeoutProcessingState::ProcessingContinues,
+      document_pages: Some(700),
+      job_status: JobProcessingStatus::Running,
+      estimated_remaining_seconds: 840,
+      retry_after_seconds: 600,
+      may_exceed_processing_window: Some(true),
+    };
+    let stats = ScrapeRetryStats {
+      total_attempts: 4,
+      add_feature_attempts: 1,
+      ..ScrapeRetryStats::default()
+    };
+    let cases = [
+      ScrapeFailure::CrawlDenial {
+        reason: "Blocked by robots.txt".to_string(),
+        robots_blocked_url: Some("https://example.com/private".to_string()),
+      },
+      ScrapeFailure::Timeout {
+        processing: Some(processing.clone()),
+      },
+      ScrapeFailure::ssl(true, true),
+      ScrapeFailure::ScrapeRetryLimit {
+        reason: ScrapeRetryLimitReason::PdfAntibot,
+        stats,
+      },
+      ScrapeFailure::NoEnginesLeft {
+        engines: "fetch, playwright".to_string(),
+      },
+      ScrapeFailure::unsupported_file("application/zip"),
+      ScrapeFailure::ExchangeRefused {
+        code: firecrawl_types::error::ErrorCode::ThirdPartyDataNotEnabled,
+        message: "provider disabled".to_string(),
+      },
+    ];
+    for failure in cases {
+      let wire = serialize_failure(&failure);
+      let code = failure.code().expect("code").as_str();
+      assert!(wire.starts_with(&format!("{code}|{{")), "{wire}");
+      let parsed = TransportedFailure::parse(&wire).expect("worker wire parses");
+      let class = class_for_code(code).expect("registered class");
+      assert_eq!(parsed.class_name(), Some(class.name));
+      let revived = parsed.to_failure().expect("registered failure revives");
+      assert_eq!(revived.code(), failure.code());
+      assert_eq!(revived.message(), failure.message());
+      assert_eq!(serialize_failure(&revived), wire);
+    }
+
+    let denial = serialize_failure(&ScrapeFailure::CrawlDenial {
+      reason: "Blocked by robots.txt".to_string(),
+      robots_blocked_url: Some("https://example.com/private".to_string()),
+    });
+    let parsed = TransportedFailure::parse(&denial).expect("denial parses");
+    assert_eq!(parsed.payload["reason"], json!("Blocked by robots.txt"));
+    assert_eq!(
+      parsed.payload["robotsBlockedUrl"],
+      json!("https://example.com/private")
+    );
+
+    let timeout = serialize_failure(&ScrapeFailure::Timeout {
+      processing: Some(processing),
+    });
+    let parsed = TransportedFailure::parse(&timeout).expect("timeout parses");
+    assert_eq!(parsed.payload["processing"]["documentPages"], json!(700));
+    assert_eq!(parsed.payload["processing"]["jobStatus"], json!("running"));
+    assert_eq!(
+      parsed.payload["processing"]["estimatedRemainingSeconds"],
+      json!(840)
+    );
+  }
+
+  #[test]
+  fn worker_plain_errors_stay_unknown_errors() {
+    let plain = serialize_plain_error("Crawl not found");
+    let parsed = TransportedFailure::parse(&plain).expect("plain error parses");
+    assert_eq!(parsed.code, "UNKNOWN_ERROR");
+    assert!(
+      parsed.payload["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("Error details: \"Crawl not found\"."))
+    );
+    assert_eq!(
+      parsed.to_failure(),
+      Some(ScrapeFailure::Unknown {
+        inner: "Crawl not found".to_string()
+      })
+    );
+  }
 }

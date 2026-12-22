@@ -7,8 +7,13 @@
 //! literal is seen), on every redirect hop, and at DNS resolution, so a
 //! hostname cannot point at a private address.
 
+use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -181,78 +186,224 @@ pub async fn check_target(url: &Url, allow_local: bool) -> Result<(), String> {
   }
 }
 
+/// A DNS answer with the lifetime its source gave it. `cacheable-lookup`
+/// caches each answer until the TTL the resolver returned; the guarded
+/// resolver keeps the same contract, shared service-wide instead of per
+/// client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsResolution {
+  pub addresses: Vec<SocketAddr>,
+  pub ttl: Duration,
+}
+
+/// How long a system-resolver answer is cached. `tokio::net::lookup_host`
+/// does not expose the record TTL, so the system backend falls back to the
+/// same bounded window the previous per-client cache used. A lookup backend
+/// that sees the authoritative TTL returns it in [`DnsResolution::ttl`].
+pub const SYSTEM_DNS_TTL: Duration = Duration::from_secs(5);
+
+const MAX_DNS_CACHE_ENTRIES: usize = 128;
+const MAX_DNS_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// A pluggable DNS lookup used by [`SharedDnsCache`]. The production backend
+/// resolves through the operating system; tests inject controlled answers
+/// with explicit TTLs.
+pub trait DnsLookup: Send + Sync {
+  fn lookup<'a>(
+    &'a self,
+    host: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>>;
+}
+
+/// The operating system resolver.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDnsLookup;
+
+impl DnsLookup for SystemDnsLookup {
+  fn lookup<'a>(
+    &'a self,
+    host: &'a str,
+  ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>> {
+    Box::pin(async move {
+      let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|error| format!("dns lookup failed for '{host}': {error}"))?
+        .collect();
+      Ok(DnsResolution {
+        addresses,
+        ttl: SYSTEM_DNS_TTL,
+      })
+    })
+  }
+}
+
 /// The addresses of `host` (port 0), refused when any of them is off limits.
 pub async fn resolve_allowed(host: &str, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
-  let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
-    .await
-    .map_err(|error| format!("dns lookup failed for '{host}': {error}"))?
-    .collect();
-  for address in &addresses {
+  let resolution = SystemDnsLookup.lookup(host).await?;
+  guard_addresses(&resolution.addresses, allow_local)
+}
+
+fn guard_addresses(addresses: &[SocketAddr], allow_local: bool) -> Result<Vec<SocketAddr>, String> {
+  if addresses.is_empty() {
+    return Err("dns lookup returned no addresses".to_string());
+  }
+  for address in addresses {
     check_ip(address.ip(), allow_local)
       .map_err(|reason| format!("{INSECURE_CONNECTION} {reason}"))?;
   }
-  Ok(addresses)
+  Ok(addresses.to_vec())
 }
 
-/// Keep successful answers scoped to the guarded client. Never share DNS
-/// entries with a client whose local-network policy could be different.
-#[derive(Default, Debug)]
-struct DnsCache {
-  entries: std::collections::HashMap<String, (std::time::Instant, Vec<SocketAddr>)>,
+#[derive(Debug, Clone)]
+struct CacheEntry {
+  addresses: Vec<SocketAddr>,
+  expires_at: Instant,
 }
 
-impl DnsCache {
-  fn get(&self, host: &str, now: std::time::Instant) -> Option<Vec<SocketAddr>> {
-    let (saved, addresses) = self.entries.get(host)?;
-    (now.saturating_duration_since(*saved).as_secs() < 5).then(|| addresses.clone())
+/// Service-wide DNS cache shared by every guarded client. Entries are scoped
+/// by `(host, allow_local)` so a private answer resolved for an opted-in
+/// client can never be handed to a client that forbids local targets, and
+/// every cached answer is re-checked against the caller's policy on read.
+#[derive(Debug, Default)]
+pub struct SharedDnsCache {
+  entries: Mutex<HashMap<(String, bool), CacheEntry>>,
+}
+
+impl SharedDnsCache {
+  pub fn new() -> Self {
+    Self::default()
   }
 
-  fn remember(&mut self, host: &str, addresses: &[SocketAddr], now: std::time::Instant) {
-    if addresses.is_empty() || addresses.len() > 32 {
-      return;
-    }
-    if self.entries.len() >= 128 {
-      self
+  pub fn len(&self) -> usize {
+    self
+      .entries
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .len()
+  }
+
+  pub fn clear(&self) {
+    self
+      .entries
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .clear();
+  }
+
+  /// Resolves `host` under `allow_local`, reusing a live cached answer until
+  /// its TTL expires. Expired entries force a fresh lookup; a fresh answer
+  /// that violates the guard is rejected and never cached.
+  pub async fn resolve(
+    &self,
+    host: &str,
+    allow_local: bool,
+    lookup: &dyn DnsLookup,
+  ) -> Result<Vec<SocketAddr>, String> {
+    let key = (host.trim_end_matches('.').to_ascii_lowercase(), allow_local);
+    let now = Instant::now();
+    {
+      let mut entries = self
         .entries
-        .retain(|_, (saved, _)| now.saturating_duration_since(*saved).as_secs() < 5);
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+      if let Some(entry) = entries.get(&key) {
+        if entry.expires_at > now {
+          let addresses = entry.addresses.clone();
+          drop(entries);
+          return guard_addresses(&addresses, allow_local);
+        }
+        entries.remove(&key);
+      }
     }
-    if self.entries.len() < 128 {
-      self
-        .entries
-        .insert(host.to_string(), (now, addresses.to_vec()));
+
+    let resolution = lookup.lookup(&key.0).await?;
+    let addresses = guard_addresses(&resolution.addresses, allow_local)?;
+    if addresses.len() > 32 {
+      return Ok(addresses);
     }
+    let ttl = resolution.ttl.min(MAX_DNS_TTL);
+    if ttl.is_zero() {
+      return Ok(addresses);
+    }
+    let now = Instant::now();
+    let mut entries = self
+      .entries
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    entries.retain(|_, entry| entry.expires_at > now);
+    if entries.len() >= MAX_DNS_CACHE_ENTRIES {
+      if let Some(oldest) = entries
+        .iter()
+        .min_by_key(|(_, entry)| entry.expires_at)
+        .map(|(key, _)| key.clone())
+      {
+        entries.remove(&oldest);
+      }
+    }
+    entries.insert(
+      key,
+      CacheEntry {
+        addresses: addresses.clone(),
+        expires_at: now + ttl,
+      },
+    );
+    Ok(addresses)
   }
 }
 
-#[derive(Debug)]
-struct GuardedResolver {
+/// The one DNS cache every guarded client shares, like the singleton
+/// `cacheableLookup` installed on the process's HTTP agents.
+pub fn shared_dns_cache() -> Arc<SharedDnsCache> {
+  static SHARED: OnceLock<Arc<SharedDnsCache>> = OnceLock::new();
+  Arc::clone(SHARED.get_or_init(|| Arc::new(SharedDnsCache::new())))
+}
+
+/// The resolver reqwest asks for every connection: guarded, TTL-cached, and
+/// shared across clients with the same local-target policy.
+pub struct GuardedResolver {
   allow_local: bool,
-  cache: std::sync::Arc<std::sync::Mutex<DnsCache>>,
+  cache: Arc<SharedDnsCache>,
+  lookup: Arc<dyn DnsLookup>,
+}
+
+impl std::fmt::Debug for GuardedResolver {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("GuardedResolver")
+      .field("allow_local", &self.allow_local)
+      .finish()
+  }
+}
+
+impl GuardedResolver {
+  pub fn new(allow_local: bool, cache: Arc<SharedDnsCache>, lookup: Arc<dyn DnsLookup>) -> Self {
+    Self {
+      allow_local,
+      cache,
+      lookup,
+    }
+  }
+
+  pub fn shared(allow_local: bool) -> Self {
+    Self::new(allow_local, shared_dns_cache(), Arc::new(SystemDnsLookup))
+  }
+
+  pub async fn resolve_guarded(&self, host: &str) -> Result<Vec<SocketAddr>, String> {
+    self
+      .cache
+      .resolve(host, self.allow_local, self.lookup.as_ref())
+      .await
+  }
 }
 
 impl Resolve for GuardedResolver {
   fn resolve(&self, name: Name) -> Resolving {
     let allow_local = self.allow_local;
-    let cache = self.cache.clone();
+    let cache = Arc::clone(&self.cache);
+    let lookup = Arc::clone(&self.lookup);
     Box::pin(async move {
-      let host = name.as_str();
-      let cached = cache
-        .lock()
-        .ok()
-        .and_then(|c| c.get(host, std::time::Instant::now()));
-      let addresses = if let Some(addresses) = cached {
-        for addr in &addresses {
-          check_ip(addr.ip(), allow_local)
-            .map_err(|reason| format!("{INSECURE_CONNECTION} {reason}"))?;
-        }
-        addresses
-      } else {
-        let addresses = resolve_allowed(host, allow_local).await?;
-        if let Ok(mut c) = cache.lock() {
-          c.remember(host, &addresses, std::time::Instant::now());
-        }
-        addresses
-      };
+      let addresses = cache
+        .resolve(name.as_str(), allow_local, lookup.as_ref())
+        .await?;
       Ok(Box::new(addresses.into_iter()) as Addrs)
     })
   }
@@ -291,10 +442,7 @@ impl GuardedClient {
       // The proxy resolves the destination, and its own address is commonly
       // private, so the resolver guard would only break it.
       Some(proxy) => builder.proxy(proxy),
-      None => builder.dns_resolver(GuardedResolver {
-        allow_local,
-        cache: Default::default(),
-      }),
+      None => builder.dns_resolver(GuardedResolver::shared(allow_local)),
     };
     let builder = match shared_tls() {
       Some(tls) if !skip_tls_verification => builder.tls_backend_preconfigured(tls),
@@ -415,26 +563,141 @@ pub fn redact_url(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  #[test]
-  fn client_dns_entries_expire_and_remain_bounded() {
-    let mut cache = super::DnsCache::default();
-    let first = std::time::Instant::now();
-    let end = first
-      .checked_add(std::time::Duration::from_secs(5))
-      .expect("test instant");
-    let addresses = [std::net::SocketAddr::from(([1, 1, 1, 1], 0))];
-    cache.remember("empty", &[], first);
-    assert!(cache.get("empty", first).is_none());
-    for i in 0..150 {
-      cache.remember(&i.to_string(), &addresses, first);
-    }
-    assert_eq!(cache.entries.len(), 128);
-    assert_eq!(cache.get("0", first).as_deref(), Some(addresses.as_slice()));
-    assert!(cache.get("0", end).is_none());
-    cache.remember("new", &addresses, end);
-    assert_eq!(cache.entries.len(), 1);
-  }
   use super::*;
+  use std::collections::VecDeque;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  /// A controlled DNS backend: each lookup pops the next prepared answer and
+  /// records that the cache actually went to the network.
+  struct ControlledDns {
+    answers: Mutex<VecDeque<Result<DnsResolution, String>>>,
+    calls: AtomicUsize,
+  }
+
+  impl ControlledDns {
+    fn new(answers: Vec<Result<DnsResolution, String>>) -> Self {
+      Self {
+        answers: Mutex::new(answers.into()),
+        calls: AtomicUsize::new(0),
+      }
+    }
+
+    fn calls(&self) -> usize {
+      self.calls.load(Ordering::SeqCst)
+    }
+  }
+
+  impl DnsLookup for ControlledDns {
+    fn lookup<'a>(
+      &'a self,
+      _host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>> {
+      Box::pin(async move {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self
+          .answers
+          .lock()
+          .unwrap_or_else(|poison| poison.into_inner())
+          .pop_front()
+          .unwrap_or_else(|| Err("no prepared DNS answer".to_string()))
+      })
+    }
+  }
+
+  fn answer(ip: [u8; 4], ttl_ms: u64) -> Result<DnsResolution, String> {
+    Ok(DnsResolution {
+      addresses: vec![SocketAddr::from((ip, 0))],
+      ttl: Duration::from_millis(ttl_ms),
+    })
+  }
+
+  #[tokio::test]
+  async fn shared_dns_cache_honors_ttl_and_rejects_blocked_answers_after_expiry() {
+    let cache = Arc::new(SharedDnsCache::new());
+    let lookup = Arc::new(ControlledDns::new(vec![
+      answer([1, 1, 1, 1], 40),
+      answer([8, 8, 8, 8], 40),
+      answer([127, 0, 0, 1], 40),
+    ]));
+    let first = GuardedResolver::new(false, Arc::clone(&cache), lookup.clone());
+    let second = GuardedResolver::new(false, Arc::clone(&cache), lookup.clone());
+
+    // Two clients share one service-wide entry for the same host and policy.
+    assert_eq!(
+      first.resolve_guarded("Example.COM.").await,
+      Ok(vec![SocketAddr::from(([1, 1, 1, 1], 0))])
+    );
+    assert_eq!(
+      second.resolve_guarded("example.com").await,
+      Ok(vec![SocketAddr::from(([1, 1, 1, 1], 0))])
+    );
+    assert_eq!(lookup.calls(), 1);
+
+    // After the TTL the next lookup returns the changed answer.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+      first.resolve_guarded("example.com").await,
+      Ok(vec![SocketAddr::from(([8, 8, 8, 8], 0))])
+    );
+    assert_eq!(lookup.calls(), 2);
+
+    // After the second TTL the answer turns private and is refused.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let refused = first.resolve_guarded("example.com").await;
+    assert!(
+      refused
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "blocked target after expiry must be rejected: {refused:?}"
+    );
+    assert_eq!(lookup.calls(), 3);
+    assert!(cache.len() == 0, "blocked answers are never cached");
+  }
+
+  #[tokio::test]
+  async fn dns_cache_scope_separates_local_policy() {
+    let cache = Arc::new(SharedDnsCache::new());
+    let lookup = Arc::new(ControlledDns::new(vec![
+      answer([127, 0, 0, 1], 60_000),
+      answer([127, 0, 0, 1], 60_000),
+    ]));
+    let opted_in = GuardedResolver::new(true, Arc::clone(&cache), lookup.clone());
+    let guarded = GuardedResolver::new(false, Arc::clone(&cache), lookup.clone());
+
+    assert_eq!(
+      opted_in.resolve_guarded("localhost.example").await,
+      Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+    );
+    let refused = guarded.resolve_guarded("localhost.example").await;
+    assert!(
+      refused.is_err_and(|reason| reason.starts_with(INSECURE_CONNECTION)),
+      "allow_local=true entry must not leak into guarded scope"
+    );
+    assert_eq!(lookup.calls(), 2);
+    assert_eq!(cache.len(), 1);
+  }
+
+  #[tokio::test]
+  async fn dns_cache_stays_bounded_and_does_not_cache_zero_ttl() {
+    let cache = SharedDnsCache::new();
+    let lookup = ControlledDns::new(vec![answer([1, 1, 1, 1], 0)]);
+    assert_eq!(
+      cache.resolve("zero", false, &lookup).await,
+      Ok(vec![SocketAddr::from(([1, 1, 1, 1], 0))])
+    );
+    assert_eq!(cache.len(), 0);
+
+    let lookup = ControlledDns::new((0..150).map(|_| answer([1, 1, 1, 1], 60_000)).collect());
+    for i in 0..150 {
+      assert!(
+        cache
+          .resolve(&format!("host-{i}"), false, &lookup)
+          .await
+          .is_ok()
+      );
+    }
+    assert_eq!(cache.len(), MAX_DNS_CACHE_ENTRIES);
+  }
 
   fn target(url: &str) -> Url {
     Url::parse(url).expect("a valid test URL")

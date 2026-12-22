@@ -8,6 +8,17 @@ use serde::{Deserialize, Serialize};
 pub const MAX_ACTIONS: usize = 50;
 pub const ACTIONS_MAX_WAIT_TIME: u64 = 60;
 
+/// Zod's `.optional()` accepts a missing key but rejects `null`; serde's
+/// `Option<T>` accepts both by default. This deserializer restores the zod
+/// behavior for optional option fields.
+fn non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  T::deserialize(deserializer).map(Some)
+}
+
 /// One requested output format. Accepts both `"markdown"` and
 /// `{"type": "markdown"}` on the wire, exactly like the original zod
 /// preprocessing does.
@@ -38,19 +49,35 @@ pub enum Format {
   Json {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schema: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     prompt: Option<String>,
     /// Deprecated: lifted into the top-level `checkPromptInjection` at parse
     /// time (`liftCheckPromptInjection`); kept so old payloads still parse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     check_prompt_injection: Option<bool>,
   },
   Screenshot {
     #[serde(default)]
     full_page: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     quality: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     viewport: Option<Viewport>,
     #[serde(flatten)]
     capture: CaptureOptions,
@@ -90,11 +117,23 @@ pub enum MarkdownSource {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MarkdownOptions {
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub include_links: Option<bool>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub include_images: Option<bool>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub source_preference: Option<Vec<MarkdownSource>>,
 }
 impl MarkdownOptions {
@@ -130,11 +169,19 @@ pub enum Dedupe {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImagesOptions {
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub detailed: Option<bool>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub enrich: Vec<Enrichment>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub dedupe: Option<Dedupe>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,11 +303,23 @@ impl Clip {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CaptureOptions {
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub selector: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub clip: Option<Clip>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub format: Option<ImageEncoding>,
   pub settle_animations: bool,
 }
@@ -274,9 +333,17 @@ pub struct CaptureOptions {
 )]
 pub enum Action {
   Wait {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     milliseconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     selector: Option<String>,
   },
   Click {
@@ -287,7 +354,17 @@ pub enum Action {
   Screenshot {
     #[serde(default)]
     full_page: bool,
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     quality: Option<u8>,
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     viewport: Option<Viewport>,
   },
   Write {
@@ -299,11 +376,23 @@ pub enum Action {
   Scroll {
     #[serde(default = "default_scroll_direction")]
     direction: ScrollDirection,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     amount: Option<ScrollAmount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     max_scrolls: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     selector: Option<String>,
   },
   Scrape,
@@ -432,7 +521,11 @@ pub enum Parser {
   Pdf {
     #[serde(default = "default_pdf_mode")]
     mode: PdfMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      deserialize_with = "non_null",
+      skip_serializing_if = "Option::is_none"
+    )]
     max_pages: Option<u32>,
   },
   Image,
@@ -489,9 +582,17 @@ pub enum PdfMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Location {
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub country: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub languages: Option<Vec<String>>,
 }
 
@@ -528,49 +629,111 @@ pub enum ColorScheme {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScrapeOptions {
-  #[serde(deserialize_with = "deserialize_formats")]
+  #[serde(default = "default_formats", deserialize_with = "deserialize_formats")]
   pub formats: Vec<Format>,
   #[serde(
+    default,
     deserialize_with = "deserialize_parsers",
     skip_serializing_if = "Option::is_none"
   )]
   pub parsers: Option<Vec<Parser>>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub headers: Option<BTreeMap<String, String>>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub include_tags: Option<Vec<String>>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub exclude_tags: Option<Vec<String>>,
   pub only_main_content: bool,
   pub only_clean_content: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub timeout: Option<u64>,
+  #[serde(default = "default_wait_for")]
   pub wait_for: WaitFor,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub viewport: Option<Viewport>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub color_scheme: Option<ColorScheme>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub include_frames: Option<IncludeFrames>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub dismiss_cookies: Option<bool>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub dismiss_popups: Option<bool>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub timeout_behavior: Option<TimeoutBehavior>,
   pub mobile: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub actions: Option<Vec<Action>>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub location: Option<Location>,
   pub skip_tls_verification: bool,
   pub remove_base64_images: bool,
   pub fast_mode: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "non_null",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub use_mock: Option<String>,
   pub block_ads: bool,
   pub proxy: ProxyMode,
   pub check_prompt_injection: bool,
+}
+
+fn default_formats() -> Vec<Format> {
+  vec![Format::markdown()]
+}
+
+fn default_wait_for() -> WaitFor {
+  WaitFor::Milliseconds(0)
 }
 
 impl Default for ScrapeOptions {
@@ -670,32 +833,79 @@ impl ScrapeOptions {
     for format in &self.formats {
       match format {
         Format::Network(opt) => opt.validate()?,
-        Format::Markdown(opt) if opt.source_preference.is_some() && opt.accept().is_none() => {
-          return Err("sourcePreference must contain unique Markdown sources".into());
+        Format::Markdown(opt) => {
+          if let Some(sources) = &opt.source_preference {
+            if sources.is_empty() || opt.accept().is_none() {
+              return Err("sourcePreference entries must be unique".into());
+            }
+          }
         }
-        Format::Images(opt) if opt.detailed == Some(false) && !opt.enrich.is_empty() => {
-          return Err("enrich requires detailed image output".into());
+        Format::Images(opt) => {
+          if opt.detailed == Some(false) && !opt.enrich.is_empty() {
+            return Err(
+              "enrich requires detailed image output and cannot be combined with detailed: false"
+                .into(),
+            );
+          }
+        }
+        Format::Json {
+          prompt: Some(prompt),
+          ..
+        } if prompt.encode_utf16().count() > 10_000 => {
+          return Err("JSON prompt cannot exceed 10000 characters".into());
+        }
+        Format::Question { question } => {
+          let length = question.encode_utf16().count();
+          if length == 0 || length > 10_000 {
+            return Err("question must be between 1 and 10000 characters".into());
+          }
+        }
+        Format::Query { prompt, .. } if prompt.encode_utf16().count() > 10_000 => {
+          return Err("query prompt cannot exceed 10000 characters".into());
         }
         _ => {}
       }
     }
-    if self
-      .formats
-      .iter()
-      .filter(|f| f.kind() == "network")
-      .count()
-      > 1
-      || (self.has_format("network") && self.has_format("rawBase64"))
-    {
-      return Err("Specify one network format without rawBase64".into());
-    }
-    let screenshots = self
-      .formats
-      .iter()
-      .filter(|format| matches!(format, Format::Screenshot { .. }))
-      .count();
-    if screenshots > 1 {
+    let count = |kind: &str| self.formats.iter().filter(|f| f.kind() == kind).count();
+    if count("screenshot") > 1 {
       return Err("You may only specify one screenshot format".to_string());
+    }
+    if count("images") > 1 {
+      return Err("You may only specify one images format".to_string());
+    }
+    if count("markdown") > 1 {
+      return Err("You may only specify one markdown format".to_string());
+    }
+    if count("parse") > 1 {
+      return Err("You may only specify one parse format".to_string());
+    }
+    if count("network") > 1 {
+      return Err("You may only specify one network format".to_string());
+    }
+    if self.has_format("network") && self.has_format("rawBase64") {
+      return Err("The network format cannot be combined with rawBase64".into());
+    }
+    if let Some(parsers) = &self.parsers {
+      for parser in parsers {
+        if let Parser::Pdf {
+          max_pages: Some(max_pages),
+          ..
+        } = parser
+          && !(1..=10_000).contains(max_pages)
+        {
+          return Err("maxPages must be between 1 and 10000".into());
+        }
+      }
+    }
+    if let Some(location) = &self.location
+      && let Some(country) = &location.country
+    {
+      let upper = country.to_ascii_uppercase();
+      let special = ["us-generic", "us-whitelist"].contains(&country.to_ascii_lowercase().as_str());
+      let iso2 = upper.len() == 2 && upper.bytes().all(|byte| byte.is_ascii_alphabetic());
+      if !(special || iso2) {
+        return Err("Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.".into());
+      }
     }
     if let Some(Format::Screenshot {
       capture,
@@ -882,6 +1092,1368 @@ where
       serde_json::from_value(tagged).map_err(serde::de::Error::custom)
     })
     .collect()
+}
+
+/// One field-level validation issue, serialized into the `details` array of
+/// the API's 400 `BAD_REQUEST` envelope. Mirrors the zod issue shape the
+/// upstream `validationErrorHandler` returns (`code`, `path`, `message`, and
+/// `keys` for `unrecognized_keys`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ValidationIssue {
+  pub code: String,
+  pub path: Vec<serde_json::Value>,
+  pub message: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keys: Option<Vec<String>>,
+}
+
+impl ValidationIssue {
+  pub fn custom(path: Vec<serde_json::Value>, message: impl Into<String>) -> Self {
+    Self {
+      code: "custom".to_string(),
+      path,
+      message: message.into(),
+      keys: None,
+    }
+  }
+
+  pub fn invalid_type(
+    path: Vec<serde_json::Value>,
+    expected: &str,
+    received: Option<&serde_json::Value>,
+  ) -> Self {
+    Self {
+      code: "invalid_type".to_string(),
+      path,
+      message: format!(
+        "Invalid input: expected {expected}, received {}",
+        received_name(received)
+      ),
+      keys: None,
+    }
+  }
+
+  pub fn invalid_value(
+    path: Vec<serde_json::Value>,
+    expected: &str,
+    received: Option<&serde_json::Value>,
+  ) -> Self {
+    Self {
+      code: "invalid_value".to_string(),
+      path,
+      message: format!("Invalid option: expected {expected}, received {received:?}"),
+      keys: None,
+    }
+  }
+
+  pub fn too_small(path: Vec<serde_json::Value>, minimum: impl std::fmt::Display) -> Self {
+    Self {
+      code: "too_small".to_string(),
+      path,
+      message: format!("Too small: expected number to be >={minimum}"),
+      keys: None,
+    }
+  }
+
+  pub fn too_big(path: Vec<serde_json::Value>, maximum: impl std::fmt::Display) -> Self {
+    Self {
+      code: "too_big".to_string(),
+      path,
+      message: format!("Too big: expected number to be <={maximum}"),
+      keys: None,
+    }
+  }
+
+  pub fn unrecognized_keys(path: Vec<serde_json::Value>, keys: Vec<String>) -> Self {
+    let quoted = keys
+      .iter()
+      .map(|key| format!("\"{key}\""))
+      .collect::<Vec<_>>()
+      .join(", ");
+    Self {
+      code: "unrecognized_keys".to_string(),
+      path,
+      message: format!("Unrecognized key(s) in object: {quoted}"),
+      keys: Some(keys),
+    }
+  }
+}
+
+fn received_name(value: Option<&serde_json::Value>) -> &'static str {
+  match value {
+    None => "undefined",
+    Some(serde_json::Value::Null) => "null",
+    Some(serde_json::Value::Bool(_)) => "boolean",
+    Some(serde_json::Value::Number(_)) => "number",
+    Some(serde_json::Value::String(_)) => "string",
+    Some(serde_json::Value::Array(_)) => "array",
+    Some(serde_json::Value::Object(_)) => "object",
+  }
+}
+
+fn child_path(base: &[serde_json::Value], key: &str) -> Vec<serde_json::Value> {
+  let mut path = base.to_vec();
+  path.push(serde_json::Value::String(key.to_string()));
+  path
+}
+
+fn index_path(base: &[serde_json::Value], index: usize) -> Vec<serde_json::Value> {
+  let mut path = base.to_vec();
+  path.push(serde_json::Value::Number(index.into()));
+  path
+}
+
+fn is_json_int(value: &serde_json::Value) -> Option<i64> {
+  value
+    .as_i64()
+    .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+}
+
+fn check_keys(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  allowed: &[&str],
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let unknown: Vec<String> = obj
+    .keys()
+    .filter(|key| !allowed.contains(&key.as_str()))
+    .cloned()
+    .collect();
+  if !unknown.is_empty() {
+    issues.push(ValidationIssue::unrecognized_keys(base.to_vec(), unknown));
+  }
+}
+
+fn check_optional_bool(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if let Some(value) = obj.get(key)
+    && !value.is_boolean()
+  {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "boolean",
+      Some(value),
+    ));
+  }
+}
+
+fn check_optional_string(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if let Some(value) = obj.get(key)
+    && !value.is_string()
+  {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "string",
+      Some(value),
+    ));
+  }
+}
+
+fn check_optional_enum(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  allowed: &[&str],
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get(key) else {
+    return;
+  };
+  let Some(text) = value.as_str() else {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "string",
+      Some(value),
+    ));
+    return;
+  };
+  if !allowed.contains(&text) {
+    issues.push(ValidationIssue::invalid_value(
+      child_path(base, key),
+      &allowed
+        .iter()
+        .map(|item| format!("'{item}'"))
+        .collect::<Vec<_>>()
+        .join(" | "),
+      Some(value),
+    ));
+  }
+}
+
+fn check_int_range(
+  value: &serde_json::Value,
+  path: Vec<serde_json::Value>,
+  min: i64,
+  max: i64,
+  issues: &mut Vec<ValidationIssue>,
+) -> Option<i64> {
+  let Some(number) = is_json_int(value) else {
+    issues.push(ValidationIssue::invalid_type(path, "integer", Some(value)));
+    return None;
+  };
+  if number < min {
+    issues.push(ValidationIssue::too_small(path, min));
+    return None;
+  }
+  if number > max {
+    issues.push(ValidationIssue::too_big(path, max));
+    return None;
+  }
+  Some(number)
+}
+
+fn check_optional_int_range(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  min: i64,
+  max: i64,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if let Some(value) = obj.get(key) {
+    check_int_range(value, child_path(base, key), min, max, issues);
+  }
+}
+
+fn check_required_string(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if !matches!(obj.get(key), Some(serde_json::Value::String(_))) {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "string",
+      obj.get(key),
+    ));
+  }
+}
+
+fn check_optional_string_array(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  key: &str,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(value) = obj.get(key) else {
+    return;
+  };
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(
+      child_path(base, key),
+      "array",
+      Some(value),
+    ));
+    return;
+  };
+  for (index, item) in items.iter().enumerate() {
+    if !item.is_string() {
+      issues.push(ValidationIssue::invalid_type(
+        index_path(&child_path(base, key), index),
+        "string",
+        Some(item),
+      ));
+    }
+  }
+}
+
+fn check_headers(
+  value: &serde_json::Value,
+  path: Vec<serde_json::Value>,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(fields) = value.as_object() else {
+    issues.push(ValidationIssue::invalid_type(path, "record", Some(value)));
+    return;
+  };
+  for (key, item) in fields {
+    if !item.is_string() {
+      issues.push(ValidationIssue::invalid_type(
+        child_path(&path, key),
+        "string",
+        Some(item),
+      ));
+    }
+  }
+}
+
+fn validate_screenshot_fields(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  check_keys(
+    obj,
+    &[
+      "type",
+      "fullPage",
+      "quality",
+      "viewport",
+      "selector",
+      "clip",
+      "format",
+      "settleAnimations",
+    ],
+    base,
+    issues,
+  );
+  check_optional_bool(obj, "fullPage", base, issues);
+  check_optional_int_range(obj, "quality", 1, 100, base, issues);
+  check_optional_string(obj, "selector", base, issues);
+  check_optional_bool(obj, "settleAnimations", base, issues);
+  check_optional_enum(obj, "format", &["png", "jpeg", "webp"], base, issues);
+  if let Some(serde_json::Value::String(selector)) = obj.get("selector") {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+      issues.push(ValidationIssue::custom(
+        child_path(base, "selector"),
+        "Screenshot selector must be a non-empty string",
+      ));
+    } else if trimmed.encode_utf16().count() > 2048 {
+      issues.push(ValidationIssue::too_big(child_path(base, "selector"), 2048));
+    }
+  }
+  if let Some(viewport) = obj.get("viewport") {
+    let path = child_path(base, "viewport");
+    if let Some(fields) = viewport.as_object() {
+      check_optional_int_range(fields, "width", 1, 7680, &path, issues);
+      check_optional_int_range(fields, "height", 1, 4320, &path, issues);
+      for key in ["width", "height"] {
+        if !fields.contains_key(key) {
+          issues.push(ValidationIssue::invalid_type(
+            child_path(&path, key),
+            "integer",
+            None,
+          ));
+        }
+      }
+    } else {
+      issues.push(ValidationIssue::invalid_type(
+        path,
+        "object",
+        Some(viewport),
+      ));
+    }
+  }
+  let mut clip_valid = false;
+  if let Some(clip) = obj.get("clip") {
+    let path = child_path(base, "clip");
+    if let Some(fields) = clip.as_object() {
+      check_keys(fields, &["x", "y", "width", "height"], &path, issues);
+      let mut numbers = [0.0_f64; 4];
+      let mut all_numbers = true;
+      for (slot, key) in ["x", "y", "width", "height"].into_iter().enumerate() {
+        let value = fields.get(key);
+        match value.and_then(serde_json::Value::as_f64) {
+          Some(number) if number.is_finite() => {
+            numbers[slot] = number;
+            let (min, max) = if slot < 2 {
+              (0.0, 65_000.0)
+            } else {
+              (1.0, 65_000.0)
+            };
+            if number < min {
+              issues.push(ValidationIssue::too_small(child_path(&path, key), min));
+              all_numbers = false;
+            } else if number > max {
+              issues.push(ValidationIssue::too_big(child_path(&path, key), max));
+              all_numbers = false;
+            }
+          }
+          Some(_) => {
+            issues.push(ValidationIssue::invalid_type(
+              child_path(&path, key),
+              "number",
+              value,
+            ));
+            all_numbers = false;
+          }
+          None => {
+            issues.push(ValidationIssue::invalid_type(
+              child_path(&path, key),
+              "number",
+              value,
+            ));
+            all_numbers = false;
+          }
+        }
+      }
+      if all_numbers && numbers[2] * numbers[3] > 40_000_000.0 {
+        issues.push(ValidationIssue::custom(
+          path.clone(),
+          "Screenshot clip area cannot exceed 40000000 pixels (40 megapixels)",
+        ));
+        all_numbers = false;
+      }
+      clip_valid = all_numbers;
+    } else {
+      issues.push(ValidationIssue::invalid_type(path, "object", Some(clip)));
+    }
+  }
+  if obj.get("fullPage").and_then(serde_json::Value::as_bool) == Some(true) {
+    if obj.contains_key("selector") {
+      issues.push(ValidationIssue::custom(
+        child_path(base, "selector"),
+        "Cannot combine 'selector' with 'fullPage: true'",
+      ));
+    }
+    if obj.contains_key("clip") {
+      issues.push(ValidationIssue::custom(
+        child_path(base, "clip"),
+        "Cannot combine 'clip' with 'fullPage: true'",
+      ));
+    }
+  }
+  if obj.contains_key("selector") && obj.contains_key("clip") {
+    issues.push(ValidationIssue::custom(
+      child_path(base, "clip"),
+      "Cannot combine 'selector' with 'clip'",
+    ));
+  }
+  if clip_valid
+    && obj.get("format").and_then(serde_json::Value::as_str) == Some("webp")
+    && let Some(clip) = obj.get("clip").and_then(serde_json::Value::as_object)
+  {
+    let too_wide = clip
+      .get("width")
+      .and_then(serde_json::Value::as_f64)
+      .is_some_and(|width| width > 16_383.0);
+    let too_tall = clip
+      .get("height")
+      .and_then(serde_json::Value::as_f64)
+      .is_some_and(|height| height > 16_383.0);
+    if too_wide || too_tall {
+      issues.push(ValidationIssue::custom(
+        child_path(base, "clip"),
+        "WebP screenshots support a maximum clip width and height of 16383 pixels",
+      ));
+    }
+  }
+}
+
+fn validate_network_urls(
+  value: &serde_json::Value,
+  path: Vec<serde_json::Value>,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  let Some(urls) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+    return;
+  };
+  if urls.is_empty() {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "network format requires at least 1 URL pattern",
+    ));
+  } else if urls.len() > 10 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "network format allows at most 10 URL patterns",
+    ));
+  }
+  for (index, url) in urls.iter().enumerate() {
+    let item_path = index_path(&path, index);
+    let Some(text) = url.as_str() else {
+      issues.push(ValidationIssue::invalid_type(
+        item_path,
+        "string",
+        Some(url),
+      ));
+      continue;
+    };
+    let length = text.encode_utf16().count();
+    if length == 0 {
+      issues.push(ValidationIssue::custom(
+        item_path,
+        "Network URL patterns must not be empty",
+      ));
+      continue;
+    }
+    if length > 2048 {
+      issues.push(ValidationIssue::custom(
+        item_path,
+        "Network URL patterns must be at most 2048 characters",
+      ));
+      continue;
+    }
+    let rest = ["https://", "http://", "*://"]
+      .iter()
+      .find_map(|prefix| text.strip_prefix(prefix));
+    let valid = rest.is_some_and(|rest| {
+      !rest.is_empty()
+        && !text.chars().any(|ch| {
+          ch.is_whitespace() || (ch as u32) <= 0x1f || (0x7f..=0x9f).contains(&(ch as u32))
+        })
+    });
+    if !valid {
+      issues.push(ValidationIssue::custom(
+        item_path,
+        "Each network URL pattern must be a full URL glob starting with http://, https://, or *:// with no whitespace or control characters",
+      ));
+    }
+  }
+}
+
+fn validate_format_object(
+  kind: &str,
+  obj: &serde_json::Map<String, serde_json::Value>,
+  base: &[serde_json::Value],
+  issues: &mut Vec<ValidationIssue>,
+) {
+  match kind {
+    "markdown" => {
+      check_keys(
+        obj,
+        &["type", "includeLinks", "includeImages", "sourcePreference"],
+        base,
+        issues,
+      );
+      check_optional_bool(obj, "includeLinks", base, issues);
+      check_optional_bool(obj, "includeImages", base, issues);
+      if let Some(value) = obj.get("sourcePreference") {
+        let path = child_path(base, "sourcePreference");
+        if let Some(items) = value.as_array() {
+          if items.is_empty() {
+            issues.push(ValidationIssue::custom(
+              path.clone(),
+              "sourcePreference must contain at least one Markdown source",
+            ));
+          }
+          let mut seen: Vec<&str> = Vec::new();
+          let mut duplicate = false;
+          for (index, item) in items.iter().enumerate() {
+            match item.as_str() {
+              Some(source @ ("html-conversion" | "markdown-direct")) => {
+                if seen.contains(&source) {
+                  duplicate = true;
+                }
+                seen.push(source);
+              }
+              _ => issues.push(ValidationIssue::invalid_value(
+                index_path(&path, index),
+                "'html-conversion' | 'markdown-direct'",
+                Some(item),
+              )),
+            }
+          }
+          if duplicate {
+            issues.push(ValidationIssue::custom(
+              path,
+              "sourcePreference entries must be unique",
+            ));
+          }
+        } else {
+          issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+        }
+      }
+    }
+    "html" | "rawHtml" | "rawBase64" | "emails" | "phoneNumbers" | "summary" => {
+      check_keys(obj, &["type"], base, issues);
+    }
+    "links" => {
+      check_keys(obj, &["type", "includeText"], base, issues);
+      check_optional_bool(obj, "includeText", base, issues);
+    }
+    "images" => {
+      check_keys(obj, &["type", "detailed", "enrich", "dedupe"], base, issues);
+      check_optional_bool(obj, "detailed", base, issues);
+      check_optional_enum(obj, "dedupe", &["none", "visual"], base, issues);
+      if let Some(enrich) = obj.get("enrich") {
+        let path = child_path(base, "enrich");
+        if let Some(items) = enrich.as_array() {
+          for (index, item) in items.iter().enumerate() {
+            if !item
+              .as_str()
+              .is_some_and(|kind| ["dimensions", "classification", "file"].contains(&kind))
+            {
+              issues.push(ValidationIssue::invalid_value(
+                index_path(&path, index),
+                "'dimensions' | 'classification' | 'file'",
+                Some(item),
+              ));
+            }
+          }
+          if obj.get("detailed").and_then(serde_json::Value::as_bool) == Some(false)
+            && !items.is_empty()
+          {
+            issues.push(ValidationIssue::custom(
+              path,
+              "enrich requires detailed image output and cannot be combined with detailed: false",
+            ));
+          }
+        } else {
+          issues.push(ValidationIssue::invalid_type(path, "array", Some(enrich)));
+        }
+      }
+    }
+    "json" => {
+      check_keys(
+        obj,
+        &["type", "schema", "prompt", "checkPromptInjection"],
+        base,
+        issues,
+      );
+      check_optional_bool(obj, "checkPromptInjection", base, issues);
+      if let Some(prompt) = obj.get("prompt") {
+        match prompt.as_str() {
+          Some(text) if text.encode_utf16().count() <= 10_000 => {}
+          Some(_) => issues.push(ValidationIssue::too_big(child_path(base, "prompt"), 10_000)),
+          None => issues.push(ValidationIssue::invalid_type(
+            child_path(base, "prompt"),
+            "string",
+            Some(prompt),
+          )),
+        }
+      }
+    }
+    "screenshot" => validate_screenshot_fields(obj, base, issues),
+    "attributes" => {
+      check_keys(obj, &["type", "selectors"], base, issues);
+      let path = child_path(base, "selectors");
+      match obj.get("selectors") {
+        Some(serde_json::Value::Array(items)) => {
+          for (index, item) in items.iter().enumerate() {
+            let item_path = index_path(&path, index);
+            if let Some(fields) = item.as_object() {
+              check_keys(fields, &["selector", "attribute"], &item_path, issues);
+              check_required_string(fields, "selector", &item_path, issues);
+              check_required_string(fields, "attribute", &item_path, issues);
+            } else {
+              issues.push(ValidationIssue::invalid_type(
+                item_path,
+                "object",
+                Some(item),
+              ));
+            }
+          }
+        }
+        other => issues.push(ValidationIssue::invalid_type(path, "array", other)),
+      }
+    }
+    "parse" => {
+      check_keys(obj, &["type", "rules"], base, issues);
+      match obj.get("rules") {
+        Some(serde_json::Value::Object(_)) | Some(serde_json::Value::Array(_)) => {}
+        other => issues.push(ValidationIssue::custom(
+          child_path(base, "rules"),
+          format!(
+            "Invalid parse rules: expected an object or array, received {}",
+            received_name(other)
+          ),
+        )),
+      }
+    }
+    "question" => {
+      check_keys(obj, &["type", "question"], base, issues);
+      match obj.get("question") {
+        Some(serde_json::Value::String(question)) => {
+          let length = question.encode_utf16().count();
+          if length == 0 {
+            issues.push(ValidationIssue::custom(
+              child_path(base, "question"),
+              "Too small: expected string to have >=1 characters",
+            ));
+          } else if length > 10_000 {
+            issues.push(ValidationIssue::too_big(
+              child_path(base, "question"),
+              10_000,
+            ));
+          }
+        }
+        other => issues.push(ValidationIssue::invalid_type(
+          child_path(base, "question"),
+          "string",
+          other,
+        )),
+      }
+    }
+    "query" => {
+      check_keys(obj, &["type", "prompt", "mode"], base, issues);
+      if let Some(prompt) = obj.get("prompt") {
+        match prompt.as_str() {
+          Some(text) if text.encode_utf16().count() <= 10_000 => {}
+          Some(_) => issues.push(ValidationIssue::too_big(child_path(base, "prompt"), 10_000)),
+          None => issues.push(ValidationIssue::invalid_type(
+            child_path(base, "prompt"),
+            "string",
+            Some(prompt),
+          )),
+        }
+      } else {
+        issues.push(ValidationIssue::invalid_type(
+          child_path(base, "prompt"),
+          "string",
+          None,
+        ));
+      }
+      check_optional_enum(obj, "mode", &["freeform", "directQuote"], base, issues);
+    }
+    "network" => {
+      check_keys(obj, &["type", "urls"], base, issues);
+      match obj.get("urls") {
+        Some(urls) => validate_network_urls(urls, child_path(base, "urls"), issues),
+        None => issues.push(ValidationIssue::invalid_type(
+          child_path(base, "urls"),
+          "array",
+          None,
+        )),
+      }
+    }
+    other => {
+      issues.push(ValidationIssue::invalid_value(
+        child_path(base, "type"),
+        "'markdown' | 'html' | 'rawHtml' | 'rawBase64' | 'links' | 'images' | 'emails' | 'phoneNumbers' | 'summary' | 'json' | 'screenshot' | 'attributes' | 'parse' | 'question' | 'query' | 'network'",
+        Some(&serde_json::Value::String(other.to_string())),
+      ));
+    }
+  }
+}
+
+fn validate_formats(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let path = vec![serde_json::Value::String("formats".to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+    return;
+  };
+  let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+  let mut has_raw_base64 = false;
+  for (index, entry) in items.iter().enumerate() {
+    let item_path = index_path(&path, index);
+    match entry {
+      serde_json::Value::String(kind) => {
+        *counts.entry(kind.clone()).or_default() += 1;
+        if kind == "rawBase64" {
+          has_raw_base64 = true;
+        }
+        if ![
+          "markdown",
+          "html",
+          "rawHtml",
+          "rawBase64",
+          "links",
+          "images",
+          "emails",
+          "phoneNumbers",
+          "summary",
+          "json",
+          "screenshot",
+          "attributes",
+          "parse",
+          "question",
+          "query",
+          "network",
+        ]
+        .contains(&kind.as_str())
+        {
+          issues.push(ValidationIssue::invalid_value(
+            item_path,
+            "a known format type",
+            Some(entry),
+          ));
+        }
+      }
+      serde_json::Value::Object(obj) => {
+        let Some(kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+          issues.push(ValidationIssue::invalid_type(
+            child_path(&item_path, "type"),
+            "string",
+            obj.get("type"),
+          ));
+          continue;
+        };
+        *counts.entry(kind.to_string()).or_default() += 1;
+        if kind == "rawBase64" {
+          has_raw_base64 = true;
+        }
+        validate_format_object(kind, obj, &item_path, issues);
+      }
+      other => issues.push(ValidationIssue::invalid_type(
+        item_path,
+        "object",
+        Some(other),
+      )),
+    }
+  }
+  let count = |kind: &str| counts.get(kind).copied().unwrap_or(0);
+  if count("screenshot") > 1 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "You may only specify one screenshot format",
+    ));
+  }
+  if count("images") > 1 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "You may only specify one images format",
+    ));
+  }
+  if count("markdown") > 1 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "You may only specify one markdown format",
+    ));
+  }
+  if count("parse") > 1 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "You may only specify one parse format",
+    ));
+  }
+  if count("network") > 1 {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      "You may only specify one network format",
+    ));
+  }
+  if count("network") > 0 && has_raw_base64 {
+    issues.push(ValidationIssue::custom(
+      path,
+      "The network format cannot be combined with rawBase64",
+    ));
+  }
+}
+
+fn validate_actions(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let path = vec![serde_json::Value::String("actions".to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+    return;
+  };
+  if items.len() > MAX_ACTIONS {
+    issues.push(ValidationIssue::custom(
+      path.clone(),
+      format!("Number of actions cannot exceed {MAX_ACTIONS}"),
+    ));
+  }
+  for (index, item) in items.iter().enumerate() {
+    let base = index_path(&path, index);
+    let Some(obj) = item.as_object() else {
+      issues.push(ValidationIssue::invalid_type(base, "object", Some(item)));
+      continue;
+    };
+    let Some(kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+      issues.push(ValidationIssue::invalid_type(
+        child_path(&base, "type"),
+        "string",
+        obj.get("type"),
+      ));
+      continue;
+    };
+    match kind {
+      "wait" => {
+        check_optional_int_range(obj, "milliseconds", 1, i64::MAX, &base, issues);
+        check_optional_string(obj, "selector", &base, issues);
+        let has_millis = obj.contains_key("milliseconds");
+        let has_selector = obj.contains_key("selector");
+        if has_millis == has_selector {
+          issues.push(ValidationIssue::custom(
+            base,
+            "Either 'milliseconds' or 'selector' must be provided, but not both.",
+          ));
+        }
+      }
+      "click" => {
+        check_required_string(obj, "selector", &base, issues);
+        check_optional_bool(obj, "all", &base, issues);
+      }
+      "screenshot" => validate_screenshot_fields(obj, &base, issues),
+      "write" => {
+        check_required_string(obj, "text", &base, issues);
+      }
+      "press" => {
+        check_required_string(obj, "key", &base, issues);
+      }
+      "scroll" => {
+        check_optional_enum(
+          obj,
+          "direction",
+          &["up", "down", "left", "right"],
+          &base,
+          issues,
+        );
+        check_optional_string(obj, "selector", &base, issues);
+        check_optional_int_range(obj, "maxScrolls", 1, 50, &base, issues);
+        if let Some(amount) = obj.get("amount") {
+          let amount_path = child_path(&base, "amount");
+          match amount {
+            serde_json::Value::String(text) if ["viewport", "max"].contains(&text.as_str()) => {}
+            serde_json::Value::Number(_) => {
+              check_int_range(amount, amount_path, 1, 100_000, issues);
+            }
+            other => issues.push(ValidationIssue::invalid_value(
+              amount_path,
+              "1 to 100000, 'viewport' or 'max'",
+              Some(other),
+            )),
+          }
+        }
+      }
+      "scrape" => {}
+      "executeJavascript" => {
+        check_required_string(obj, "script", &base, issues);
+      }
+      "pdf" => {
+        check_optional_bool(obj, "landscape", &base, issues);
+        if let Some(scale) = obj.get("scale")
+          && !scale.as_f64().is_some_and(f64::is_finite)
+        {
+          issues.push(ValidationIssue::invalid_type(
+            child_path(&base, "scale"),
+            "number",
+            Some(scale),
+          ));
+        }
+        check_optional_enum(
+          obj,
+          "format",
+          &[
+            "A0", "A1", "A2", "A3", "A4", "A5", "A6", "Letter", "Legal", "Tabloid", "Ledger",
+          ],
+          &base,
+          issues,
+        );
+      }
+      other => issues.push(ValidationIssue::invalid_value(
+        child_path(&base, "type"),
+        "a known action type",
+        Some(&serde_json::Value::String(other.to_string())),
+      )),
+    }
+  }
+}
+
+fn validate_parsers(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let path = vec![serde_json::Value::String("parsers".to_string())];
+  let Some(items) = value.as_array() else {
+    issues.push(ValidationIssue::invalid_type(path, "array", Some(value)));
+    return;
+  };
+  for (index, item) in items.iter().enumerate() {
+    let base = index_path(&path, index);
+    match item {
+      serde_json::Value::String(kind) if kind.as_str() == "pdf" => {}
+      serde_json::Value::Object(obj) => {
+        check_keys(obj, &["type", "mode", "maxPages"], &base, issues);
+        match obj.get("type").and_then(serde_json::Value::as_str) {
+          Some("pdf") => {}
+          other => issues.push(ValidationIssue::invalid_value(
+            child_path(&base, "type"),
+            "'pdf'",
+            other
+              .map(|text| serde_json::Value::String(text.to_string()))
+              .as_ref(),
+          )),
+        }
+        check_optional_enum(obj, "mode", &["fast", "auto"], &base, issues);
+        check_optional_int_range(obj, "maxPages", 1, 10_000, &base, issues);
+      }
+      other => issues.push(ValidationIssue::invalid_value(
+        base,
+        "'pdf' | { type: 'pdf', ... }",
+        Some(other),
+      )),
+    }
+  }
+}
+
+fn validate_location(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let path = vec![serde_json::Value::String("location".to_string())];
+  let Some(obj) = value.as_object() else {
+    issues.push(ValidationIssue::invalid_type(path, "object", Some(value)));
+    return;
+  };
+  if let Some(country) = obj.get("country") {
+    let country_path = child_path(&path, "country");
+    match country.as_str() {
+      Some(text) => {
+        let upper = text.to_ascii_uppercase();
+        let special = ["us-generic", "us-whitelist"].contains(&text.to_ascii_lowercase().as_str());
+        let iso2 = upper.len() == 2 && upper.bytes().all(|byte| byte.is_ascii_alphabetic());
+        if !(special || iso2) {
+          issues.push(ValidationIssue::custom(
+            country_path,
+            "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.",
+          ));
+        }
+      }
+      None => issues.push(ValidationIssue::invalid_type(
+        country_path,
+        "string",
+        Some(country),
+      )),
+    }
+  }
+  check_optional_string_array(obj, "languages", &path, issues);
+}
+
+fn validate_wait_for(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>) {
+  let path = vec![serde_json::Value::String("waitFor".to_string())];
+  match value {
+    serde_json::Value::Number(_) => {
+      check_int_range(value, path, 0, 60_000, issues);
+    }
+    serde_json::Value::String(text) => {
+      let trimmed = text.trim();
+      if trimmed.is_empty() {
+        issues.push(ValidationIssue::custom(
+          path,
+          "waitFor selector must not be empty",
+        ));
+      } else if trimmed.encode_utf16().count() > 2048 {
+        issues.push(ValidationIssue::custom(
+          path,
+          "waitFor selector must be at most 2048 characters",
+        ));
+      } else if trimmed.starts_with(|ch: char| ch.is_ascii_digit()) {
+        issues.push(ValidationIssue::custom(
+          path,
+          "waitFor selector must be a valid CSS selector, not a numeric string",
+        ));
+      }
+    }
+    other => issues.push(ValidationIssue::invalid_type(
+      path,
+      "number or string",
+      Some(other),
+    )),
+  }
+}
+
+/// Validates every field of `scrapeOptionFields` in schema order, returning
+/// all issues instead of stopping at the first one. `extra_keys` are request
+/// keys flattened next to the options (e.g. `url`, `urls`).
+pub fn validate_scrape_wire_with_extra(
+  value: &serde_json::Value,
+  extra_keys: &[&str],
+) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let mut issues = validate_options_fields(obj, extra_keys);
+  if issues.is_empty() {
+    scrape_options_refinements(obj, &mut issues);
+  }
+  issues
+}
+
+fn validate_options_fields(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  extra_keys: &[&str],
+) -> Vec<ValidationIssue> {
+  let mut issues = Vec::new();
+  let empty: Vec<serde_json::Value> = Vec::new();
+  if let Some(formats) = obj.get("formats") {
+    validate_formats(formats, &mut issues);
+  }
+  if let Some(headers) = obj.get("headers") {
+    check_headers(
+      headers,
+      vec![serde_json::Value::String("headers".to_string())],
+      &mut issues,
+    );
+  }
+  check_optional_string_array(obj, "includeTags", &empty, &mut issues);
+  check_optional_string_array(obj, "excludeTags", &empty, &mut issues);
+  check_optional_bool(obj, "onlyMainContent", &empty, &mut issues);
+  check_optional_bool(obj, "onlyCleanContent", &empty, &mut issues);
+  if let Some(timeout) = obj.get("timeout") {
+    check_int_range(
+      timeout,
+      vec![serde_json::Value::String("timeout".to_string())],
+      1000,
+      i64::MAX,
+      &mut issues,
+    );
+  }
+  check_optional_enum(
+    obj,
+    "timeoutBehavior",
+    &["fail", "return-partial"],
+    &empty,
+    &mut issues,
+  );
+  if let Some(wait_for) = obj.get("waitFor") {
+    validate_wait_for(wait_for, &mut issues);
+  }
+  check_optional_bool(obj, "mobile", &empty, &mut issues);
+  if let Some(viewport) = obj.get("viewport") {
+    let path = vec![serde_json::Value::String("viewport".to_string())];
+    if let Some(fields) = viewport.as_object() {
+      check_keys(fields, &["width", "height"], &path, &mut issues);
+      for (key, max) in [("width", 7680), ("height", 4320)] {
+        match fields.get(key) {
+          Some(value) => {
+            check_int_range(value, child_path(&path, key), 240, max, &mut issues);
+          }
+          None => issues.push(ValidationIssue::invalid_type(
+            child_path(&path, key),
+            "integer",
+            None,
+          )),
+        }
+      }
+    } else {
+      issues.push(ValidationIssue::invalid_type(
+        path,
+        "object",
+        Some(viewport),
+      ));
+    }
+  }
+  check_optional_enum(obj, "colorScheme", &["light", "dark"], &empty, &mut issues);
+  check_optional_bool(obj, "dismissCookies", &empty, &mut issues);
+  check_optional_bool(obj, "dismissPopups", &empty, &mut issues);
+  if let Some(include_frames) = obj.get("includeFrames") {
+    let valid = include_frames.is_boolean() || include_frames.as_str() == Some("auto");
+    if !valid {
+      issues.push(ValidationIssue::invalid_value(
+        vec![serde_json::Value::String("includeFrames".to_string())],
+        "'auto' | boolean",
+        Some(include_frames),
+      ));
+    }
+  }
+  if let Some(parsers) = obj.get("parsers") {
+    validate_parsers(parsers, &mut issues);
+  }
+  if let Some(actions) = obj.get("actions") {
+    validate_actions(actions, &mut issues);
+  }
+  if let Some(location) = obj.get("location") {
+    validate_location(location, &mut issues);
+  }
+  check_optional_bool(obj, "skipTlsVerification", &empty, &mut issues);
+  check_optional_bool(obj, "removeBase64Images", &empty, &mut issues);
+  check_optional_bool(obj, "fastMode", &empty, &mut issues);
+  check_optional_string(obj, "useMock", &empty, &mut issues);
+  check_optional_bool(obj, "blockAds", &empty, &mut issues);
+  check_optional_enum(obj, "proxy", &["basic", "auto"], &empty, &mut issues);
+  check_optional_bool(obj, "checkPromptInjection", &empty, &mut issues);
+
+  let allowed: Vec<&str> = ScrapeOptions::KEYS
+    .iter()
+    .copied()
+    .chain(extra_keys.iter().copied())
+    .collect();
+  check_keys(obj, &allowed, &[], &mut issues);
+  issues
+}
+
+/// Validates a flat v2 scrape request body: the scrape options plus `url`,
+/// `origin`, `integration` and `zeroDataRetention`.
+pub fn validate_scrape_request_wire(value: &serde_json::Value) -> Vec<ValidationIssue> {
+  let Some(obj) = value.as_object() else {
+    return vec![ValidationIssue::invalid_type(vec![], "object", Some(value))];
+  };
+  let mut issues =
+    validate_options_fields(obj, &["url", "origin", "integration", "zeroDataRetention"]);
+  let mut request_issues = Vec::new();
+  match obj.get("url") {
+    Some(serde_json::Value::String(url)) => {
+      let path = vec![serde_json::Value::String("url".to_string())];
+      let has_protocol = url.contains("://")
+        || url.split_once(':').is_some_and(|(scheme, _)| {
+          !scheme.is_empty()
+            && scheme
+              .chars()
+              .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        });
+      let http_prefix = url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+      let https_prefix = url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+      if has_protocol && !http_prefix && !https_prefix {
+        request_issues.push(ValidationIssue::custom(
+          path,
+          "URL uses unsupported protocol",
+        ));
+      } else {
+        let normalized = if has_protocol {
+          url.clone()
+        } else {
+          format!("http://{url}")
+        };
+        if url::Url::parse(&normalized).is_err() {
+          request_issues.push(ValidationIssue::custom(path, "Invalid URL"));
+        }
+      }
+    }
+    other => request_issues.push(ValidationIssue::invalid_type(
+      vec![serde_json::Value::String("url".to_string())],
+      "string",
+      other,
+    )),
+  }
+  check_optional_string(obj, "origin", &[], &mut request_issues);
+  if let Some(integration) = obj.get("integration") {
+    match integration.as_str() {
+      Some(text) if text.starts_with('_') || INTEGRATIONS.contains(&text) => {}
+      Some(_) => request_issues.push(ValidationIssue::invalid_value(
+        vec![serde_json::Value::String("integration".to_string())],
+        "a known integration or one prefixed with '_'",
+        Some(integration),
+      )),
+      None => request_issues.push(ValidationIssue::invalid_type(
+        vec![serde_json::Value::String("integration".to_string())],
+        "string",
+        Some(integration),
+      )),
+    }
+  }
+  check_optional_bool(obj, "zeroDataRetention", &[], &mut request_issues);
+  issues.extend(request_issues);
+  if issues.is_empty() {
+    // baseScrapeOptions' refinement, then scrapeRequestSchema's.
+    scrape_options_refinements(obj, &mut issues);
+    if issues.is_empty() {
+      if obj
+        .get("zeroDataRetention")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && has_image_file_enrichment(obj.get("formats"))
+      {
+        issues.push(ValidationIssue::custom(
+          vec![serde_json::Value::String("formats".to_string())],
+          "Image file hosting (enrich: 'file') cannot be used with zeroDataRetention",
+        ));
+      }
+      if let Some(issue) = wait_for_refine_issue(obj) {
+        issues.push(issue);
+      }
+    }
+  }
+  issues
+}
+
+const INTEGRATIONS: &[&str] = &[
+  "dify",
+  "zapier",
+  "pipedream",
+  "raycast",
+  "langchain",
+  "crewai",
+  "llamaindex",
+  "n8n",
+  "camelai",
+  "make",
+  "flowise",
+  "metagpt",
+  "relevanceai",
+  "viasocket",
+  "cli",
+  "hermes",
+  "gstack",
+  "prometheus",
+  "lovable",
+];
+
+fn has_image_file_enrichment(formats: Option<&serde_json::Value>) -> bool {
+  formats
+    .and_then(serde_json::Value::as_array)
+    .is_some_and(|items| {
+      items.iter().any(|item| {
+        let Some(obj) = item.as_object() else {
+          return false;
+        };
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("images") {
+          return false;
+        }
+        obj
+          .get("enrich")
+          .and_then(serde_json::Value::as_array)
+          .is_some_and(|enrich| enrich.iter().any(|value| value.as_str() == Some("file")))
+      })
+    })
+}
+
+fn wait_for_refine_issue(
+  obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ValidationIssue> {
+  let wait_for = obj.get("waitFor")?.as_i64()?;
+  let timeout = obj.get("timeout")?.as_i64()?;
+  if wait_for > 0 && timeout > 0 && wait_for > timeout / 2 {
+    Some(ValidationIssue::custom(
+      vec![serde_json::Value::String("waitFor".to_string())],
+      "waitFor must not exceed half of timeout",
+    ))
+  } else {
+    None
+  }
+}
+
+fn scrape_options_refinements(
+  obj: &serde_json::Map<String, serde_json::Value>,
+  issues: &mut Vec<ValidationIssue>,
+) {
+  if obj
+    .get("checkPromptInjection")
+    .and_then(serde_json::Value::as_bool)
+    == Some(true)
+    && let Some(formats) = obj.get("formats").and_then(serde_json::Value::as_array)
+    && !formats.is_empty()
+    && formats.iter().all(|format| {
+      format.as_str() == Some("rawBase64")
+        || format.get("type").and_then(serde_json::Value::as_str) == Some("rawBase64")
+    })
+  {
+    issues.push(ValidationIssue::custom(
+      vec![serde_json::Value::String("checkPromptInjection".to_string())],
+      "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
+    ));
+  }
+  if let Some(issue) = wait_for_refine_issue(obj) {
+    issues.push(issue);
+  }
+  // actionsSchema's total wait-time refinement, only when actions exist.
+  if let Some(actions) = obj.get("actions").and_then(serde_json::Value::as_array) {
+    let action_wait: i64 = actions
+      .iter()
+      .filter_map(|action| {
+        if action.get("type").and_then(serde_json::Value::as_str) != Some("wait") {
+          return None;
+        }
+        if let Some(millis) = action
+          .get("milliseconds")
+          .and_then(serde_json::Value::as_i64)
+        {
+          Some(millis)
+        } else if action
+          .get("selector")
+          .is_some_and(serde_json::Value::is_string)
+        {
+          Some(1000)
+        } else {
+          None
+        }
+      })
+      .sum();
+    let wait_for_ms = match obj.get("waitFor") {
+      Some(serde_json::Value::String(_)) => 10_000,
+      Some(value) => value.as_i64().unwrap_or(0),
+      None => 0,
+    };
+    if action_wait + wait_for_ms > ACTIONS_MAX_WAIT_TIME as i64 * 1000 {
+      issues.push(ValidationIssue::custom(
+        vec![serde_json::Value::String("actions".to_string())],
+        format!(
+          "Total wait time (waitFor + wait actions) cannot exceed {ACTIONS_MAX_WAIT_TIME} seconds"
+        ),
+      ));
+    }
+  }
 }
 
 #[cfg(test)]
@@ -1096,5 +2668,459 @@ mod tests {
     assert!(!options.needs_markdown());
     options.check_prompt_injection = true;
     assert!(options.needs_markdown());
+  }
+}
+
+#[cfg(test)]
+mod wire_validation_tests {
+  use super::*;
+  use serde_json::{Value, json};
+
+  fn wrong_value(key: &str) -> Value {
+    match key {
+      "formats" => json!("markdown"),
+      "headers" => json!(["not", "a", "record"]),
+      "includeTags" | "excludeTags" => json!("main"),
+      "onlyMainContent"
+      | "onlyCleanContent"
+      | "mobile"
+      | "dismissCookies"
+      | "dismissPopups"
+      | "skipTlsVerification"
+      | "removeBase64Images"
+      | "fastMode"
+      | "blockAds"
+      | "checkPromptInjection" => json!("yes"),
+      "timeout" => json!("1000"),
+      "waitFor" => json!([]),
+      "viewport" => json!("640x480"),
+      "colorScheme" => json!("blue"),
+      "includeFrames" => json!(5),
+      "timeoutBehavior" => json!("ignore"),
+      "parsers" => json!("pdf"),
+      "actions" => json!({}),
+      "location" => json!("US"),
+      "useMock" => json!(5),
+      "proxy" => json!("stealth"),
+      _ => json!([]),
+    }
+  }
+
+  fn assert_invalid(body: Value, expected_path: &[Value]) {
+    let issues = validate_scrape_wire_with_extra(&body, &[]);
+    assert!(
+      issues
+        .iter()
+        .any(|issue| issue.path.as_slice() == expected_path),
+      "expected issue at {expected_path:?} for {body}, got {issues:?}"
+    );
+  }
+
+  fn assert_valid(body: Value) {
+    let issues = validate_scrape_wire_with_extra(&body, &[]);
+    assert!(issues.is_empty(), "expected valid {body}, got {issues:?}");
+  }
+
+  fn object_with(key: &str, value: Value) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(key.to_string(), value);
+    Value::Object(object)
+  }
+
+  #[test]
+  fn every_public_option_rejects_null_and_wrong_type_with_its_path() {
+    for key in ScrapeOptions::KEYS {
+      let null_issues = validate_scrape_wire_with_extra(&object_with(key, Value::Null), &[]);
+      assert!(
+        null_issues
+          .iter()
+          .any(|issue| issue.path.first() == Some(&json!(key))),
+        "null {key} should be rejected, got {null_issues:?}"
+      );
+      let wrong_issues = validate_scrape_wire_with_extra(&object_with(key, wrong_value(key)), &[]);
+      assert!(
+        wrong_issues
+          .iter()
+          .any(|issue| issue.path.first() == Some(&json!(key))),
+        "wrong type {key} should be rejected, got {wrong_issues:?}"
+      );
+    }
+    // Missing options are accepted with the pinned defaults.
+    assert_valid(json!({}));
+    let parsed: ScrapeOptions = serde_json::from_value(json!({})).expect("defaults parse");
+    assert_eq!(parsed, ScrapeOptions::default());
+    // Direct serde parsing matches zod: null optionals are refused.
+    for key in ScrapeOptions::KEYS {
+      assert!(
+        serde_json::from_value::<ScrapeOptions>(object_with(key, Value::Null)).is_err(),
+        "serde should reject null {key}"
+      );
+      assert!(
+        serde_json::from_value::<ScrapeOptions>(object_with(key, wrong_value(key))).is_err(),
+        "serde should reject wrong type {key}"
+      );
+    }
+  }
+
+  #[test]
+  fn unknown_keys_are_reported_at_every_strict_level() {
+    let top = validate_scrape_wire_with_extra(&json!({ "unknownField": true }), &[]);
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].code, "unrecognized_keys");
+    assert_eq!(top[0].path, Vec::<Value>::new());
+    assert_eq!(top[0].keys, Some(vec!["unknownField".to_string()]));
+
+    for (body, path) in [
+      (
+        json!({"viewport": {"width": 640, "height": 480, "bogus": 1}}),
+        json!(["viewport"]),
+      ),
+      (
+        json!({"formats": [{"type": "markdown", "bogus": 1}]}),
+        json!(["formats", 0]),
+      ),
+      (
+        json!({"formats": [{"type": "images", "bogus": 1}]}),
+        json!(["formats", 0]),
+      ),
+      (
+        json!({"formats": [{"type": "network", "urls": ["https://a.test/*"], "bogus": 1}]}),
+        json!(["formats", 0]),
+      ),
+      (
+        json!({"formats": [{"type": "screenshot", "bogus": 1}]}),
+        json!(["formats", 0]),
+      ),
+      (
+        json!({"formats": [{"type": "screenshot", "clip": {"x": 0, "y": 0, "width": 1, "height": 1, "bogus": 1}}]}),
+        json!(["formats", 0, "clip"]),
+      ),
+      (
+        json!({"formats": [{"type": "attributes", "selectors": [{"selector": "a", "attribute": "href", "bogus": 1}]}]}),
+        json!(["formats", 0, "selectors", 0]),
+      ),
+      (
+        json!({"parsers": [{"type": "pdf", "bogus": 1}]}),
+        json!(["parsers", 0]),
+      ),
+    ] {
+      let issues = validate_scrape_wire_with_extra(&body, &[]);
+      assert!(
+        issues.iter().any(|issue| issue.code == "unrecognized_keys"
+          && issue.path == path.as_array().cloned().unwrap_or_default()),
+        "expected unrecognized_keys at {path} for {body}, got {issues:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn boundary_values_match_the_pinned_schema() {
+    // timeout: integer >= 1000.
+    assert_valid(json!({"timeout": 1000}));
+    assert_valid(json!({"timeout": 3_600_000}));
+    assert_invalid(json!({"timeout": 999}), &[json!("timeout")]);
+    assert_invalid(json!({"timeout": 1000.5}), &[json!("timeout")]);
+    assert_invalid(json!({"timeout": -1}), &[json!("timeout")]);
+
+    // waitFor: integer 0..=60000 or trimmed selector 1..=2048 not numeric.
+    assert_valid(json!({"waitFor": 0}));
+    assert_valid(json!({"waitFor": 60000}));
+    assert_invalid(json!({"waitFor": 60001}), &[json!("waitFor")]);
+    assert_invalid(json!({"waitFor": -1}), &[json!("waitFor")]);
+    assert_valid(json!({"waitFor": "  #article  "}));
+    assert_invalid(json!({"waitFor": "   "}), &[json!("waitFor")]);
+    assert_invalid(json!({"waitFor": "123"}), &[json!("waitFor")]);
+    assert_invalid(
+      json!({"waitFor": format!("#{}", "a".repeat(2048))}),
+      &[json!("waitFor")],
+    );
+
+    // viewport: width 240..=7680, height 240..=4320.
+    assert_valid(json!({"viewport": {"width": 240, "height": 240}}));
+    assert_valid(json!({"viewport": {"width": 7680, "height": 4320}}));
+    assert_invalid(
+      json!({"viewport": {"width": 239, "height": 240}}),
+      &[json!("viewport"), json!("width")],
+    );
+    assert_invalid(
+      json!({"viewport": {"width": 7681, "height": 240}}),
+      &[json!("viewport"), json!("width")],
+    );
+    assert_invalid(
+      json!({"viewport": {"width": 240, "height": 4321}}),
+      &[json!("viewport"), json!("height")],
+    );
+    assert_invalid(
+      json!({"viewport": {"width": 240}}),
+      &[json!("viewport"), json!("height")],
+    );
+
+    // screenshot format nested boundaries and combinations.
+    assert_valid(
+      json!({"formats": [{"type": "screenshot", "quality": 1, "viewport": {"width": 1, "height": 4320}}]}),
+    );
+    assert_valid(
+      json!({"formats": [{"type": "screenshot", "quality": 100, "clip": {"x": 0, "y": 0, "width": 8000, "height": 5000}}]}),
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "quality": 0}]}),
+      &[json!("formats"), json!(0), json!("quality")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "quality": 101}]}),
+      &[json!("formats"), json!(0), json!("quality")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "clip": {"x": 0, "y": 0, "width": 8000, "height": 5001}}]}),
+      &[json!("formats"), json!(0), json!("clip")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "format": "webp", "clip": {"x": 0, "y": 0, "width": 16384, "height": 1}}]}),
+      &[json!("formats"), json!(0), json!("clip")],
+    );
+    assert_valid(
+      json!({"formats": [{"type": "screenshot", "format": "webp", "clip": {"x": 0, "y": 0, "width": 16383, "height": 1}}]}),
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "fullPage": true, "selector": "#x"}]}),
+      &[json!("formats"), json!(0), json!("selector")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "selector": "#x", "clip": {"x": 0, "y": 0, "width": 1, "height": 1}}]}),
+      &[json!("formats"), json!(0), json!("clip")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "screenshot", "selector": " "}]}),
+      &[json!("formats"), json!(0), json!("selector")],
+    );
+
+    // markdown sourcePreference uniqueness/minimum.
+    assert_valid(
+      json!({"formats": [{"type": "markdown", "sourcePreference": ["html-conversion", "markdown-direct"]}]}),
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "markdown", "sourcePreference": []}]}),
+      &[json!("formats"), json!(0), json!("sourcePreference")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "markdown", "sourcePreference": ["html-conversion", "html-conversion"]}]}),
+      &[json!("formats"), json!(0), json!("sourcePreference")],
+    );
+
+    // images enrichment / detailed.
+    assert_valid(
+      json!({"formats": [{"type": "images", "detailed": true, "enrich": ["dimensions", "classification", "file"], "dedupe": "visual"}]}),
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "images", "detailed": false, "enrich": ["dimensions"]}]}),
+      &[json!("formats"), json!(0), json!("enrich")],
+    );
+
+    // network URLs count, length and glob shape.
+    assert_valid(json!({"formats": [{"type": "network", "urls": ["https://a.test/*"]}]}));
+    let ten: Vec<Value> = (0..10)
+      .map(|i| json!(format!("https://a.test/{i}")))
+      .collect();
+    assert_valid(json!({"formats": [{"type": "network", "urls": ten}]}));
+    assert_invalid(
+      json!({"formats": [{"type": "network", "urls": []}]}),
+      &[json!("formats"), json!(0), json!("urls")],
+    );
+    let eleven: Vec<Value> = (0..11)
+      .map(|i| json!(format!("https://a.test/{i}")))
+      .collect();
+    assert_invalid(
+      json!({"formats": [{"type": "network", "urls": eleven}]}),
+      &[json!("formats"), json!(0), json!("urls")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "network", "urls": ["ftp://a.test/*"]}]}),
+      &[json!("formats"), json!(0), json!("urls"), json!(0)],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "network", "urls": [format!("https://a.test/{}", "x".repeat(2048))]}]}),
+      &[json!("formats"), json!(0), json!("urls"), json!(0)],
+    );
+
+    // json / question / query string limits.
+    assert_valid(json!({"formats": [{"type": "json", "prompt": "x".repeat(10000)}]}));
+    assert_invalid(
+      json!({"formats": [{"type": "json", "prompt": "x".repeat(10001)}]}),
+      &[json!("formats"), json!(0), json!("prompt")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "question", "question": ""}]}),
+      &[json!("formats"), json!(0), json!("question")],
+    );
+    assert_valid(json!({"formats": [{"type": "question", "question": "What?"}]}));
+    assert_valid(json!({"formats": [{"type": "query", "prompt": "find", "mode": "directQuote"}]}));
+    assert_invalid(
+      json!({"formats": [{"type": "query", "prompt": "find", "mode": "other"}]}),
+      &[json!("formats"), json!(0), json!("mode")],
+    );
+
+    // formats uniqueness and network/rawBase64 combination.
+    assert_invalid(
+      json!({"formats": ["markdown", "markdown"]}),
+      &[json!("formats")],
+    );
+    assert_invalid(
+      json!({"formats": ["images", "images"]}),
+      &[json!("formats")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "parse", "rules": {}}, {"type": "parse", "rules": {}}]}),
+      &[json!("formats")],
+    );
+    assert_invalid(
+      json!({"formats": [{"type": "network", "urls": ["https://a.test/*"]}, "rawBase64"]}),
+      &[json!("formats")],
+    );
+
+    // parsers.
+    assert_valid(json!({"parsers": ["pdf"]}));
+    assert_valid(json!({"parsers": [{"type": "pdf", "mode": "auto", "maxPages": 10000}]}));
+    assert_invalid(
+      json!({"parsers": [{"type": "pdf", "maxPages": 0}]}),
+      &[json!("parsers"), json!(0), json!("maxPages")],
+    );
+    assert_invalid(
+      json!({"parsers": [{"type": "pdf", "maxPages": 10001}]}),
+      &[json!("parsers"), json!(0), json!("maxPages")],
+    );
+    assert_invalid(
+      json!({"parsers": [{"type": "pdf", "mode": "ocr"}]}),
+      &[json!("parsers"), json!(0), json!("mode")],
+    );
+    assert_invalid(json!({"parsers": ["image"]}), &[json!("parsers"), json!(0)]);
+
+    // actions count, wait exclusivity, total wait and bounds.
+    let fifty: Vec<Value> = (0..50).map(|_| json!({"type": "scrape"})).collect();
+    assert_valid(json!({"actions": fifty}));
+    let fifty_one: Vec<Value> = (0..51).map(|_| json!({"type": "scrape"})).collect();
+    assert_invalid(json!({"actions": fifty_one}), &[json!("actions")]);
+    assert_invalid(
+      json!({"actions": [{"type": "wait", "milliseconds": 10, "selector": "#x"}]}),
+      &[json!("actions"), json!(0)],
+    );
+    assert_invalid(
+      json!({"actions": [{"type": "wait"}]}),
+      &[json!("actions"), json!(0)],
+    );
+    assert_valid(json!({"actions": [{"type": "wait", "milliseconds": 60000}]}));
+    assert_invalid(
+      json!({"actions": [{"type": "wait", "milliseconds": 60001}]}),
+      &[json!("actions")],
+    );
+    assert_invalid(
+      json!({"actions": [{"type": "wait", "milliseconds": 50000}, {"type": "wait", "milliseconds": 10001}]}),
+      &[json!("actions")],
+    );
+    assert_invalid(
+      json!({"actions": [{"type": "scroll", "amount": 0}]}),
+      &[json!("actions"), json!(0), json!("amount")],
+    );
+    assert_invalid(
+      json!({"actions": [{"type": "scroll", "amount": 100001}]}),
+      &[json!("actions"), json!(0), json!("amount")],
+    );
+    assert_valid(json!({"actions": [{"type": "scroll", "amount": "viewport", "maxScrolls": 50}]}));
+    assert_invalid(
+      json!({"actions": [{"type": "scroll", "maxScrolls": 51}]}),
+      &[json!("actions"), json!(0), json!("maxScrolls")],
+    );
+    assert_invalid(
+      json!({"actions": [{"type": "pdf", "format": "A9"}]}),
+      &[json!("actions"), json!(0), json!("format")],
+    );
+
+    // location / enums / strings.
+    assert_valid(json!({"location": {"country": "us", "languages": ["en"]}}));
+    assert_valid(json!({"location": {"country": "us-generic"}}));
+    assert_invalid(
+      json!({"location": {"country": "USA"}}),
+      &[json!("location"), json!("country")],
+    );
+    assert_valid(json!({"includeFrames": "auto"}));
+    assert_valid(json!({"includeFrames": false}));
+    assert_invalid(json!({"includeFrames": "yes"}), &[json!("includeFrames")]);
+    assert_valid(
+      json!({"colorScheme": "dark", "timeoutBehavior": "return-partial", "proxy": "basic"}),
+    );
+    assert_invalid(json!({"colorScheme": "darkish"}), &[json!("colorScheme")]);
+    assert_invalid(
+      json!({"timeoutBehavior": "fail-fast"}),
+      &[json!("timeoutBehavior")],
+    );
+    assert_invalid(json!({"proxy": "stealth"}), &[json!("proxy")]);
+    assert_valid(json!({"headers": {"Authorization": "Bearer x"}, "useMock": "mock"}));
+    assert_invalid(
+      json!({"headers": {"Authorization": 1}}),
+      &[json!("headers"), json!("Authorization")],
+    );
+  }
+
+  #[test]
+  fn cross_field_refinements_and_request_fields() {
+    assert_invalid(
+      json!({"waitFor": 600, "timeout": 1000}),
+      &[json!("waitFor")],
+    );
+    assert_valid(json!({"waitFor": 500, "timeout": 1000}));
+    assert_invalid(
+      json!({"checkPromptInjection": true, "formats": ["rawBase64"]}),
+      &[json!("checkPromptInjection")],
+    );
+
+    let issues = validate_scrape_request_wire(&json!({
+      "url": "https://example.com",
+      "zeroDataRetention": true,
+      "formats": [{"type": "images", "enrich": ["file"]}]
+    }));
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].path, vec![json!("formats")]);
+    assert!(issues[0].message.contains("zeroDataRetention"));
+
+    assert!(validate_scrape_request_wire(&json!({"url": "https://example.com"})).is_empty());
+    assert!(validate_scrape_request_wire(&json!({"url": "example.com"})).is_empty());
+    for (body, path) in [
+      (json!({}), json!(["url"])),
+      (json!({"url": null}), json!(["url"])),
+      (json!({"url": 5}), json!(["url"])),
+      (json!({"url": "ftp://example.com"}), json!(["url"])),
+      (
+        json!({"url": "https://example.com", "origin": null}),
+        json!(["origin"]),
+      ),
+      (
+        json!({"url": "https://example.com", "integration": 5}),
+        json!(["integration"]),
+      ),
+      (
+        json!({"url": "https://example.com", "zeroDataRetention": "yes"}),
+        json!(["zeroDataRetention"]),
+      ),
+      (
+        json!({"url": "https://example.com", "scrapeOptions": {}}),
+        json!([]),
+      ),
+    ] {
+      let issues = validate_scrape_request_wire(&body);
+      assert!(
+        issues
+          .iter()
+          .any(|issue| issue.path == path.as_array().cloned().unwrap_or_default()),
+        "expected issue at {path} for {body}, got {issues:?}"
+      );
+    }
+    assert!(
+      validate_scrape_request_wire(&json!({
+        "url": "https://example.com",
+        "origin": "api",
+        "integration": "cli",
+        "zeroDataRetention": false
+      }))
+      .is_empty()
+    );
   }
 }

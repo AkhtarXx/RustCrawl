@@ -55,6 +55,18 @@ pub struct DocumentMetadata {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub robots: Option<serde_json::Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub canonical_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub author: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub alternates: Option<Vec<DocumentAlternateLink>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub headings: Option<Vec<DocumentHeading>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub json_ld: Option<Vec<serde_json::Value>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub markdown_source: Option<crate::options::MarkdownSource>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub og_title: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub og_description: Option<String>,
@@ -120,6 +132,8 @@ pub struct DocumentMetadata {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub content_type: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub etag: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub timezone: Option<String>,
   pub proxy_used: ProxyUsed,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,10 +150,34 @@ pub struct DocumentMetadata {
   pub concurrency_limited: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub concurrency_queue_duration_ms: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub partial: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timed_out_formats: Option<Vec<String>>,
   /// Every other `<meta>` tag of the page (`viewport`, `twitter:card`, …),
   /// which the original spreads into the metadata as is.
   #[serde(flatten)]
   pub custom: BTreeMap<String, serde_json::Value>,
+}
+
+/// `DocumentAlternateLink` from `controllers/v2/types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentAlternateLink {
+  pub href: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hreflang: Option<String>,
+  #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+  pub link_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+}
+
+/// `DocumentHeading` from `controllers/v2/types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentHeading {
+  pub level: u8,
+  pub text: String,
 }
 
 impl DocumentMetadata {
@@ -384,6 +422,60 @@ mod metadata_tests {
     assert_eq!(value.get("og:image"), Some(&json!(["a.png", "b.png"])));
     assert_eq!(
       serde_json::from_value::<DocumentMetadata>(value).expect("parse"),
+      metadata
+    );
+  }
+
+  #[test]
+  fn metadata_covers_the_pinned_response_schema_fields() {
+    let metadata = DocumentMetadata {
+      canonical_url: Some("https://a.example/canonical".to_string()),
+      author: Some("Ada".to_string()),
+      alternates: Some(vec![DocumentAlternateLink {
+        href: "https://a.example/fr".to_string(),
+        hreflang: Some("fr".to_string()),
+        link_type: Some("text/html".to_string()),
+        title: None,
+      }]),
+      headings: Some(vec![DocumentHeading {
+        level: 1,
+        text: "Hello".to_string(),
+      }]),
+      json_ld: Some(vec![json!({"@type": "Article"})]),
+      markdown_source: Some(crate::options::MarkdownSource::HtmlConversion),
+      etag: Some("\"abc\"".to_string()),
+      partial: Some(true),
+      timed_out_formats: Some(vec!["json".to_string()]),
+      ..DocumentMetadata::from_engine("https://a.example", "https://a.example", 200)
+    };
+    let value = serde_json::to_value(&metadata).expect("serialize metadata");
+    let object = value.as_object().expect("metadata object");
+    for key in [
+      "canonicalUrl",
+      "author",
+      "alternates",
+      "headings",
+      "jsonLd",
+      "markdownSource",
+      "etag",
+      "partial",
+      "timedOutFormats",
+    ] {
+      assert!(
+        object.contains_key(key),
+        "missing pinned metadata field {key}"
+      );
+    }
+    assert_eq!(value["markdownSource"], json!("html-conversion"));
+    assert_eq!(
+      value["alternates"][0]["href"],
+      json!("https://a.example/fr")
+    );
+    assert_eq!(value["alternates"][0]["type"], json!("text/html"));
+    assert_eq!(value["headings"][0], json!({"level": 1, "text": "Hello"}));
+    assert_eq!(value["jsonLd"][0]["@type"], json!("Article"));
+    assert_eq!(
+      serde_json::from_value::<DocumentMetadata>(value).expect("parse metadata"),
       metadata
     );
   }

@@ -82,9 +82,14 @@ fn iso_ms(ms: i64) -> Option<String> {
 /// Renders a queue-crate error the way the original's error middleware treats
 /// an unexpected infrastructure failure: log it, answer 500 UNKNOWN_ERROR.
 fn queue_error(error: firecrawl_queue::QueueError) -> ApiError {
-  tracing::error!(%error, "queue error");
-  ApiError::Internal {
-    message: error_contact(&Uuid::now_v7().to_string()),
+  match error {
+    firecrawl_queue::QueueError::QueueFull(error) => ApiError::from(error),
+    other => {
+      tracing::error!(%other, "queue error");
+      ApiError::Internal {
+        message: error_contact(&Uuid::now_v7().to_string()),
+      }
+    }
   }
 }
 
@@ -380,6 +385,17 @@ fn check_model(options: &ScrapeOptions, config: &firecrawl_types::Config) -> Res
   Ok(())
 }
 
+/// Runs the pinned `scrapeRequestSchema` wire validation and aggregates all
+/// issues with their field paths (`validation-error-handler.ts` shape).
+pub(crate) fn validate_scrape_wire(body: &Value) -> Result<(), ApiError> {
+  let issues = firecrawl_types::options::validate_scrape_request_wire(body);
+  if issues.is_empty() {
+    Ok(())
+  } else {
+    Err(ApiError::Validation { issues })
+  }
+}
+
 /// Validates scrape options with the zod refinements, answering 400 with the
 /// refinement message like the original's ZodError handling.
 pub(crate) fn validate_scrape_options(options: &ScrapeOptions) -> Result<(), ApiError> {
@@ -537,6 +553,7 @@ pub async fn scrape_controller(
   AppJson(body): AppJson<Value>,
 ) -> Result<Json<ScrapeResponse>, ApiError> {
   check_country(&state, &ip, &body)?;
+  validate_scrape_wire(&body)?;
   let mut request: ScrapeRequest = parse_strict(
     body,
     &[
