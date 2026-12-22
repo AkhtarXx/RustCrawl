@@ -307,6 +307,37 @@ pub enum Status {
   Failed,
   Cancelled,
 }
+
+impl Status {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Pending => "pending",
+      Self::Queued => "queued",
+      Self::Active => "active",
+      Self::Completed => "completed",
+      Self::Failed => "failed",
+      Self::Cancelled => "cancelled",
+    }
+  }
+  /// External compatibility status: pending maps to backlog and cancelled
+  /// jobs read as gone (None), matching the TypeScript queue adapter.
+  pub fn external(self) -> Option<&'static str> {
+    match self {
+      Self::Pending => Some("backlog"),
+      Self::Cancelled => None,
+      other => Some(other.as_str()),
+    }
+  }
+}
+
+/// Value stored under `groupJob(gid, id)` for member listing and accounting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupJobIndexValue {
+  /// 1 if countable (single_urls), 0 otherwise.
+  pub m: i64,
+  /// Job status string.
+  pub s: String,
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "k")]
 pub enum Location {
@@ -366,6 +397,16 @@ pub enum GroupStatus {
   Active,
   Completed,
   Cancelled,
+}
+
+impl GroupStatus {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Active => "active",
+      Self::Completed => "completed",
+      Self::Cancelled => "cancelled",
+    }
+  }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupMeta {
@@ -444,6 +485,31 @@ mod tests {
     assert!(to_value(parsed)?.get("m").is_none());
     group["d"] = json!("Infinity");
     assert!(from_value::<GroupMeta>(group).is_err());
+    Ok(())
+  }
+  #[test]
+  fn decodes_full_status_and_group_job_records() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(Status::Pending.external(), Some("backlog"));
+    assert_eq!(Status::Cancelled.external(), None);
+    assert_eq!(Status::Active.external(), Some("active"));
+    assert_eq!(Status::Failed.as_str(), "failed");
+    assert_eq!(GroupStatus::Completed.as_str(), "completed");
+    let status: JobStatus = from_value(json!({
+      "s": "active", "l": "lock", "e": 123, "st": 2, "fa": null, "loc": null
+    }))?;
+    assert_eq!(status.l.as_deref(), Some("lock"));
+    assert_eq!(status.fa, None);
+    let gj: GroupJobIndexValue = from_value(json!({"m": 1, "s": "completed"}))?;
+    assert_eq!(gj.m, 1);
+    assert_eq!(gj.s, "completed");
+    let entry: Entry =
+      from_value(json!({"i": "id", "o": "o", "p": 0, "f": 0, "c": 1, "to": null}))?;
+    assert_eq!(entry.to, None);
+    let ks = Keyspace("scrape");
+    assert_eq!(
+      entry.pending_key(ks, Location::Delay { at: 55 }, NonZeroU32::MIN),
+      Some(ks.delayed(0, 55, "id"))
+    );
     Ok(())
   }
   #[test]

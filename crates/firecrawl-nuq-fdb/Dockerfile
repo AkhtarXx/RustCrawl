@@ -5,7 +5,7 @@ RUN library="$(find -L /usr /lib -name libfdb_c.so -print -quit 2>/dev/null)" &&
 FROM rust:1.100.1-slim-trixie AS build
 RUN apt-get update -qq && apt-get install -y --no-install-recommends clang libclang-dev build-essential pkg-config cmake ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=fdb /tmp/libfdb_c.so /usr/local/lib/libfdb_c.so
-ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 LIBRARY_PATH=/usr/local/lib
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 LIBRARY_PATH=/usr/local/lib
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/

@@ -1,13 +1,20 @@
 // Runs inside the pinned Firecrawl image alongside the disposable FDB probe.
 const assert = require("node:assert/strict");
 const { getNuqFdbDatabase } = require("./dist/src/services/worker/nuq-fdb/client.js");
-const { TypedNuQFdbQueue } = require("./dist/src/services/worker/nuq-fdb/queue.js");
+const { TypedNuQFdbQueue, NuQFdbQueue } = require("./dist/src/services/worker/nuq-fdb/queue.js");
 const { NuqFdbGroupOps, NuQFdbJobGroup } = require("./dist/src/services/worker/nuq-fdb/groups.js");
+const { NuqFdbExternalSlots } = require("./dist/src/services/worker/nuq-fdb/slots.js");
 
 async function run() {
   const [action, namespace] = process.argv.slice(2);
   const queue = new TypedNuQFdbQueue(namespace, {
     hasGroups: false,
+    decodeData: value => value,
+    decodeReturnvalue: value => value,
+  });
+  const grouped = () => new TypedNuQFdbQueue(namespace, {
+    hasGroups: true,
+    finishedQueueName: namespace + "-finished",
     decodeData: value => value,
     decodeReturnvalue: value => value,
   });
@@ -50,6 +57,55 @@ async function run() {
     assert(Buffer.isBuffer(marker) && marker.length === 0);
     const active = await groups.getOngoingByOwner("test-owner");
     assert.deepEqual(active, []);
+  } else if (action === "grouped-produce") {
+    const gq = grouped();
+    const groups = new NuQFdbJobGroup(gq.ks, gq.groupOps);
+    const created = await groups.addGroup("orig-group", "test-owner", 60000, { maxConcurrency: 2 });
+    assert.equal(created.status, "active");
+    const jobs = await gq.addJobs([
+      { id: "orig-g1", data: { mode: "single_urls", marker: "upstream grouped" },
+        options: { ownerId: "test-owner", priority: 0, groupId: "orig-group" } },
+      { id: "orig-g2", data: { mode: "single_urls", marker: "upstream grouped" },
+        options: { ownerId: "test-owner", priority: 0, groupId: "orig-group" } },
+    ], { teamLimit: 10, queueCap: 100, key: null });
+    assert.deepEqual(jobs.map(job => job.status), ["queued", "queued"]);
+    const stats = await gq.getGroupNumericStats("orig-group");
+    assert.deepEqual(stats, { queued: 2, active: 0, completed: 0, failed: 0, backlog: 0 });
+  } else if (action === "read-grouped-result") {
+    const gq = grouped();
+    const groups = new NuQFdbJobGroup(gq.ks, gq.groupOps);
+    const group = await groups.getGroup("orig-group");
+    assert.equal(group?.status, "completed");
+    assert(group.expiresAt instanceof Date);
+    const stats = await gq.getGroupNumericStats("orig-group");
+    assert.deepEqual(stats, { queued: 0, active: 0, completed: 1, failed: 1, backlog: 0 });
+    const completed = await gq.getGroupJobs("orig-group", "completed");
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].status, "completed");
+    assert.deepEqual(completed[0].returnvalue, { marker: "rust grouped result" });
+    assert.deepEqual(completed[0].data, { mode: "single_urls", marker: "upstream grouped" });
+    const failed = await gq.getGroupJobs("orig-group", "failed");
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].status, "failed");
+    assert.equal(failed[0].failedReason, "rust grouped failure");
+    const ongoing = await groups.getOngoingByOwner("test-owner");
+    assert(!ongoing.some(entry => entry.id === "orig-group"));
+    const finished = new NuQFdbQueue(namespace + "-finished", { hasGroups: false });
+    const fin = await finished.getJobToProcess();
+    assert(fin && fin.groupId === "orig-group");
+    assert.deepEqual(fin.data, {});
+    assert.equal(await finished.jobFinish(fin.id, fin.lock, { ok: true }), true);
+  } else if (action === "slot-acquire") {
+    const slots = new NuqFdbExternalSlots(queue.ks);
+    assert.equal(await queue.getTeamActiveCount("test-owner"), 0);
+    assert.equal(await slots.acquire("test-owner", "orig-slot", 60000, 1), true);
+    assert.equal(await queue.getTeamActiveCount("test-owner"), 1);
+  } else if (action === "slot-released") {
+    const slots = new NuqFdbExternalSlots(queue.ks);
+    assert.equal(await queue.getTeamActiveCount("test-owner"), 0);
+    assert.equal(await slots.acquire("test-owner", "orig-slot", 60000, 1), true);
+    await slots.release("test-owner", "orig-slot");
+    assert.equal(await queue.getTeamActiveCount("test-owner"), 0);
   } else {
     throw new Error("Unknown probe action");
   }
