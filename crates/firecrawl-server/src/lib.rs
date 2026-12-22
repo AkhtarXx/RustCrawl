@@ -10,18 +10,22 @@ mod country;
 pub mod middleware;
 pub mod parse;
 pub mod prompt_options;
+pub mod request_context;
 pub mod responses;
 pub mod routes;
 mod search;
+pub mod service;
 pub mod state;
 pub mod ws;
+
+use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpSocket};
 
 use firecrawl_queue::{CrawlStore, QueueService};
 use firecrawl_types::Config;
 
-pub use routes::build_router;
+pub use routes::{build_router, build_router_with_service};
 pub use state::AppState;
 
 /// Everything that can stop the server from serving.
@@ -39,6 +43,9 @@ pub enum ServerError {
   /// The selected upload driver was not registered before serving.
   #[error("PARSE_UPLOAD_STORAGE_DRIVER selects an unregistered upload storage driver")]
   UploadStorage,
+  /// The default service could not be composed.
+  #[error("service setup failed: {0}")]
+  Service(String),
   /// The configured address could not be bound.
   #[error("failed to bind on {host}:{port}: {source}")]
   Bind {
@@ -66,12 +73,21 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
 
   let country_db = country::load_country_db(&config).map_err(ServerError::CountryDb)?;
 
-  let app = build_router(AppState {
-    config: config.clone(),
-    country_db,
-    queue,
-    store,
-  });
+  let service =
+    service::default_service().map_err(|error| ServerError::Service(error.to_string()))?;
+  if service::installed_service().is_none() {
+    let _ = service::install_service(Arc::clone(&service));
+  }
+
+  let app = build_router_with_service(
+    AppState {
+      config: config.clone(),
+      country_db,
+      queue,
+      store,
+    },
+    &service,
+  );
 
   let listener = bind_listener(&config.host, config.port, config.api_listen_backlog)
     .await
@@ -120,7 +136,11 @@ async fn connect_queue_for(
   }
 }
 
-async fn bind_listener(host: &str, port: u16, backlog: u32) -> std::io::Result<TcpListener> {
+pub(crate) async fn bind_listener(
+  host: &str,
+  port: u16,
+  backlog: u32,
+) -> std::io::Result<TcpListener> {
   let mut last_error = std::io::Error::new(
     std::io::ErrorKind::AddrNotAvailable,
     "host resolved to no addresses",
@@ -147,7 +167,7 @@ async fn bind_listener(host: &str, port: u16, backlog: u32) -> std::io::Result<T
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM, like the original's shutdown
 /// handler. Ported from `apps/local/src/serve.rs`.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};

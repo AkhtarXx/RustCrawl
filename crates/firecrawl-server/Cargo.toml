@@ -73,7 +73,14 @@ uuid.workspace = true
 maxminddb = "0.34"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+] }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

@@ -8,6 +8,13 @@
 //! auth middleware wraps only the routes that carry it (`route_layer` runs
 //! for matched routes only, like express route middleware), and CORS wraps
 //! everything outermost (`app.use(cors())` before the routers).
+//!
+//! The service layer contributes routes and HTTP components through
+//! [`build_router_with_service`]: a contributed route mounted for the same
+//! path and method as a core route shadows that core route (the equivalent
+//! of upstream mounting extension routes before core's), and contributed
+//! middleware and the request-context middleware wrap the complete router.
+//! [`build_router`] builds the default service and delegates to it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,13 +24,15 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{MethodFilter, MethodRouter, get};
 use firecrawl_types::admission::Admission;
 
 use crate::controllers as c;
 use crate::middleware::{admin_auth_mw, auth_mw, request_timing};
 use crate::parse;
 use crate::responses::ErrorResponse;
+use crate::service::Service;
+use crate::service::routes::{RouteMethod, ShadowSet};
 use crate::state::AppState;
 
 /// `bodyParser.json({ limit: "10mb" })` from `index.ts` — batch scrapes can
@@ -38,24 +47,85 @@ const JSON_BODY_LIMIT: usize = 10 * 1024 * 1024;
 const PARSE_BODY_LIMIT: usize = parse::PARSE_UPLOAD_MAX_BYTES as usize + 1024 * 1024;
 
 /// Builds the complete application router, as pinned in `CONVENTIONS.md`:
-/// `pub fn build_router(state: AppState) -> axum::Router`.
+/// `pub fn build_router(state: AppState) -> axum::Router`. The router is
+/// built from the default service (core parts + default modules).
 pub fn build_router(state: AppState) -> Router {
+  match crate::service::default_service() {
+    Ok(service) => build_router_with_service(state, &service),
+    Err(error) => {
+      tracing::warn!(%error, "default service unavailable; serving core routes only");
+      build_router_core(state, &ShadowSet::default())
+    }
+  }
+}
+
+/// Builds the complete application router with `service` installed: core
+/// routes not shadowed by a contributed route, contributed routes and HTTP
+/// handlers, contributed middleware, the request-context middleware, the
+/// fallback, the 405 describer and CORS.
+pub fn build_router_with_service(state: AppState, service: &Service) -> Router {
+  let shadow = service.routes().shadow_set();
   let state = Arc::new(state);
-  Router::new()
-    .route("/", get(c::root_controller))
-    .route("/e2e-test", get(c::e2e_test_controller))
-    .route("/is-production", get(c::is_production_controller))
-    // The original serves liveness and readiness at /health/liveness and
-    // /health/readiness also checks that the queue's Redis accepts writes.
-    .route("/health", get(c::health_controller))
-    .route("/health/liveness", get(c::health_controller))
-    .route("/health/readiness", get(c::readiness_controller))
-    .merge(v2_router(state.clone()))
-    .merge(admin_router(state.clone()))
+  let core = core_router(state.clone(), &shadow);
+  let app = crate::service::http::install_service_http(core, Arc::new(service.clone()));
+  app
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
     .layer(from_fn(cors))
     .with_state(state)
+}
+
+fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
+  let state = Arc::new(state);
+  let core = core_router(state.clone(), shadow);
+  core
+    .fallback(not_found)
+    .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(cors))
+    .with_state(state)
+}
+
+fn core_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> {
+  let mut router = Router::new();
+  if !shadow.contains("/", RouteMethod::Get) {
+    router = router.route("/", get(c::root_controller));
+  }
+  if !shadow.contains("/e2e-test", RouteMethod::Get) {
+    router = router.route("/e2e-test", get(c::e2e_test_controller));
+  }
+  if !shadow.contains("/is-production", RouteMethod::Get) {
+    router = router.route("/is-production", get(c::is_production_controller));
+  }
+  // The original serves liveness and readiness at /health/liveness and
+  // /health/readiness also checks that the queue's Redis accepts writes.
+  if !shadow.contains("/health", RouteMethod::Get) {
+    router = router.route("/health", get(c::health_controller));
+  }
+  if !shadow.contains("/health/liveness", RouteMethod::Get) {
+    router = router.route("/health/liveness", get(c::health_controller));
+  }
+  if !shadow.contains("/health/readiness", RouteMethod::Get) {
+    router = router.route("/health/readiness", get(c::readiness_controller));
+  }
+  router
+    .merge(v2_router(state.clone(), shadow))
+    .merge(admin_router(state, shadow))
+}
+
+fn add_route<F>(
+  router: Router<Arc<AppState>>,
+  path: &'static str,
+  build: F,
+) -> Router<Arc<AppState>>
+where
+  F: FnOnce(MethodRouter<Arc<AppState>>) -> (MethodRouter<Arc<AppState>>, bool),
+{
+  let (method_router, any) = build(MethodRouter::new());
+  if any {
+    router.route(path, method_router)
+  } else {
+    router
+  }
 }
 
 /// The v2 API, ported route-for-route from `routes/v2.ts`. The router stays typed on the shared state;
@@ -65,105 +135,221 @@ pub fn build_router(state: AppState) -> Router {
 /// the parse upload routes carry their own (`multer`'s 50 MB file cap, the
 /// raw 50 MB PUT cap), which the original gets from those routes' dedicated
 /// body parsers instead of the global JSON one.
-fn v2_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> {
   let limits = &state.config;
   let admission = Arc::new(Admission::new(
     limits.api_max_active_requests,
     limits.api_max_queued_requests,
   ));
   let wait = Duration::from_millis(limits.api_queue_timeout_ms);
-  let expensive = Router::new()
-    .route("/v2/scrape", post(c::scrape_controller))
-    .route("/v2/search", post(crate::search::search_controller))
+
+  let expensive = Router::new();
+  let expensive = add_route(expensive, "/v2/scrape", |m| {
+    if shadow.contains("/v2/scrape", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, c::scrape_controller), true)
+    }
+  });
+  let expensive = add_route(expensive, "/v2/search", |m| {
+    if shadow.contains("/v2/search", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::POST, crate::search::search_controller),
+        true,
+      )
+    }
+  });
+  let expensive = expensive
     .route_layer(from_fn(move |request: Request, next: Next| {
       admitted(Arc::clone(&admission), wait, request, next)
     }))
     .route_layer(from_fn_with_state(state.clone(), auth_mw));
-  let scrape = Router::new()
-    .route("/v2/batch/scrape", post(c::batch_scrape_controller))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
-  let crawl = Router::new()
-    .route("/v2/crawl", post(c::crawl_controller))
-    .route(
-      "/v2/crawl/params-preview",
-      post(c::crawl_params_preview_controller),
-    )
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let scrape = add_route(Router::new(), "/v2/batch/scrape", |m| {
+    if shadow.contains("/v2/batch/scrape", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, c::batch_scrape_controller), true)
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
-  let map = Router::new()
-    .route("/v2/map", post(c::map_controller))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let crawl = Router::new();
+  let crawl = add_route(crawl, "/v2/crawl", |m| {
+    if shadow.contains("/v2/crawl", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, c::crawl_controller), true)
+    }
+  });
+  let crawl = add_route(crawl, "/v2/crawl/params-preview", |m| {
+    if shadow.contains("/v2/crawl/params-preview", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::POST, c::crawl_params_preview_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
-  let crawl_status = Router::new()
-    .route("/v2/crawl/ongoing", get(c::crawl_ongoing_controller))
-    .route("/v2/crawl/active", get(c::crawl_ongoing_controller))
-    .route(
-      "/v2/crawl/{jobId}",
-      get(c::crawl_status_controller).delete(c::crawl_cancel_controller),
-    )
-    .route(
-      "/v2/batch/scrape/{jobId}",
-      get(c::batch_scrape_status_controller).delete(c::crawl_cancel_controller),
-    )
-    .route("/v2/crawl/{jobId}/errors", get(c::crawl_errors_controller))
-    .route(
-      "/v2/batch/scrape/{jobId}/errors",
-      get(c::crawl_errors_controller),
-    )
-    .route(
-      "/v2/concurrency-check",
-      get(c::concurrency_check_controller),
-    )
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let map = add_route(Router::new(), "/v2/map", |m| {
+    if shadow.contains("/v2/map", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, c::map_controller), true)
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
-  let scrape_status = Router::new()
-    .route("/v2/scrape/{jobId}", get(c::scrape_status_controller))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let crawl_status = Router::new();
+  let crawl_status = add_route(crawl_status, "/v2/crawl/ongoing", |m| {
+    if shadow.contains("/v2/crawl/ongoing", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::crawl_ongoing_controller), true)
+    }
+  });
+  let crawl_status = add_route(crawl_status, "/v2/crawl/active", |m| {
+    if shadow.contains("/v2/crawl/active", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::crawl_ongoing_controller), true)
+    }
+  });
+  let crawl_status = add_route(crawl_status, "/v2/crawl/{jobId}", |mut m| {
+    let mut any = false;
+    if !shadow.contains("/v2/crawl/{jobId}", RouteMethod::Get) {
+      m = m.on(MethodFilter::GET, c::crawl_status_controller);
+      any = true;
+    }
+    if !shadow.contains("/v2/crawl/{jobId}", RouteMethod::Delete) {
+      m = m.on(MethodFilter::DELETE, c::crawl_cancel_controller);
+      any = true;
+    }
+    (m, any)
+  });
+  let crawl_status = add_route(crawl_status, "/v2/batch/scrape/{jobId}", |mut m| {
+    let mut any = false;
+    if !shadow.contains("/v2/batch/scrape/{jobId}", RouteMethod::Get) {
+      m = m.on(MethodFilter::GET, c::batch_scrape_status_controller);
+      any = true;
+    }
+    if !shadow.contains("/v2/batch/scrape/{jobId}", RouteMethod::Delete) {
+      m = m.on(MethodFilter::DELETE, c::crawl_cancel_controller);
+      any = true;
+    }
+    (m, any)
+  });
+  let crawl_status = add_route(crawl_status, "/v2/crawl/{jobId}/errors", |m| {
+    if shadow.contains("/v2/crawl/{jobId}/errors", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::crawl_errors_controller), true)
+    }
+  });
+  let crawl_status = add_route(crawl_status, "/v2/batch/scrape/{jobId}/errors", |m| {
+    if shadow.contains("/v2/batch/scrape/{jobId}/errors", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::crawl_errors_controller), true)
+    }
+  });
+  let crawl_status = add_route(crawl_status, "/v2/concurrency-check", |m| {
+    if shadow.contains("/v2/concurrency-check", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, c::concurrency_check_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
-  let account = Router::new()
-    .route(
-      "/v2/team/queue-status",
-      get(c::team_queue_status_controller),
-    )
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let scrape_status = add_route(Router::new(), "/v2/scrape/{jobId}", |m| {
+    if shadow.contains("/v2/scrape/{jobId}", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::scrape_status_controller), true)
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
+
+  let account = add_route(Router::new(), "/v2/team/queue-status", |m| {
+    if shadow.contains("/v2/team/queue-status", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, c::team_queue_status_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
   // `v2Router.post("/parse", authMiddleware(RateLimiterMode.Scrape, {
   // allowKeyless: true }), ..., parsePayloadMiddleware, ...)`: multipart
   // bodies (or JSON with an uploadRef) up to the 50 MB multer file cap.
-  let parse_post = Router::new()
-    .route("/v2/parse", post(parse::parse_controller))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw))
-    .layer(axum::extract::DefaultBodyLimit::max(PARSE_BODY_LIMIT));
+  let parse_post = add_route(Router::new(), "/v2/parse", |m| {
+    if shadow.contains("/v2/parse", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, parse::parse_controller), true)
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw))
+  .layer(axum::extract::DefaultBodyLimit::max(PARSE_BODY_LIMIT));
 
   // `v2Router.get("/parse/formats", authMiddleware(RateLimiterMode.Account))`.
-  let parse_formats = Router::new()
-    .route("/v2/parse/formats", get(parse::parse_formats_controller))
-    .route_layer(from_fn_with_state(state.clone(), auth_mw));
+  let parse_formats = add_route(Router::new(), "/v2/parse/formats", |m| {
+    if shadow.contains("/v2/parse/formats", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, parse::parse_formats_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw));
 
   // `v2Router.post("/parse/upload-url", authMiddleware(RateLimiterMode.Scrape,
   // { allowKeyless: true }))` — a JSON init request, so the 10 MB JSON cap
   // applies like every other JSON route.
-  let parse_upload_url = Router::new()
-    .route(
-      "/v2/parse/upload-url",
-      post(parse::parse_upload_url_controller),
-    )
-    .route_layer(from_fn_with_state(state.clone(), auth_mw))
-    .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT));
+  let parse_upload_url = add_route(Router::new(), "/v2/parse/upload-url", |m| {
+    if shadow.contains("/v2/parse/upload-url", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::POST, parse::parse_upload_url_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state.clone(), auth_mw))
+  .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT));
 
   // `v2Router.put("/parse/upload/:uploadId", parseLocalUploadStorageGuard,
   // express.raw({ type: "*/*", limit: "50mb" }), ...)`: no auth middleware —
   // the signed `uploadRef` in the query string is the credential, exactly
   // like the original.
-  let parse_upload_put = Router::new()
-    .route(
-      "/v2/parse/upload/{uploadId}",
-      put(parse::parse_local_upload_controller),
-    )
-    .layer(axum::extract::DefaultBodyLimit::max(
-      parse::PARSE_UPLOAD_MAX_BYTES as usize,
-    ));
+  let parse_upload_put = add_route(Router::new(), "/v2/parse/upload/{uploadId}", |m| {
+    if shadow.contains("/v2/parse/upload/{uploadId}", RouteMethod::Put) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::PUT, parse::parse_local_upload_controller),
+        true,
+      )
+    }
+  })
+  .layer(axum::extract::DefaultBodyLimit::max(
+    parse::PARSE_UPLOAD_MAX_BYTES as usize,
+  ));
 
   scrape
     .merge(crawl)
@@ -206,7 +392,7 @@ async fn admitted(
 /// `BULL_AUTH_KEY` is configured, gated by the admin key middleware.
 /// `GET /admin/ops/queue-status` is the JSON stand-in for the Bull Board
 /// queue page (the workspace plan exposes the admin queue UI as JSON first).
-fn admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+fn admin_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> {
   if state
     .config
     .bull_auth_key
@@ -218,30 +404,75 @@ fn admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     tracing::warn!("BULL_AUTH_KEY is not set; admin routes are disabled.");
     return Router::new();
   }
-  let keyed = Router::new()
-    .route("/ops/redis-health", get(c::admin_redis_health_controller))
-    .route(
-      "/ops/concurrency-queue-backfill",
-      post(c::admin_backfill_controller),
-    )
-    .route("/ops/metrics", get(c::admin_metrics_controller))
-    // `/ops/nuq-metrics` keeps the Redis queue metrics; `/ops/nuq-fdb-metrics`
-    // returns the FDB NuQ gauges when the FDB backend is selected and falls
-    // back to the same Redis metrics otherwise.
-    .route("/ops/nuq-metrics", get(c::admin_metrics_controller))
-    .route(
-      "/ops/nuq-fdb-metrics",
-      get(c::admin_nuq_fdb_metrics_controller),
-    )
-    .route("/ops/queues", get(c::admin_queues_controller))
-    .route("/ops/queue-status", get(c::admin_queue_status_controller))
-    .route_layer(from_fn_with_state(state, admin_auth_mw));
+  let keyed = Router::new();
+  let keyed = add_route(keyed, "/admin/ops/redis-health", |m| {
+    if shadow.contains("/admin/ops/redis-health", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, c::admin_redis_health_controller),
+        true,
+      )
+    }
+  });
+  let keyed = add_route(keyed, "/admin/ops/concurrency-queue-backfill", |m| {
+    if shadow.contains("/admin/ops/concurrency-queue-backfill", RouteMethod::Post) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::POST, c::admin_backfill_controller), true)
+    }
+  });
+  let keyed = add_route(keyed, "/admin/ops/metrics", |m| {
+    if shadow.contains("/admin/ops/metrics", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::admin_metrics_controller), true)
+    }
+  });
+  // `/ops/nuq-metrics` keeps the Redis queue metrics; `/ops/nuq-fdb-metrics`
+  // returns the FDB NuQ gauges when the FDB backend is selected and falls
+  // back to the same Redis metrics otherwise.
+  let keyed = add_route(keyed, "/admin/ops/nuq-metrics", |m| {
+    if shadow.contains("/admin/ops/nuq-metrics", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::admin_metrics_controller), true)
+    }
+  });
+  let keyed = add_route(keyed, "/admin/ops/nuq-fdb-metrics", |m| {
+    if shadow.contains("/admin/ops/nuq-fdb-metrics", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, c::admin_nuq_fdb_metrics_controller),
+        true,
+      )
+    }
+  });
+  let keyed = add_route(keyed, "/admin/ops/queues", |m| {
+    if shadow.contains("/admin/ops/queues", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (m.on(MethodFilter::GET, c::admin_queues_controller), true)
+    }
+  });
+  let keyed = add_route(keyed, "/admin/ops/queue-status", |m| {
+    if shadow.contains("/admin/ops/queue-status", RouteMethod::Get) {
+      (m, false)
+    } else {
+      (
+        m.on(MethodFilter::GET, c::admin_queue_status_controller),
+        true,
+      )
+    }
+  })
+  .route_layer(from_fn_with_state(state, admin_auth_mw));
   Router::new().nest("/admin", keyed)
 }
 
 /// `notFoundHandler` from `lib/not-found.ts`: JSON in the shared error
 /// envelope, with `X-Content-Type-Options: nosniff` like the original.
-async fn not_found(req: Request) -> Response {
+pub(crate) async fn not_found(req: Request) -> Response {
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let body = ErrorResponse {
@@ -277,7 +508,7 @@ fn methods_of(route: &str) -> &'static [&'static str] {
 
 /// The 405 half of `notFoundHandler`: the router answers a known path under
 /// the wrong method without a body, so one is added here.
-async fn describe_wrong_method(req: Request, next: Next) -> Response {
+pub(crate) async fn describe_wrong_method(req: Request, next: Next) -> Response {
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let allowed = req
@@ -307,7 +538,7 @@ async fn describe_wrong_method(req: Request, next: Next) -> Response {
 /// CORS, ported from the `cors()` default configuration the original mounts
 /// before every router: allow any origin, method and header, and answer
 /// preflights directly.
-async fn cors(req: Request, next: Next) -> Response {
+pub(crate) async fn cors(req: Request, next: Next) -> Response {
   let preflight = req.method() == axum::http::Method::OPTIONS;
   if preflight {
     // The requested headers are echoed: `*` does not cover Authorization.
@@ -349,6 +580,7 @@ mod tests {
   use super::*;
   use axum::body::Body;
   use axum::http::{Method, Request as HttpRequest};
+  use axum::routing::post;
   use tower::ServiceExt;
 
   #[tokio::test]
