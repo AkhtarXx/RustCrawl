@@ -82,6 +82,68 @@ async fn scrape_results(
   options: &ScrapeOptions,
   budget: Duration,
 ) {
+  let retention = SearchScrapeRetention::default();
+  scrape_results_with_retention(
+    data,
+    options,
+    budget,
+    &retention,
+    |url, options| async move { scrape_result(state, &url, &options).await },
+  )
+  .await;
+}
+
+/// Retention inputs from `search/scrape.ts`: the request context's
+/// `zeroDataRetention`/`lockdown` and team flags that force ZDR
+/// (`scrapeZDR: "forced"`, `forceZDR: true` or `allowZDR: "forced"`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SearchScrapeRetention {
+  pub zero_data_retention: bool,
+  pub lockdown: bool,
+  pub flags: Option<Value>,
+}
+
+impl SearchScrapeRetention {
+  pub(crate) fn effective_zero_data_retention(&self) -> bool {
+    self.zero_data_retention || self.lockdown || forced_scrape_zdr(self.flags.as_ref())
+  }
+
+  /// The child context of `scrapeSearchResults` with forced ZDR propagated
+  /// into `zeroDataRetention`.
+  pub(crate) fn child(&self) -> Self {
+    let mut child = self.clone();
+    child.zero_data_retention = self.effective_zero_data_retention();
+    child
+  }
+}
+
+fn forced_scrape_zdr(flags: Option<&Value>) -> bool {
+  let Some(flags) = flags.and_then(Value::as_object) else {
+    return false;
+  };
+  flags.get("scrapeZDR").and_then(Value::as_str) == Some("forced")
+    || flags.get("forceZDR").and_then(Value::as_bool) == Some(true)
+    || flags.get("allowZDR").and_then(Value::as_str) == Some("forced")
+}
+
+struct ScrapeOutcome {
+  document: Value,
+  error: Option<String>,
+}
+
+/// The scrape/merge loop with an injectable scrape function so the search
+/// controller's logging and retention policy can be exercised against local
+/// fixture hits.
+async fn scrape_results_with_retention<F, Fut>(
+  data: &mut Value,
+  options: &ScrapeOptions,
+  budget: Duration,
+  retention: &SearchScrapeRetention,
+  scrape: F,
+) where
+  F: Fn(String, ScrapeOptions) -> Fut + Send + Sync,
+  Fut: std::future::Future<Output = ScrapeOutcome> + Send,
+{
   let mut urls: Vec<String> = Vec::new();
   for result in results_mut(data) {
     if let Some(url) = result.get("url").and_then(Value::as_str)
@@ -92,11 +154,57 @@ async fn scrape_results(
     }
   }
 
+  let child = retention.child();
+  let zero_data_retention = child.effective_zero_data_retention();
+  if !zero_data_retention {
+    tracing::info!(
+      count = urls.len(),
+      "Starting {} concurrent scrapes for search results",
+      urls.len()
+    );
+  }
+
   let started = Instant::now();
-  let mut pending = futures::stream::iter(urls)
-    .map(|url| async move {
-      let document = scrape_result(state, &url, options).await;
-      (url, document)
+  let jobs: Vec<(String, String)> = urls
+    .into_iter()
+    .map(|url| (url, Uuid::now_v7().to_string()))
+    .collect();
+  let scrape_ref = &scrape;
+  let mut pending = futures::stream::iter(jobs)
+    .map(|(url, scrape_id)| {
+      let options = options.clone();
+      let scrape = scrape_ref;
+      async move {
+        if !zero_data_retention {
+          tracing::debug!(
+            scrape_id = %scrape_id,
+            url = %url,
+            team_id = TEAM_ID,
+            origin = "api",
+            zero_data_retention = false,
+            "Starting direct scrape for search result"
+          );
+        }
+        let outcome = scrape(url.clone(), options).await;
+        if !zero_data_retention {
+          if let Some(error) = &outcome.error {
+            tracing::error!(
+              scrape_id = %scrape_id,
+              url = %url,
+              team_id = TEAM_ID,
+              error = %error,
+              "Error in scrapeSearchResultDirect"
+            );
+          } else {
+            tracing::debug!(
+              scrape_id = %scrape_id,
+              url = %url,
+              "Direct scrape completed for search result"
+            );
+          }
+        }
+        (url, outcome)
+      }
     })
     .buffer_unordered(SCRAPE_CONCURRENCY);
   let mut documents = HashMap::new();
@@ -106,13 +214,21 @@ async fn scrape_results(
       break;
     }
     match tokio::time::timeout(remaining, pending.next()).await {
-      Ok(Some((url, document))) => {
-        documents.insert(url, document);
+      Ok(Some((url, outcome))) => {
+        documents.insert(url, outcome.document);
       }
       _ => break,
     }
   }
   drop(pending);
+
+  if !zero_data_retention {
+    tracing::info!(
+      count = documents.len(),
+      "Completed {} concurrent scrapes for search results",
+      documents.len()
+    );
+  }
 
   for result in results_mut(data) {
     let document = result
@@ -137,7 +253,7 @@ fn results_mut(data: &mut Value) -> impl Iterator<Item = &mut Value> {
 
 /// `scrapeSearchResultDirect`: one page's document, or metadata saying why it
 /// has none. A failed page never fails the search.
-async fn scrape_result(state: &AppState, url: &str, options: &ScrapeOptions) -> Value {
+async fn scrape_result(state: &AppState, url: &str, options: &ScrapeOptions) -> ScrapeOutcome {
   let internal = InternalOptions {
     team_id: TEAM_ID.to_string(),
     ..InternalOptions::default()
@@ -155,17 +271,23 @@ async fn scrape_result(state: &AppState, url: &str, options: &ScrapeOptions) -> 
       if !options.has_format("rawHtml") {
         document.raw_html = None;
       }
-      serde_json::to_value(document).unwrap_or_else(|_| json!({}))
+      ScrapeOutcome {
+        document: serde_json::to_value(document).unwrap_or_else(|_| json!({})),
+        error: None,
+      }
     }
     Err(failure) => {
-      tracing::warn!(url, %failure, "Failed to scrape a search result");
-      json!({
-        "metadata": {
-          "statusCode": 500,
-          "error": failure.message(),
-          "proxyUsed": "basic",
-        },
-      })
+      let message = failure.message().to_string();
+      ScrapeOutcome {
+        document: json!({
+          "metadata": {
+            "statusCode": 500,
+            "error": message,
+            "proxyUsed": "basic",
+          },
+        }),
+        error: Some(message),
+      }
     }
   }
 }
@@ -173,6 +295,9 @@ async fn scrape_result(state: &AppState, url: &str, options: &ScrapeOptions) -> 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::io::Write;
+  use std::sync::{Arc, Mutex};
+  use tracing_subscriber::fmt::MakeWriter;
 
   #[test]
   fn results_cover_every_group_and_skip_missing_ones() {
@@ -182,5 +307,212 @@ mod tests {
     });
     assert_eq!(results_mut(&mut data).count(), 3);
     assert_eq!(results_mut(&mut json!({})).count(), 0);
+  }
+
+  #[derive(Clone, Default)]
+  struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+  struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
+
+  impl Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+      self
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .extend_from_slice(bytes);
+      Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  impl<'a> MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+      CapturedWriter(Arc::clone(&self.0))
+    }
+  }
+
+  impl CapturedLogs {
+    fn text(&self) -> String {
+      String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|error| error.into_inner()))
+        .into_owned()
+    }
+
+    fn clear(&self) {
+      self
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    }
+  }
+
+  #[test]
+  fn retention_propagates_forced_zero_data_retention_flags() {
+    let plain = SearchScrapeRetention::default();
+    assert!(!plain.effective_zero_data_retention());
+    assert!(
+      SearchScrapeRetention {
+        zero_data_retention: true,
+        ..SearchScrapeRetention::default()
+      }
+      .effective_zero_data_retention()
+    );
+    assert!(
+      SearchScrapeRetention {
+        lockdown: true,
+        ..SearchScrapeRetention::default()
+      }
+      .effective_zero_data_retention()
+    );
+    for flags in [
+      json!({"scrapeZDR": "forced"}),
+      json!({"forceZDR": true}),
+      json!({"allowZDR": "forced", "other": 1}),
+    ] {
+      let retention = SearchScrapeRetention {
+        flags: Some(flags),
+        ..SearchScrapeRetention::default()
+      };
+      assert!(retention.effective_zero_data_retention());
+      assert!(retention.child().zero_data_retention);
+    }
+    for flags in [
+      json!({"scrapeZDR": "allowed"}),
+      json!({"forceZDR": false}),
+      json!({"other": true}),
+      json!(null),
+    ] {
+      let retention = SearchScrapeRetention {
+        flags: Some(flags),
+        ..SearchScrapeRetention::default()
+      };
+      assert!(!retention.effective_zero_data_retention());
+      assert!(!retention.child().zero_data_retention);
+    }
+  }
+
+  async fn fixture_scrape(url: String, _options: ScrapeOptions) -> ScrapeOutcome {
+    if url.contains("/bad") {
+      ScrapeOutcome {
+        document: json!({
+          "metadata": {
+            "statusCode": 500,
+            "error": "fixture failure",
+            "proxyUsed": "basic"
+          }
+        }),
+        error: Some("fixture failure".to_string()),
+      }
+    } else {
+      ScrapeOutcome {
+        document: json!({
+          "markdown": "Fixture body",
+          "metadata": {
+            "statusCode": 200,
+            "proxyUsed": "basic"
+          }
+        }),
+        error: None,
+      }
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn search_scrape_logs_mixed_good_and_bad_hits_unless_zero_data_retention()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+      .with_writer(logs.clone())
+      .with_ansi(false)
+      .with_max_level(tracing::Level::TRACE)
+      .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let options = ScrapeOptions::default();
+    let response = json!({
+      "web": [
+        {"url": "https://fixture.example/good", "title": "Good", "description": "ok"},
+        {"url": "https://fixture.example/bad", "title": "Bad", "description": "broken"}
+      ],
+      "news": [
+        {"url": "https://fixture.example/good", "title": "Duplicate", "snippet": "ok"}
+      ]
+    });
+
+    let mut default_data = response.clone();
+    scrape_results_with_retention(
+      &mut default_data,
+      &options,
+      Duration::from_secs(5),
+      &SearchScrapeRetention::default(),
+      fixture_scrape,
+    )
+    .await;
+    assert_eq!(default_data["web"][0]["markdown"], json!("Fixture body"));
+    assert_eq!(default_data["web"][1]["metadata"]["statusCode"], json!(500));
+    assert_eq!(
+      default_data["web"][1]["metadata"]["error"],
+      json!("fixture failure")
+    );
+    assert_eq!(default_data["news"][0]["markdown"], json!("Fixture body"));
+    let captured = logs.text();
+    assert!(
+      captured.contains("Starting 2 concurrent scrapes for search results"),
+      "{captured}"
+    );
+    assert!(
+      captured.contains("Starting direct scrape for search result"),
+      "{captured}"
+    );
+    assert!(
+      captured.contains("https://fixture.example/good"),
+      "{captured}"
+    );
+    assert!(
+      captured.contains("Direct scrape completed for search result"),
+      "{captured}"
+    );
+    assert!(
+      captured.contains("Error in scrapeSearchResultDirect"),
+      "{captured}"
+    );
+    assert!(captured.contains("fixture failure"), "{captured}");
+    assert!(
+      captured.contains("Completed 2 concurrent scrapes for search results"),
+      "{captured}"
+    );
+
+    // Under zero data retention (directly or forced by team flags) the child
+    // logger drops every lifecycle record while the response still merges the
+    // scraped content.
+    for retention in [
+      SearchScrapeRetention {
+        zero_data_retention: true,
+        ..SearchScrapeRetention::default()
+      },
+      SearchScrapeRetention {
+        flags: Some(json!({"scrapeZDR": "forced"})),
+        ..SearchScrapeRetention::default()
+      },
+    ] {
+      logs.clear();
+      let mut zdr_data = response.clone();
+      scrape_results_with_retention(
+        &mut zdr_data,
+        &options,
+        Duration::from_secs(5),
+        &retention,
+        fixture_scrape,
+      )
+      .await;
+      assert_eq!(zdr_data, default_data);
+      assert_eq!(logs.text(), "");
+    }
+    Ok(())
   }
 }

@@ -354,6 +354,10 @@ pub enum SearchSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     location: Option<String>,
   },
+  /// Internal paper search source. Upstream's HTTP schema has no papers
+  /// source (the hosted hook populates the group), but a contributed provider
+  /// can serve it through the same routing path.
+  Papers,
 }
 
 /// One requested category after the schema transform. The HTTP schema only
@@ -486,6 +490,7 @@ enum SourceKind {
   Web,
   Images,
   News,
+  Papers,
 }
 
 #[derive(Deserialize)]
@@ -504,6 +509,12 @@ enum ImagesTag {
 enum NewsTag {
   #[serde(rename = "news")]
   News,
+}
+
+#[derive(Deserialize)]
+enum PapersTag {
+  #[serde(rename = "papers")]
+  Papers,
 }
 
 /// `webSearchSourceOptions` (strictObject).
@@ -540,12 +551,23 @@ struct NewsSourceRaw {
   _kind: NewsTag,
 }
 
+/// The paper source object. Upstream's hosted hook supplies papers without a
+/// request source; this strict object lets a contributed provider be routed
+/// for the same group.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PapersSourceRaw {
+  #[serde(rename = "type")]
+  _kind: PapersTag,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawSourceObject {
   Web(WebSourceRaw),
   Images(ImagesSourceRaw),
   News(NewsSourceRaw),
+  Papers(PapersSourceRaw),
 }
 
 #[derive(Deserialize)]
@@ -773,11 +795,15 @@ fn parse_scrape_options(raw: Option<serde_json::Value>) -> Result<Option<ScrapeO
   Ok(Some(options))
 }
 
-/// Ports the sources part of `transformSearchRequest`. The zod union means
-/// the array is either all strings or all objects — a mixed array fails.
+/// Ports the sources part of `transformSearchRequest` from the pinned
+/// `controllers/v2/types.ts`: the array is `z.array(z.union([...]))`, so
+/// string and object entries may be mixed. String entries receive the
+/// request-level options; object entries pass through, except that the
+/// effective `tbs` (request `tbs` or translated `date`) fills a missing `tbs`
+/// on web and news objects.
 fn normalize_sources(
   raw: Option<Vec<RawSource>>,
-  tbs: Option<String>,
+  effective_tbs: Option<String>,
   filter: Option<String>,
   lang: String,
   country: Option<String>,
@@ -785,7 +811,7 @@ fn normalize_sources(
 ) -> Result<Vec<SearchSource>, String> {
   let Some(entries) = raw else {
     return Ok(vec![SearchSource::Web {
-      tbs,
+      tbs: effective_tbs,
       filter,
       lang: Some(lang),
       country,
@@ -795,16 +821,12 @@ fn normalize_sources(
   if entries.is_empty() {
     return Ok(Vec::new());
   }
-  let first_is_text = matches!(entries.first(), Some(RawSource::Text(_)));
   let mut sources = Vec::with_capacity(entries.len());
   for entry in entries {
     match entry {
-      RawSource::Text(_) if !first_is_text => {
-        return Err("sources must be all strings or all objects".to_string());
-      }
       RawSource::Text(kind) => sources.push(match kind {
         SourceKind::Web => SearchSource::Web {
-          tbs: tbs.clone(),
+          tbs: effective_tbs.clone(),
           filter: filter.clone(),
           lang: Some(lang.clone()),
           country: country.clone(),
@@ -812,18 +834,16 @@ fn normalize_sources(
         },
         SourceKind::Images => SearchSource::Images,
         SourceKind::News => SearchSource::News {
-          tbs: tbs.clone(),
+          tbs: effective_tbs.clone(),
           lang: Some(lang.clone()),
           country: country.clone(),
           location: location.clone(),
         },
+        SourceKind::Papers => SearchSource::Papers,
       }),
-      RawSource::Object(_) if first_is_text => {
-        return Err("sources must be all strings or all objects".to_string());
-      }
       RawSource::Object(object) => sources.push(match object {
         RawSourceObject::Web(web) => SearchSource::Web {
-          tbs: optional_field(web.tbs),
+          tbs: optional_field(web.tbs).or_else(|| effective_tbs.clone()),
           filter: optional_field(web.filter),
           lang: optional_field(web.lang),
           country: optional_field(web.country),
@@ -831,14 +851,15 @@ fn normalize_sources(
         },
         RawSourceObject::Images(_) => SearchSource::Images,
         // A schema-valid news object is strictly `{type: "news"}`: the
-        // original's strictObject admits no geo fields on it, so the
-        // pass-through leaves every one of them unset.
+        // original's strictObject admits no geo fields on it. The transform
+        // still fills the effective `tbs` when one is present.
         RawSourceObject::News(_) => SearchSource::News {
-          tbs: None,
+          tbs: effective_tbs.clone(),
           lang: None,
           country: None,
           location: None,
         },
+        RawSourceObject::Papers(_) => SearchSource::Papers,
       }),
     }
   }
@@ -908,7 +929,6 @@ fn build_request(raw: Raw) -> Result<SearchRequest, String> {
   let scrape_options = parse_scrape_options(optional_field(raw.scrape_options))?;
   let mut tbs = optional_field(raw.tbs);
   let date = optional_field(raw.date);
-  let has_date = date.is_some();
   if let Some(range) = date {
     if tbs.is_some()
       || raw.sources.0.as_ref().is_some_and(|sources| {
@@ -923,7 +943,7 @@ fn build_request(raw: Raw) -> Result<SearchRequest, String> {
   }
   let filter = optional_field(raw.filter);
   let (country, location) = resolve_geo(optional_field(raw.country), optional_field(raw.location));
-  let mut sources = normalize_sources(
+  let sources = normalize_sources(
     optional_field(raw.sources),
     tbs.clone(),
     filter.clone(),
@@ -931,13 +951,6 @@ fn build_request(raw: Raw) -> Result<SearchRequest, String> {
     country.clone(),
     location.clone(),
   )?;
-  if has_date {
-    for source in &mut sources {
-      if let SearchSource::Web { tbs: value, .. } | SearchSource::News { tbs: value, .. } = source {
-        value.clone_from(&tbs);
-      }
-    }
-  }
   let categories = normalize_categories(optional_field(raw.categories))?;
   Ok(SearchRequest {
     query: raw.query,
@@ -1211,11 +1224,75 @@ mod tests {
   }
 
   #[test]
-  fn rejects_mixed_source_forms_and_unknown_source_fields() {
-    assert!(parse(r#"{"query": "x", "sources": ["web", {"type": "web"}]}"#).is_err());
+  fn accepts_mixed_source_forms_like_the_pinned_schema() -> Result<(), serde_json::Error> {
+    let request = parse(
+      r#"{"query": "x", "tbs": "qdr:w", "sources": ["web", {"type": "web", "lang": "de"}, {"type": "news"}, "images", "papers", {"type": "papers"}]}"#,
+    )?;
+    assert_eq!(
+      request.sources,
+      vec![
+        SearchSource::Web {
+          tbs: Some("qdr:w".to_string()),
+          filter: None,
+          lang: Some("en".to_string()),
+          country: Some("us".to_string()),
+          location: None,
+        },
+        SearchSource::Web {
+          tbs: Some("qdr:w".to_string()),
+          filter: None,
+          lang: Some("de".to_string()),
+          country: None,
+          location: None,
+        },
+        SearchSource::News {
+          tbs: Some("qdr:w".to_string()),
+          lang: None,
+          country: None,
+          location: None,
+        },
+        SearchSource::Images,
+        SearchSource::Papers,
+        SearchSource::Papers,
+      ]
+    );
     assert!(parse(r#"{"query": "x", "sources": [{"type": "web"}]}"#).is_ok());
     assert!(parse(r#"{"query": "x", "sources": [{"type": "web", "bogus": 1}]}"#).is_err());
     assert!(parse(r#"{"query": "x", "sources": [{"type": "images", "tbs": "qdr:w"}]}"#).is_err());
+    assert!(parse(r#"{"query": "x", "sources": [{"type": "news", "tbs": "qdr:w"}]}"#).is_err());
+    assert!(parse(r#"{"query": "x", "sources": ["not-a-source"]}"#).is_err());
+    Ok(())
+  }
+
+  #[test]
+  fn date_translates_to_tbs_and_fills_missing_object_source_tbs() -> Result<(), serde_json::Error> {
+    let request = parse(
+      r#"{"query": "x", "date": {"from": "2024-02-29", "to": "2024-03-01"}, "sources": [{"type": "web", "lang": "fr"}, {"type": "news"}, "images"]}"#,
+    )?;
+    assert_eq!(
+      request.tbs.as_deref(),
+      Some("cdr:1,cd_min:02/29/2024,cd_max:03/01/2024")
+    );
+    assert!(matches!(
+      request.sources.first(),
+      Some(SearchSource::Web { tbs: Some(tbs), lang, .. })
+        if tbs == "cdr:1,cd_min:02/29/2024,cd_max:03/01/2024" && lang.as_deref() == Some("fr")
+    ));
+    assert!(matches!(
+      request.sources.get(1),
+      Some(SearchSource::News { tbs: Some(tbs), .. })
+        if tbs == "cdr:1,cd_min:02/29/2024,cd_max:03/01/2024"
+    ));
+    assert_eq!(request.sources.get(2), Some(&SearchSource::Images));
+    assert!(
+      parse(r#"{"query": "x", "date": {"from": "2024-02-29"}, "sources": [{"type": "news"}]}"#)
+        .is_ok()
+    );
+    assert!(
+      parse(r#"{"query": "x", "date": {"from": "2024-02-29"}, "sources": ["web", {"type": "web", "tbs": "qdr:w"}]}"#)
+        .is_err()
+    );
+    Ok(())
   }
 
   #[test]

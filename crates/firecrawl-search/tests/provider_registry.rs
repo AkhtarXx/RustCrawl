@@ -78,5 +78,32 @@ async fn registration_priority_and_fallback_use_the_normal_search_path()
     *calls.lock().unwrap_or_else(|e| e.into_inner()),
     ["blocked", "winner"]
   );
+
+  // Registry selection APIs: registration order, enabled/priority selection
+  // for one source, and disabled fallback.
+  assert_eq!(
+    providers::all()
+      .iter()
+      .map(|provider| provider.name())
+      .collect::<Vec<_>>(),
+    vec!["winner", "disabled", "blocked", "after-tie"]
+  );
+  assert_eq!(
+    providers::enabled(SearchKind::Web)
+      .iter()
+      .map(|provider| provider.name())
+      .collect::<Vec<_>>(),
+    vec!["blocked", "winner", "after-tie"]
+  );
+  assert!(providers::enabled(SearchKind::Images).is_empty());
+  assert_eq!(
+    providers::get("winner").map(|provider| provider.name()),
+    Some("winner")
+  );
+  assert_eq!(
+    providers::get("disabled").map(|provider| provider.name()),
+    Some("disabled")
+  );
+  assert!(providers::get("missing").is_none());
   Ok(())
 }

@@ -61,6 +61,10 @@ pub(crate) struct DdgOptions {
   pub test_suite_self_hosted: bool,
   /// Per-request timeout in milliseconds (`timeout = 5000` default).
   pub timeout: u64,
+  /// Test seam: override the DuckDuckGo HTML endpoint with a local fixture.
+  pub endpoint: Option<String>,
+  /// Test seam: override the one-second pause between SERP pages.
+  pub page_sleep_ms: Option<u64>,
 }
 
 /// Why a page fetch did not produce HTML.
@@ -72,54 +76,115 @@ enum FetchError {
   Transport(String),
 }
 
+const DDG_MIN_OPEN_DATE: &str = "1970-01-01";
+
+/// `DdgDateFilter` from `search/v2/ddgsearch.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DdgDateFilter {
+  None,
+  Range(String),
+  Empty,
+}
+
+fn parse_ddg_cdr_date(raw: &str) -> Option<String> {
+  let mut parts = raw.split('/');
+  let month_raw = parts.next()?;
+  let day_raw = parts.next()?;
+  let year_raw = parts.next()?;
+  if parts.next().is_some()
+    || !(1..=2).contains(&month_raw.len())
+    || !(1..=2).contains(&day_raw.len())
+    || year_raw.len() != 4
+    || !month_raw.bytes().all(|b| b.is_ascii_digit())
+    || !day_raw.bytes().all(|b| b.is_ascii_digit())
+    || !year_raw.bytes().all(|b| b.is_ascii_digit())
+  {
+    return None;
+  }
+  let month = month_raw.parse::<u32>().ok()?;
+  let day = day_raw.parse::<u32>().ok()?;
+  let year = year_raw.parse::<i32>().ok()?;
+  if year < 1000 {
+    return None;
+  }
+  let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+  Some(date.format("%Y-%m-%d").to_string())
+}
+
+/// `formatDdgDateFilter` from `search/v2/ddgsearch.ts`, with an injectable
+/// "now" for deterministic open-ended ranges.
+pub(crate) fn format_ddg_date_filter(tbs: Option<&str>, now: chrono::NaiveDate) -> DdgDateFilter {
+  let Some(tbs) = tbs else {
+    return DdgDateFilter::None;
+  };
+  if is_df_tbs(tbs) {
+    return DdgDateFilter::Range(tbs.to_string());
+  }
+  let parts: Vec<&str> = tbs.split(',').collect();
+  if !parts.contains(&"cdr:1") {
+    return DdgDateFilter::None;
+  }
+  let field = |name: &str| {
+    let prefix = format!("{name}:");
+    parts.iter().find_map(|part| part.strip_prefix(&prefix))
+  };
+  let raw_min = field("cd_min");
+  let raw_max = field("cd_max");
+  let has_min = raw_min.is_some_and(|value| !value.is_empty());
+  let has_max = raw_max.is_some_and(|value| !value.is_empty());
+  if !has_min && !has_max {
+    return DdgDateFilter::None;
+  }
+  let parsed_min = has_min.then(|| parse_ddg_cdr_date(raw_min.unwrap_or_default()));
+  let parsed_max = has_max.then(|| parse_ddg_cdr_date(raw_max.unwrap_or_default()));
+  if parsed_min.as_ref().is_some_and(Option::is_none)
+    || parsed_max.as_ref().is_some_and(Option::is_none)
+  {
+    return DdgDateFilter::None;
+  }
+  let from = parsed_min
+    .flatten()
+    .unwrap_or_else(|| DDG_MIN_OPEN_DATE.to_string());
+  let to = parsed_max
+    .flatten()
+    .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
+  if from <= to {
+    DdgDateFilter::Range(format!("{from}..{to}"))
+  } else {
+    DdgDateFilter::Empty
+  }
+}
+
 /// The query string of the first page, from the original's `params`:
 /// `q`, `kp: 1`, the region `kl`, and the `df` date filter.
-fn first_page_params(term: &str, options: &DdgOptions) -> Vec<(String, String)> {
+fn first_page_params_at(
+  term: &str,
+  options: &DdgOptions,
+  now: chrono::NaiveDate,
+) -> Vec<(String, String)> {
   let mut params: Vec<(String, String)> = vec![
     ("q".to_string(), term.to_string()),
     ("kp".to_string(), "1".to_string()),
   ];
   if let Some(location) = options.location.as_deref() {
     params.push(("kl".to_string(), location.to_string()));
-  } else if let (Some(country), Some(lang)) = (options.country.as_deref(), options.lang.as_deref())
-  {
+  } else {
+    let country = options.country.as_deref().unwrap_or("us");
+    let lang = options.lang.as_deref().unwrap_or("en");
     params.push((
       "kl".to_string(),
       format!("{}-{}", country.to_lowercase(), lang.to_lowercase()),
     ));
   }
-  if let Some(tbs) = options.tbs.as_deref()
-    && let Some(range) = ddg_date_filter(tbs)
-  {
+  if let DdgDateFilter::Range(range) = format_ddg_date_filter(options.tbs.as_deref(), now) {
     params.push(("df".to_string(), range));
   }
   params
 }
 
-fn ddg_date_filter(tbs: &str) -> Option<String> {
-  if is_df_tbs(tbs) {
-    return Some(tbs.to_string());
-  }
-  if !tbs.split(',').any(|s| s == "cdr:1") {
-    return None;
-  }
-  let field = |key: &str| {
-    tbs
-      .split(',')
-      .find_map(|s| s.strip_prefix(key))
-      .filter(|s| !s.is_empty())
-  };
-  let (start, end) = (field("cd_min:"), field("cd_max:"));
-  if start.is_none() && end.is_none() {
-    return None;
-  }
-  let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%m/%d/%Y").ok();
-  let from = date(start.unwrap_or("01/01/1970"))?;
-  let to = match end {
-    Some(v) => date(v)?,
-    None => chrono::Utc::now().date_naive(),
-  };
-  (from <= to).then(|| format!("{from}..{to}"))
+#[cfg(test)]
+fn first_page_params(term: &str, options: &DdgOptions) -> Vec<(String, String)> {
+  first_page_params_at(term, options, chrono::Utc::now().date_naive())
 }
 
 /// The original's guard: `["d", "w", "m", "y"].includes(tbs) || tbs.includes("..")`.
@@ -150,16 +215,17 @@ fn init_client() -> Option<reqwest::Client> {
 /// POST the `Next` form. Mirrors the original's undici fetch headers.
 async fn fetch_page(
   client: &reqwest::Client,
+  endpoint: &str,
   first_page: bool,
   params: &[(String, String)],
   user_agent: &str,
   timeout: u64,
 ) -> Result<String, FetchError> {
   let mut request = if first_page {
-    client.get(format!("{HTML_ENDPOINT}?{}", encode_form(params)))
+    client.get(format!("{endpoint}?{}", encode_form(params)))
   } else {
     client
-      .post(HTML_ENDPOINT)
+      .post(endpoint)
       .header(
         reqwest::header::CONTENT_TYPE,
         "application/x-www-form-urlencoded",
@@ -189,24 +255,39 @@ async fn fetch_page(
 }
 
 /// `cleanUrl`: unwrap the `uddg=` redirect target DuckDuckGo wraps organic
-/// results in; anything else passes through untouched.
+/// results in; anything else passes through untouched. `URLSearchParams.get`
+/// decodes the query value once, then the original calls
+/// `decodeURIComponent` on that already-decoded value.
 fn clean_url(href: &str) -> String {
-  let Some(tail) = href.split("uddg=").nth(1) else {
+  if !href.contains("uddg=") {
+    return href.to_string();
+  }
+  let Ok(base) = url::Url::parse("https://duckduckgo.com") else {
     return href.to_string();
   };
-  let value = tail.split('&').next().unwrap_or_default();
-  percent_decode(value)
+  let Ok(parsed) = base.join(href) else {
+    return href.to_string();
+  };
+  let Some(uddg) = parsed
+    .query_pairs()
+    .find_map(|(name, value)| (name == "uddg").then(|| value.into_owned()))
+  else {
+    return href.to_string();
+  };
+  if uddg.is_empty() {
+    return href.to_string();
+  }
+  decode_uri_component(&uddg)
 }
 
-/// Percent-decoding with `URLSearchParams` semantics (`+` decodes to a
-/// space); invalid escapes are kept literally.
-fn percent_decode(value: &str) -> String {
+/// `decodeURIComponent` semantics: percent escapes are decoded, but `+`
+/// stays a literal plus.
+fn decode_uri_component(value: &str) -> String {
   let mut out: Vec<u8> = Vec::with_capacity(value.len());
   let mut chars = value.chars();
   let mut buffer = [0u8; 4];
   while let Some(c) = chars.next() {
     match c {
-      '+' => out.push(b' '),
       '%' => {
         let high = chars.next();
         let low = chars.next();
@@ -354,9 +435,17 @@ fn anti_bot_response(options: &DdgOptions) -> SearchResponse {
 /// returns the same empty response itself.
 pub(crate) async fn ddg_search(term: &str, options: &DdgOptions) -> SearchResponse {
   let empty = SearchResponse::default();
+  let now = chrono::Utc::now().date_naive();
+  let date_filter = format_ddg_date_filter(options.tbs.as_deref(), now);
+  // `formatDdgDateFilter` returns `empty` for a valid date range outside the
+  // supported span; the original returns `{}` without querying DuckDuckGo.
+  if date_filter == DdgDateFilter::Empty {
+    return empty;
+  }
   let Some(client) = init_client() else {
     return empty;
   };
+  let endpoint = options.endpoint.as_deref().unwrap_or(HTML_ENDPOINT);
   let requested = usize::try_from(options.num_results).unwrap_or(usize::MAX);
   // Scoped so the !Send ThreadRng temporary drops before the first await:
   // execute_search requires the backend futures to be Send.
@@ -368,8 +457,13 @@ pub(crate) async fn ddg_search(term: &str, options: &DdgOptions) -> SearchRespon
   let mut results: Vec<WebSearchResult> = Vec::new();
   let mut seen_urls: HashSet<String> = HashSet::new();
   let mut first_page = true;
-  let mut next_page_data: Option<Vec<(String, String)>> = Some(first_page_params(term, options));
+  let mut next_page_data: Option<Vec<(String, String)>> =
+    Some(first_page_params_at(term, options, now));
   let mut anti_bot_retries: u32 = 0;
+  let page_sleep = options
+    .page_sleep_ms
+    .map(Duration::from_millis)
+    .unwrap_or(PAGE_SLEEP);
 
   loop {
     if results.len() >= requested {
@@ -379,7 +473,16 @@ pub(crate) async fn ddg_search(term: &str, options: &DdgOptions) -> SearchRespon
       break;
     };
 
-    match fetch_page(&client, first_page, &params, user_agent, options.timeout).await {
+    match fetch_page(
+      &client,
+      endpoint,
+      first_page,
+      &params,
+      user_agent,
+      options.timeout,
+    )
+    .await
+    {
       Err(FetchError::RateLimit) => {
         // `if (results.length > 0) break; throw new DDGRateLimitError(...)`.
         if !results.is_empty() {
@@ -420,7 +523,7 @@ pub(crate) async fn ddg_search(term: &str, options: &DdgOptions) -> SearchRespon
       }
     }
 
-    tokio::time::sleep(PAGE_SLEEP).await;
+    tokio::time::sleep(page_sleep).await;
   }
 
   if results.is_empty() {
@@ -434,6 +537,10 @@ pub(crate) async fn ddg_search(term: &str, options: &DdgOptions) -> SearchRespon
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
 
   #[test]
   fn first_page_params_mirror_the_original() {
@@ -469,10 +576,56 @@ mod tests {
   }
 
   #[test]
-  fn only_known_date_filters_become_df() {
+  fn date_filter_matches_the_upstream_cases() {
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("fixed date");
     assert_eq!(
-      ddg_date_filter("cdr:1,cd_min:01/02/2024,cd_max:02/29/2024").as_deref(),
-      Some("2024-01-02..2024-02-29")
+      format_ddg_date_filter(Some("d"), now),
+      DdgDateFilter::Range("d".into())
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("w"), now),
+      DdgDateFilter::Range("w".into())
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("2024-01-01..2024-12-31"), now),
+      DdgDateFilter::Range("2024-01-01..2024-12-31".into())
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_min:01/05/2024,cd_max:12/31/2024"), now),
+      DdgDateFilter::Range("2024-01-05..2024-12-31".into())
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_min:01/01/2026"), now),
+      DdgDateFilter::Range("2026-01-01..2026-12-16".into())
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_max:06/30/2025"), now),
+      DdgDateFilter::Range("1970-01-01..2025-06-30".into())
+    );
+    assert_eq!(format_ddg_date_filter(None, now), DdgDateFilter::None);
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1"), now),
+      DdgDateFilter::None
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_min:02/29/2025,cd_max:12/31/2025"), now),
+      DdgDateFilter::None
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_min:01/01/2027"), now),
+      DdgDateFilter::Empty
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_max:12/31/1969"), now),
+      DdgDateFilter::Empty
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("cdr:1,cd_min:12/31/2025,cd_max:01/01/2025"), now),
+      DdgDateFilter::Empty
+    );
+    assert_eq!(
+      format_ddg_date_filter(Some("qdr:w"), now),
+      DdgDateFilter::None
     );
     assert!(is_df_tbs("d"));
     assert!(is_df_tbs("y"));
@@ -500,6 +653,11 @@ mod tests {
       clean_url("https://duckduckgo.com/l/?uddg=https%3A%2F%2Ffirecrawl.dev%2F"),
       "https://firecrawl.dev/"
     );
+    // URLSearchParams decodes once and decodeURIComponent decodes again.
+    assert_eq!(
+      clean_url("//duckduckgo.com/l/?uddg=https%253A%252F%252Fdouble.example%252Fpath"),
+      "https://double.example/path"
+    );
     // No wrapper: pass the href through.
     assert_eq!(
       clean_url("https://example.com/direct"),
@@ -508,47 +666,27 @@ mod tests {
   }
 
   #[test]
-  fn percent_decode_handles_searchparams_semantics() {
+  fn decode_uri_component_keeps_plus_and_invalid_escapes_literal() {
     assert_eq!(
-      percent_decode("https%3A%2F%2Fexample.com%2F"),
+      decode_uri_component("https%3A%2F%2Fexample.com%2F"),
       "https://example.com/"
     );
-    // `+` decodes to a space, like URLSearchParams.
-    assert_eq!(percent_decode("a+b%21"), "a b!");
+    assert_eq!(decode_uri_component("a+b%21"), "a+b!");
     // Invalid escapes survive literally.
-    assert_eq!(percent_decode("100%"), "100%");
-    assert_eq!(percent_decode("%zz"), "%zz");
+    assert_eq!(decode_uri_component("100%"), "100%");
+    assert_eq!(decode_uri_component("%zz"), "%zz");
     // Multi-byte UTF-8 survives.
-    assert_eq!(percent_decode("caf%C3%A9"), "café");
+    assert_eq!(decode_uri_component("caf%C3%A9"), "café");
   }
 
-  /// A trimmed-down `html.duckduckgo.com/html` results page.
-  const SERP_FIXTURE: &str = r##"<html><body>
-    <div class="result web-result">
-      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=1">Example - a</a>
-      <a class="result__snippet" href="#">First result snippet text</a>
-    </div>
-    <div class="result web-result">
-      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ffirecrawl.dev%2F&amp;rut=2">Firecrawl</a>
-      <a class="result__snippet" href="#">Second result snippet text</a>
-    </div>
-    <div class="result web-result">
-      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=3">Duplicate</a>
-      <a class="result__snippet" href="#">A duplicate URL that dedupe drops</a>
-    </div>
-    <div class="result web-result">
-      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fno-snippet.dev%2F">No snippet here</a>
-    </div>
-    <form class="result--more" method="post" action="/html">
-      <input type="hidden" name="s" value="40">
-      <input type="hidden" name="dc" value="20">
-      <input type="hidden" name="x" value="">
-      <input type="submit" class="btn btn--alt" value="Next">
-    </form>
-  </body></html>"##;
+  /// Saved `html.duckduckgo.com/html` normal results page.
+  const SERP_FIXTURE: &str = include_str!("../tests/fixtures/ddg/normal.html");
+  const EMPTY_FIXTURE: &str = include_str!("../tests/fixtures/ddg/empty.html");
+  const MALFORMED_FIXTURE: &str = include_str!("../tests/fixtures/ddg/malformed.html");
+  const ANTIBOT_FIXTURE: &str = include_str!("../tests/fixtures/ddg/antibot.html");
 
   #[test]
-  fn results_are_extracted_and_deduplicated() {
+  fn saved_normal_payload_is_extracted_and_deduplicated() {
     let document = kuchikiki::parse_html()
       .one(SERP_FIXTURE.to_string())
       .document_node;
@@ -567,8 +705,47 @@ mod tests {
           "Firecrawl".to_string(),
           "Second result snippet text".to_string(),
         ),
+        WebSearchResult::new(
+          "https://double.example/path".to_string(),
+          "Double encoded".to_string(),
+          "Double encoded redirect target".to_string(),
+        ),
       ]
     );
+  }
+
+  #[test]
+  fn saved_empty_and_malformed_payloads_fall_back_cleanly() {
+    let empty = kuchikiki::parse_html()
+      .one(EMPTY_FIXTURE.to_string())
+      .document_node;
+    let mut seen = HashSet::new();
+    assert!(
+      extract_results(&empty, &mut seen)
+        .expect("empty page is not anti-bot")
+        .is_empty()
+    );
+    assert!(next_page_form_data(&empty).is_none());
+
+    let malformed = kuchikiki::parse_html()
+      .one(MALFORMED_FIXTURE.to_string())
+      .document_node;
+    let mut seen = HashSet::new();
+    let results = extract_results(&malformed, &mut seen).expect("no anti-bot modal");
+    assert_eq!(
+      results,
+      vec![WebSearchResult::new(
+        "https://valid.example/ok".to_string(),
+        "Valid result".to_string(),
+        "Kept despite malformed neighbours".to_string(),
+      )]
+    );
+    assert!(next_page_form_data(&malformed).is_none());
+
+    let antibot = kuchikiki::parse_html()
+      .one(ANTIBOT_FIXTURE.to_string())
+      .document_node;
+    assert!(extract_results(&antibot, &mut HashSet::new()).is_err());
   }
 
   #[test]
@@ -611,5 +788,100 @@ mod tests {
       Some("https://example.com")
     );
     assert_eq!(web.first().and_then(|result| result.position), Some(1));
+  }
+
+  async fn fixture_server(
+    status: u16,
+    body: &'static str,
+  ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind fixture");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let task = tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let mut buffer = [0_u8; 4096];
+        let _ = stream.read(&mut buffer).await;
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let reply = format!(
+          "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+      }
+    });
+    (endpoint, count, task)
+  }
+
+  fn fixture_options(endpoint: String) -> DdgOptions {
+    DdgOptions {
+      num_results: 2,
+      lang: Some("en".into()),
+      country: Some("us".into()),
+      timeout: 1_000,
+      endpoint: Some(endpoint),
+      page_sleep_ms: Some(0),
+      ..DdgOptions::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn ddg_search_uses_saved_payloads_through_the_fixture_endpoint() {
+    let (endpoint, requests, task) = fixture_server(200, SERP_FIXTURE).await;
+    let response = ddg_search("firecrawl", &fixture_options(endpoint)).await;
+    let web = response.web.expect("web group");
+    assert_eq!(web.len(), 2);
+    assert_eq!(web[0].url, "https://example.com/a");
+    assert_eq!(web[1].url, "https://firecrawl.dev/");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    task.abort();
+
+    let (endpoint, _, task) = fixture_server(200, EMPTY_FIXTURE).await;
+    let response = ddg_search("firecrawl", &fixture_options(endpoint)).await;
+    assert_eq!(response, SearchResponse::default());
+    task.abort();
+
+    let (endpoint, _, task) = fixture_server(200, MALFORMED_FIXTURE).await;
+    let mut options = fixture_options(endpoint);
+    options.num_results = 5;
+    let response = ddg_search("firecrawl", &options).await;
+    let web = response.web.expect("web group");
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].url, "https://valid.example/ok");
+    task.abort();
+
+    let (endpoint, _, task) = fixture_server(429, "Too Many Requests").await;
+    let response = ddg_search("firecrawl", &fixture_options(endpoint)).await;
+    assert_eq!(response, SearchResponse::default());
+    task.abort();
+  }
+
+  #[tokio::test]
+  async fn ddg_search_retries_anti_bot_and_uses_the_test_suite_fallback() {
+    let (endpoint, requests, task) = fixture_server(200, ANTIBOT_FIXTURE).await;
+    let mut options = fixture_options(endpoint);
+    options.test_suite_self_hosted = true;
+    let response = ddg_search("firecrawl", &options).await;
+    let web = response.web.expect("dummy web group");
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].url, "https://example.com");
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    task.abort();
+  }
+
+  #[tokio::test]
+  async fn empty_translated_date_range_does_not_query_duckduckgo() {
+    let (endpoint, requests, task) = fixture_server(200, SERP_FIXTURE).await;
+    let mut options = fixture_options(endpoint);
+    options.tbs = Some("cdr:1,cd_min:01/01/2999".into());
+    let response = ddg_search("firecrawl", &options).await;
+    assert_eq!(response, SearchResponse::default());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    task.abort();
   }
 }

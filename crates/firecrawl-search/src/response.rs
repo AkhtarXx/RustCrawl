@@ -120,6 +120,30 @@ pub struct ImageSearchResult {
   pub highlights: Option<String>,
 }
 
+/// `PaperSearchResult` from `lib/entities.ts`: one paper search hit. The
+/// upstream interface is produced by the hosted paper search hook, so the
+/// contributed-provider path carries the same shape here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaperSearchResult {
+  pub paper_id: String,
+  pub primary_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ids: Option<serde_json::Map<String, serde_json::Value>>,
+  pub title: String,
+  #[serde(rename = "abstract")]
+  pub abstract_text: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub authors: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub created_date: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub update_date: Option<String>,
+  pub score: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub signals: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 /// `SearchV2Response`: the `data` payload of a v2 search response. `tools` and
 /// `skills` are only produced by extension-service hooks, never on the
 /// self-hosted SearXNG path, so they are kept as raw JSON values here.
@@ -130,6 +154,8 @@ pub struct SearchResponse {
   pub tools: Option<Vec<serde_json::Value>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub skills: Option<Vec<serde_json::Value>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub papers: Option<Vec<PaperSearchResult>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub web: Option<Vec<WebSearchResult>>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +227,56 @@ mod tests {
         .get("web")
         .is_some_and(|value| value.as_array().is_some_and(|results| results.is_empty()))
     );
+    Ok(())
+  }
+
+  #[test]
+  fn paper_results_use_upstream_field_names_and_omit_absent_fields()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let paper = PaperSearchResult {
+      paper_id: "1".into(),
+      primary_id: "arxiv:2105.05233".into(),
+      ids: None,
+      title: "Paper".into(),
+      abstract_text: "Abstract".into(),
+      authors: Some(vec!["Ada".into()]),
+      created_date: Some("2024-02-29".into()),
+      update_date: None,
+      score: 0.9,
+      signals: None,
+    };
+    let response = SearchResponse {
+      papers: Some(vec![paper]),
+      ..SearchResponse::default()
+    };
+    let json = serde_json::to_value(&response)?;
+    let papers = json
+      .get("papers")
+      .and_then(serde_json::Value::as_array)
+      .ok_or("papers group")?;
+    let row = papers.first().ok_or("paper row")?;
+    assert_eq!(
+      row.get("paperId").and_then(serde_json::Value::as_str),
+      Some("1")
+    );
+    assert_eq!(
+      row.get("primaryId").and_then(serde_json::Value::as_str),
+      Some("arxiv:2105.05233")
+    );
+    assert_eq!(
+      row.get("abstract").and_then(serde_json::Value::as_str),
+      Some("Abstract")
+    );
+    assert_eq!(
+      row.get("createdDate").and_then(serde_json::Value::as_str),
+      Some("2024-02-29")
+    );
+    assert!(!row.as_object().is_some_and(|object| {
+      object.contains_key("ids")
+        || object.contains_key("updateDate")
+        || object.contains_key("signals")
+        || object.contains_key("abstractText")
+    }));
     Ok(())
   }
 }

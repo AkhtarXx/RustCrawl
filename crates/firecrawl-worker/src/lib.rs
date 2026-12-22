@@ -247,7 +247,13 @@ async fn record_scrape_terminal(
   job_id: &str,
   success: bool,
 ) -> Result<(), WorkerError> {
-  let Some(job) = state.queue.scrape_queue().get_job(job_id).await? else {
+  let Some(job) = state
+    .queue
+    .scrape_queue()
+    .get_job(job_id)
+    .await
+    .map_err(queue_error)?
+  else {
     return Ok(());
   };
   if !matches!(job.name(), "scrape" | "batch_scrape" | "single_urls") {
@@ -261,7 +267,14 @@ async fn record_scrape_terminal(
   {
     if !success {
       // BullMQ emits Failed for transient attempts as well as final failures.
-      if state.queue.scrape_queue().get_job_state(job_id).await? != JobState::Failed {
+      if state
+        .queue
+        .scrape_queue()
+        .get_job_state(job_id)
+        .await
+        .map_err(queue_error)?
+        != JobState::Failed
+      {
         return Ok(());
       }
       state.redis.jobs_qualified_remove(crawl_id, job_id).await?;

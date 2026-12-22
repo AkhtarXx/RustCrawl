@@ -42,11 +42,15 @@ pub use query::{
   build_search_query, get_category_from_url, has_category,
 };
 pub use request::{SearchCategory, SearchRequest, SearchSource};
-pub use response::{ImageSearchResult, NewsSearchResult, SearchResponse, WebSearchResult};
+pub use response::{
+  ImageSearchResult, NewsSearchResult, PaperSearchResult, SearchResponse, WebSearchResult,
+};
 
 use ddg::{DdgOptions, ddg_search};
 pub use searxng::SearchKind;
-use searxng::{SearxngOptions, SearxngQuery, result_key, searxng_search};
+use searxng::{
+  SearxngOptions, SearxngQuery, in_date_range, result_key, searxng_search, searxng_search_legacy,
+};
 
 /// Runs one v2 search request through the provider chain.
 ///
@@ -100,6 +104,10 @@ pub struct SearchQuery {
   pub timeout: u64,
   pub include_domains: Vec<String>,
   pub exclude_domains: Vec<String>,
+  /// `SearchQuery.legacy`: v0/v1 providers return the raw web result list.
+  pub legacy: bool,
+  /// `SearchQuery.page`: 1-based start page for providers that paginate.
+  pub page: Option<u32>,
 }
 
 /// The provider dispatch, ported from `search/v2/index.ts` with the two
@@ -151,11 +159,26 @@ async fn provider_dispatch(
         .unwrap_or_default(),
     )
   };
-  let (web, images, news) = tokio::join!(web, images, news);
+  let papers = async {
+    if !sources
+      .iter()
+      .any(|source| matches!(source, SearchSource::Papers))
+    {
+      return None;
+    }
+    Some(
+      dispatch_source(config, &query, SearchKind::Papers)
+        .await
+        .papers
+        .unwrap_or_default(),
+    )
+  };
+  let (web, images, news, papers) = tokio::join!(web, images, news, papers);
   SearchResponse {
     web,
     images,
     news,
+    papers,
     ..Default::default()
   }
 }
@@ -163,12 +186,12 @@ async fn provider_dispatch(
 async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind) -> SearchResponse {
   let started = Instant::now();
   let budget = Duration::from_millis(query.timeout);
-  let mut contributed = providers::contributed().peekable();
+  let mut contributed = providers::enabled(kind).into_iter().peekable();
   let dated = query
     .tbs
     .as_deref()
     .is_some_and(|value| value.starts_with("cdr:1,"));
-  let mut searxng = true;
+  let mut searxng = !matches!(kind, SearchKind::Papers);
   let mut ddg = matches!(kind, SearchKind::Web) && !dated;
 
   loop {
@@ -180,7 +203,10 @@ async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind)
     provider_query.timeout = u64::try_from(remaining.as_millis())
       .unwrap_or(u64::MAX)
       .max(1);
-    let priority = contributed.peek().map(|entry| entry.0).unwrap_or(i32::MIN);
+    let priority = contributed
+      .peek()
+      .map(|provider| provider.priority())
+      .unwrap_or(i32::MIN);
     if searxng && priority <= 50 {
       searxng = false;
       // SearXNG applies its deadline per page and returns the pages it
@@ -196,10 +222,11 @@ async fn dispatch_source(config: &Config, query: &SearchQuery, kind: SearchKind)
       {
         return response;
       }
-    } else if let Some((_, provider)) = contributed.next() {
-      // The generic extension result schema cannot prove date filtering.
-      // Keep authoritative calendar filtering on the built-in path.
-      if dated || !provider.enabled(kind) {
+    } else if let Some(provider) = contributed.next() {
+      // Web and image results carry no publication date, so a calendar range
+      // cannot be proven on a generic extension response. News and paper
+      // results do carry dates and are filtered locally below.
+      if dated && matches!(kind, SearchKind::Web | SearchKind::Images) {
         continue;
       }
       if let Ok(Some(response)) =
@@ -245,11 +272,33 @@ fn contributed_result(
     }
     SearchKind::News => {
       let mut news = response.news?;
-      news.retain(|item| permitted(item.url.as_deref()));
+      news.retain(|item| {
+        permitted(item.url.as_deref())
+          && query
+            .tbs
+            .as_deref()
+            .is_none_or(|tbs| in_date_range(tbs, item.date.as_deref()))
+      });
       if news.is_empty() {
         return None;
       }
       out.news = Some(news);
+    }
+    SearchKind::Papers => {
+      let mut papers = response.papers?;
+      if let Some(tbs) = query.tbs.as_deref() {
+        papers.retain(|paper| {
+          let date = paper
+            .created_date
+            .as_deref()
+            .or(paper.update_date.as_deref());
+          in_date_range(tbs, date)
+        });
+      }
+      if papers.is_empty() {
+        return None;
+      }
+      out.papers = Some(papers);
     }
   }
   Some(out)
@@ -266,6 +315,34 @@ async fn searxng_provider(
 ) -> Option<SearchResponse> {
   config.searxng_endpoint.as_ref()?;
   tracing::info!("Using searxng-compatible search backend");
+  if query.legacy {
+    if !matches!(kind, SearchKind::Web) {
+      return None;
+    }
+    let results = searxng_search_legacy(
+      config,
+      SearxngQuery {
+        query: query.query.clone(),
+        options: SearxngOptions {
+          kind: SearchKind::Web,
+          num_results: query.num_results,
+          tbs: query.tbs.clone(),
+          filter: query.filter.clone(),
+          lang: query.lang.clone(),
+          country: query.country.clone(),
+          location: query.location.clone(),
+          safe: None,
+          page: query.page,
+          include_domains: query.include_domains.clone(),
+          exclude_domains: query.exclude_domains.clone(),
+          timeout: Some(query.timeout),
+          legacy: true,
+        },
+      },
+    )
+    .await;
+    return (!results.is_empty()).then(|| SearchResponse::with_web(results));
+  }
   let answer = searxng_search(
     config,
     SearxngQuery {
@@ -279,10 +356,11 @@ async fn searxng_provider(
         country: query.country.clone(),
         location: query.location.clone(),
         safe: query.safe,
-        page: None,
+        page: query.page,
         include_domains: query.include_domains.clone(),
         exclude_domains: query.exclude_domains.clone(),
         timeout: Some(query.timeout),
+        legacy: false,
       },
     },
   )
@@ -301,13 +379,20 @@ async fn duckduckgo_provider(config: &Config, query: &SearchQuery) -> Option<Sea
       tbs: query.tbs.clone(),
       lang: query.lang.clone(),
       country: query.country.clone(),
-      location: query.location.clone(),
+      // `providers.ts` does not forward `location` to `ddgSearch`.
+      location: None,
       test_suite_self_hosted: config.test_suite_self_hosted,
       timeout: query.timeout,
+      endpoint: None,
+      page_sleep_ms: None,
     },
   )
   .await;
-  let web = filter_web_by_domains(answer.web.unwrap_or_default(), query);
+  let web = answer.web.unwrap_or_default();
+  if query.legacy {
+    return (!web.is_empty()).then(|| SearchResponse::with_web(web));
+  }
+  let web = filter_web_by_domains(web, query);
   (!web.is_empty()).then(|| SearchResponse::with_web(web))
 }
 
@@ -344,11 +429,14 @@ where
   let limit = request.limit;
   let num_results_buffer = limit.saturating_mul(2);
   // execute.ts only dispatches when a core search source (web/images/news)
-  // was requested; the schema-constrained source enum holds no other types.
+  // was requested; papers is routed the same way for contributed providers.
   let has_core_sources = request.sources.iter().any(|source| {
     matches!(
       source,
-      SearchSource::Web { .. } | SearchSource::Images | SearchSource::News { .. }
+      SearchSource::Web { .. }
+        | SearchSource::Images
+        | SearchSource::News { .. }
+        | SearchSource::Papers
     )
   });
   tracing::info!("Searching for results");
@@ -412,6 +500,8 @@ where
       timeout: request.timeout,
       include_domains,
       exclude_domains,
+      legacy: false,
+      page: None,
     })
     .await
   } else {
@@ -451,6 +541,7 @@ where
   truncate_group(&mut response.web, limit);
   truncate_group(&mut response.news, limit);
   truncate_group(&mut response.images, limit);
+  truncate_group(&mut response.papers, limit);
 
   response
 }
@@ -880,6 +971,8 @@ mod tests {
       timeout: 5_000,
       include_domains: Vec::new(),
       exclude_domains: Vec::new(),
+      legacy: false,
+      page: None,
     }
   }
 
@@ -895,6 +988,58 @@ mod tests {
         .await
         .is_none()
     );
+  }
+
+  #[tokio::test]
+  async fn searxng_provider_legacy_returns_the_web_list_or_null()
+  -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await?;
+      let mut buffer = [0_u8; 4096];
+      let _ = stream.read(&mut buffer).await?;
+      let body =
+        r#"{"results":[{"url":"https://example.com/legacy","title":"Legacy","content":"Text"}]}"#;
+      stream
+        .write_all(
+          format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          )
+          .as_bytes(),
+        )
+        .await?;
+      Ok::<_, std::io::Error>(String::from_utf8_lossy(&buffer).to_string())
+    });
+    let mut config = Config::from_env();
+    config.searxng_endpoint = Some(endpoint);
+    config.searxng_engines = None;
+    config.searxng_categories = None;
+    let query = SearchQuery {
+      legacy: true,
+      page: Some(1),
+      include_domains: vec!["excluded.example".to_string()],
+      ..plain_query()
+    };
+    let response = searxng_provider(&config, &query, SearchKind::Web)
+      .await
+      .ok_or("legacy response")?;
+    let web = response.web.ok_or("web group")?;
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].url, "https://example.com/legacy");
+    let request = server.await??;
+    assert!(request.contains("pageno=1"), "{request}");
+    assert!(!request.contains("safesearch"), "{request}");
+    assert!(!request.contains("exclude_domains"), "{request}");
+    assert!(
+      searxng_provider(&config, &query, SearchKind::News)
+        .await
+        .is_none()
+    );
+    Ok(())
   }
 
   #[test]

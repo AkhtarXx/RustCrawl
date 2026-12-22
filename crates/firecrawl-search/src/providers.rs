@@ -1,4 +1,10 @@
 //! Search providers contributed by the embedding service during startup.
+//!
+//! Mirrors the registry portion of `service/search-providers.ts` and the
+//! built-in contract of `search/providers.ts`: every registered provider is
+//! kept in registration order for [`all`] and [`get`], while [`enabled`]
+//! filters by the provider's `enabled(source)` at call time and sorts by
+//! priority descending with registration order breaking ties.
 use crate::{SearchKind, SearchQuery, SearchResponse};
 use std::{future::Future, pin::Pin, sync::OnceLock};
 
@@ -13,6 +19,7 @@ pub trait SearchProvider: Send + Sync {
 
 struct Entry {
   priority: i32,
+  order: usize,
   provider: Box<dyn SearchProvider>,
 }
 
@@ -39,22 +46,51 @@ pub fn install(providers: Vec<Box<dyn SearchProvider>>) -> Result<(), InstallErr
       }
     }
   }
-  for provider in providers {
+  for (order, provider) in providers.into_iter().enumerate() {
     entries.push(Entry {
       priority: provider.priority(),
+      order,
       provider,
     });
   }
-  entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
+  entries.sort_by(|a, b| {
+    b.priority
+      .cmp(&a.priority)
+      .then_with(|| a.order.cmp(&b.order))
+  });
   PROVIDERS
     .set(entries)
     .map_err(|_| InstallError::AlreadyInstalled)
 }
 
-pub(crate) fn contributed() -> impl Iterator<Item = (i32, &'static dyn SearchProvider)> {
+/// Every registered contributed provider in registration order, without
+/// evaluating `enabled()`.
+pub fn all() -> Vec<&'static dyn SearchProvider> {
+  let mut entries: Vec<&Entry> = PROVIDERS.get().into_iter().flatten().collect();
+  entries.sort_by_key(|entry| entry.order);
+  entries
+    .into_iter()
+    .map(|entry| entry.provider.as_ref())
+    .collect()
+}
+
+/// Registered providers whose `enabled(source)` is true at call time, sorted
+/// by priority descending with registration order breaking ties.
+pub fn enabled(source: SearchKind) -> Vec<&'static dyn SearchProvider> {
   PROVIDERS
     .get()
     .into_iter()
     .flatten()
-    .map(|entry| (entry.priority, entry.provider.as_ref()))
+    .filter(|entry| entry.provider.enabled(source))
+    .map(|entry| entry.provider.as_ref())
+    .collect()
+}
+
+/// The registered provider for `name`, whether currently enabled or not.
+pub fn get(name: &str) -> Option<&'static dyn SearchProvider> {
+  PROVIDERS
+    .get()?
+    .iter()
+    .find(|entry| entry.provider.name() == name)
+    .map(|entry| entry.provider.as_ref())
 }

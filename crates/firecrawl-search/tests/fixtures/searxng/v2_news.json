@@ -1,0 +1,15 @@
+{
+  "results": [
+    {"url": "https://news.example/dated", "title": "Dated News", "content": "Summary", "category": "news", "publishedDate": "2026-12-16T10:00:00Z"},
+    {"url": "https://news.example/snake", "title": "Snake Date", "content": "Summary", "category": "news", "published_date": "2026-12-17"},
+    {"url": "https://news.example/date-alias", "title": "Date Alias", "content": "Summary", "category": "news", "date": "2026-12-18"},
+    {"url": "https://news.example/undated", "title": "Undated News", "content": "Summary", "category": "news"},
+    {"url": "https://news.example/unclassified-dated", "title": "Hacker News", "content": "Summary", "category": "", "publishedDate": "2026-12-17T12:00:00Z"},
+    {"url": "https://news.example/unclassified-undated", "title": "Unknown", "content": "Summary"},
+    {"url": "https://news.example/general", "title": "General", "content": "Summary", "category": "general", "publishedDate": "2026-12-16"},
+    {"url": "https://news.example/no-title", "content": "Summary", "category": "news", "publishedDate": "2026-12-16"},
+    {"title": "Missing URL", "content": "Summary", "category": "news", "publishedDate": "2026-12-16"},
+    {"url": "https://news.example/image", "title": "With Image", "content": "Summary", "category": "news", "publishedDate": "2026-12-16", "img_src": "https://cdn.example/image.jpg", "width": 640, "height": 480},
+    {"url": "https://news.example/thumbnail", "title": "With Thumbnail", "content": "Summary", "category": "news", "publishedDate": "2026-12-16", "thumbnail": "https://cdn.example/thumb.jpg", "img_src": "not-a-url"}
+  ]
+}
