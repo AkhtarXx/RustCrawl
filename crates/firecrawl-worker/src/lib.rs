@@ -126,6 +126,8 @@ pub(crate) struct ScrapeJobSpec<'a> {
   pub crawler_options: Option<&'a Value>,
   /// `isCrawlSourceScrape`: this is the crawl's start page.
   pub is_source: bool,
+  /// The originating request context (`ctx` on the job payload), when known.
+  pub ctx: Option<&'a Value>,
 }
 
 /// Builds a `ScrapeJobData`-shaped payload on the wire from
@@ -141,6 +143,7 @@ pub(crate) fn build_scrape_job_value(spec: ScrapeJobSpec<'_>) -> Value {
     origin,
     crawler_options,
     is_source,
+    ctx,
   } = spec;
   let mut internal = internal.clone();
   if !internal.is_object() {
@@ -173,6 +176,11 @@ pub(crate) fn build_scrape_job_value(spec: ScrapeJobSpec<'_>) -> Value {
     && let Some(fields) = value.as_object_mut()
   {
     fields.insert("sitemap_url".to_string(), json!(url));
+  }
+  if let Some(ctx) = ctx
+    && let Some(fields) = value.as_object_mut()
+  {
+    fields.insert("ctx".to_string(), ctx.clone());
   }
   value
 }
@@ -522,6 +530,7 @@ mod tests {
       origin: Some("api"),
       crawler_options: None,
       is_source: false,
+      ctx: None,
     });
     // `mode` is the required discriminator; `job_name()` derives
     // `batch_scrape` from it plus the present `crawl_id`.
@@ -565,6 +574,7 @@ mod tests {
       origin: None,
       crawler_options: None,
       is_source: false,
+      ctx: None,
     });
     assert_eq!(value.get("mode"), Some(&json!("kickoff_sitemap")));
     assert_eq!(
@@ -587,6 +597,7 @@ mod tests {
       origin: None,
       crawler_options: None,
       is_source: false,
+      ctx: None,
     });
     let internal = value
       .get("internalOptions")
@@ -715,6 +726,7 @@ mod tests {
       origin: Some("api"),
       crawler_options: Some(&json!({})),
       is_source: false,
+      ctx: None,
     });
     let job = enqueue_job_and_fetch(&state, value).await?;
     let before = firecrawl_telemetry::render_prometheus();
@@ -791,6 +803,7 @@ mod tests {
       origin: Some("api"),
       crawler_options: Some(&json!({})),
       is_source: false,
+      ctx: None,
     });
     let job = enqueue_job_and_fetch(&state, value).await?;
     let retry_job = job.clone();

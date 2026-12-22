@@ -20,6 +20,9 @@ use firecrawl_scrape::meta::Engine;
 use firecrawl_telemetry::opentelemetry::KeyValue;
 use firecrawl_types::error::ScrapeFailure;
 use firecrawl_types::error_transport::TransportedFailure;
+use firecrawl_types::request_context::{
+  RequestContext, crawl_context, job_context, scope, stored_zero_data_retention,
+};
 use firecrawl_types::{Document, ScrapeOptions};
 
 use crate::WorkerError;
@@ -94,6 +97,9 @@ pub(crate) struct ScrapeJobInput {
   /// W3C trace context serialized by the API (the original's
   /// `job.data.traceContext`), now riding the internal options in this port.
   pub trace_context: Option<firecrawl_telemetry::SerializedTraceContext>,
+  /// The request context the job runs under, recovered from the payload's
+  /// `ctx` or its legacy fields via `job_context`.
+  pub request_context: RequestContext,
 }
 
 impl ScrapeJobInput {
@@ -124,15 +130,24 @@ impl ScrapeJobInput {
           .get("traceContext")
           .and_then(|value| serde_json::from_value(value.clone()).ok())
       });
-    let zero_data_retention = data
-      .get("zeroDataRetention")
-      .and_then(Value::as_bool)
+    let request_context = job_context(data);
+    // Nested `ctx.zeroDataRetention` wins over the legacy top-level and
+    // internal-options spellings, like `storedZeroDataRetention`.
+    let zero_data_retention = stored_zero_data_retention(data)
       .or_else(|| internal.get("zeroDataRetention").and_then(Value::as_bool))
       .unwrap_or(false);
+    let team_id = data
+      .get("ctx")
+      .and_then(|ctx| ctx.get("teamId"))
+      .and_then(Value::as_str)
+      .filter(|team| !team.is_empty())
+      .map(str::to_string)
+      .or_else(|| value_str(data, &["team_id", "teamId"]).filter(|team| !team.is_empty()))
+      .unwrap_or_default();
     Ok(Self {
       url,
       options,
-      team_id: value_str_or(data, &["team_id", "teamId"], ""),
+      team_id,
       crawl_id: value_str(data, &["crawl_id", "crawlId"]),
       origin: value_str(data, &["origin"]),
       sitemap_url: value_str(data, &["sitemapUrl", "sitemap_url"]),
@@ -151,6 +166,7 @@ impl ScrapeJobInput {
       zero_data_retention,
       trace_context,
       internal,
+      request_context,
     })
   }
 }
@@ -396,18 +412,22 @@ pub(crate) async fn process_scrape_job(
   let trace_context = input.trace_context.clone();
   let zero_data_retention = input.zero_data_retention;
   let options = input.options.clone();
-  let outcome = Box::pin(firecrawl_telemetry::with_zero_data_retention(
-    zero_data_retention,
-    firecrawl_telemetry::with_trace_context_async(
-      trace_context.as_ref(),
-      firecrawl_telemetry::with_span_result(
-        "scrape.job",
-        attributes,
-        process_scrape_job_scoped(
-          Arc::clone(&state),
-          job_id.clone(),
-          input,
-          Arc::clone(&delay),
+  let request_context = input.request_context.clone();
+  let outcome = Box::pin(scope(
+    request_context,
+    firecrawl_telemetry::with_zero_data_retention(
+      zero_data_retention,
+      firecrawl_telemetry::with_trace_context_async(
+        trace_context.as_ref(),
+        firecrawl_telemetry::with_span_result(
+          "scrape.job",
+          attributes,
+          process_scrape_job_scoped(
+            Arc::clone(&state),
+            job_id.clone(),
+            input,
+            Arc::clone(&delay),
+          ),
         ),
       ),
     ),
@@ -471,6 +491,19 @@ async fn process_scrape_job_scoped(
     }
     if let Some(sc) = sc {
       let value = serde_json::to_value(&sc).map_err(|err| retryable_error(format!("{err}")))?;
+      // Recover crawl-scoped context from the stored crawl (its `ctx` or the
+      // legacy fields) and let it supply a missing team or ZDR flag.
+      let stored_ctx = crawl_context(&value);
+      if input.team_id.is_empty() && !stored_ctx.team_id.is_empty() {
+        input.team_id = stored_ctx.team_id.clone();
+      }
+      if !input.zero_data_retention
+        && (stored_zero_data_retention(&value).unwrap_or(stored_ctx.zero_data_retention)
+          || stored_ctx.zero_data_retention)
+      {
+        input.zero_data_retention = true;
+        input.request_context.zero_data_retention = true;
+      }
       let cancelled = value
         .get("cancelled")
         .and_then(Value::as_bool)
@@ -825,10 +858,16 @@ async fn finish_scrape_job(
 
     // Page webhooks describe the scrape. The worker records crawl completion
     // separately once BullMQ has stored the result.
-    let team_id = stored
-      .get("team_id")
-      .and_then(Value::as_str)
-      .unwrap_or_default();
+    let stored_ctx = crawl_context(stored);
+    let team_id = if stored_ctx.team_id.is_empty() {
+      stored
+        .get("team_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+    } else {
+      stored_ctx.team_id
+    };
     let document_value = serde_json::to_value(&document).unwrap_or(Value::Null);
     let event = if input.crawler_options.is_some() {
       WebhookEvent::CrawlPage
@@ -838,7 +877,7 @@ async fn finish_scrape_job(
     spawn_webhook_event(
       &state.config,
       input.webhook.as_ref(),
-      team_id,
+      &team_id,
       &crawl_id,
       WebhookPayload {
         event,
@@ -899,11 +938,17 @@ async fn enqueue_discovered_jobs(
     .get("internalOptions")
     .cloned()
     .unwrap_or_else(|| json!({}));
-  let team_id = stored
-    .get("team_id")
-    .and_then(Value::as_str)
-    .unwrap_or_default()
-    .to_string();
+  let stored_ctx = crawl_context(&stored);
+  let team_id = if stored_ctx.team_id.is_empty() {
+    stored
+      .get("team_id")
+      .and_then(Value::as_str)
+      .unwrap_or_default()
+      .to_string()
+  } else {
+    stored_ctx.team_id
+  };
+  let job_ctx = stored.get("ctx").cloned();
   let is_crawl = stored
     .get("crawlerOptions")
     .map(|value| !value.is_null())
@@ -949,6 +994,7 @@ async fn enqueue_discovered_jobs(
         origin: input.origin.as_deref(),
         crawler_options: crawler_options.as_ref(),
         is_source: false,
+        ctx: job_ctx.as_ref(),
       },
       20,
     )
@@ -1158,6 +1204,50 @@ mod tests {
       parsed.payload["processing"]["estimatedRemainingSeconds"],
       json!(840)
     );
+  }
+
+  #[test]
+  fn scrape_job_context_uses_stored_ctx_and_legacy_fallbacks() {
+    let with_ctx = json!({
+      "mode": "single_urls",
+      "url": "https://example.com/a",
+      "team_id": "legacy-team",
+      "zeroDataRetention": false,
+      "internalOptions": {},
+      "ctx": {
+        "teamId": "ctx-team",
+        "zeroDataRetention": true,
+        "traceId": "trace-ctx"
+      }
+    });
+    let input = ScrapeJobInput::parse(&with_ctx).expect("job parses");
+    assert_eq!(input.team_id, "ctx-team");
+    assert!(input.zero_data_retention);
+    assert_eq!(input.request_context.team_id, "ctx-team");
+    assert!(input.request_context.zero_data_retention);
+    assert_eq!(input.request_context.trace_id, "trace-ctx");
+
+    let legacy = json!({
+      "mode": "single_urls",
+      "url": "https://example.com/b",
+      "team_id": "legacy-team",
+      "zeroDataRetention": true,
+      "internalOptions": {}
+    });
+    let input = ScrapeJobInput::parse(&legacy).expect("legacy job parses");
+    assert_eq!(input.team_id, "legacy-team");
+    assert!(input.zero_data_retention);
+    assert_eq!(input.request_context.team_id, "legacy-team");
+    assert!(input.request_context.zero_data_retention);
+
+    let crawl = json!({
+      "team_id": "crawl-team",
+      "ctx": { "teamId": "crawl-ctx-team", "zeroDataRetention": true }
+    });
+    let crawl_ctx = crawl_context(&crawl);
+    assert_eq!(crawl_ctx.team_id, "crawl-ctx-team");
+    assert!(crawl_ctx.zero_data_retention);
+    assert_eq!(stored_zero_data_retention(&crawl), Some(true));
   }
 
   #[test]

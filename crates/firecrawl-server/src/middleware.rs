@@ -23,8 +23,11 @@ use firecrawl_types::options::ValidationIssue;
 use firecrawl_types::{Config, ScrapeFailure};
 use uuid::Uuid;
 
+use crate::request_context::{
+  Caller, RequestContext, RequestFacts, current, request_context, scope,
+};
 use crate::responses::ErrorResponse;
-use crate::state::AppState;
+use crate::state::{AppState, TEAM_ID};
 
 // ---------------------------------------------------------------------------
 // Bearer auth, ported from the original's fixed-key check plus the
@@ -64,30 +67,70 @@ pub fn secrets_match(provided: Option<&str>, expected: Option<&str>) -> bool {
   }
 }
 
-/// The v2 auth check. When `TEST_API_KEY` is configured the request must
-/// carry `Authorization: Bearer <key>`; refusals keep the original bodies
-/// ("Unauthorized: Token missing" / "Unauthorized: Invalid token"). When no
-/// key is configured every request is admitted under team `"bypass"`, like
-/// the original's `openAuth()` and the local server's keyless routes.
-pub fn check_auth(config: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
+/// The core auth identity resolved from configuration and request headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreAuth {
+  pub caller: Caller,
+  /// True when the request presented the configured `TEST_API_KEY`; false
+  /// for open/public self-host requests.
+  pub authenticated: bool,
+}
+
+/// Resolves the core auth identity. When `TEST_API_KEY` is configured the
+/// request must carry `Authorization: Bearer <key>`; refusals keep the
+/// original bodies ("Unauthorized: Token missing" / "Unauthorized: Invalid
+/// token"). When no key is configured every request is admitted under the
+/// self-hosted `bypass` team, like the original's `openAuth()`.
+pub fn resolve_core_auth(config: &Config, headers: &HeaderMap) -> Result<CoreAuth, ApiError> {
   let Some(expected) = config
     .test_api_key
     .as_deref()
     .filter(|key| !key.trim().is_empty())
   else {
-    return Ok(());
+    return Ok(CoreAuth {
+      caller: Caller {
+        team_id: TEAM_ID.to_string(),
+      },
+      authenticated: false,
+    });
   };
   match bearer_token(headers) {
     None => Err(ApiError::Plain {
       status: StatusCode::UNAUTHORIZED,
       message: "Unauthorized: Token missing".to_string(),
     }),
-    Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+    Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(CoreAuth {
+      caller: Caller {
+        team_id: TEAM_ID.to_string(),
+      },
+      authenticated: true,
+    }),
     Some(_) => Err(ApiError::Plain {
       status: StatusCode::UNAUTHORIZED,
       message: "Unauthorized: Invalid token".to_string(),
     }),
   }
+}
+
+/// The v2 auth check. When `TEST_API_KEY` is configured the request must
+/// carry `Authorization: Bearer <key>`; refusals keep the original bodies
+/// ("Unauthorized: Token missing" / "Unauthorized: Invalid token"). When no
+/// key is configured every request is admitted under team `"bypass"`, like
+/// the original's `openAuth()` and the local server's keyless routes.
+pub fn check_auth(config: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
+  resolve_core_auth(config, headers).map(|_| ())
+}
+
+/// The request's distributed trace / request id: the trimmed `x-request-id`
+/// header (bounded to 128 characters) or a fresh UUIDv7.
+pub fn request_trace_id(headers: &HeaderMap) -> String {
+  headers
+    .get("x-request-id")
+    .and_then(|value| value.to_str().ok())
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .map(|value| value.chars().take(128).collect::<String>())
+    .unwrap_or_else(|| Uuid::now_v7().to_string())
 }
 
 /// The main Redis connection manager (`REDIS_URL`), shared by the
@@ -128,21 +171,53 @@ async fn open_redis(url: &str) -> Result<redis::aio::ConnectionManager, redis::R
 // and `noLimits` in `service/defaults.ts`), so neither does this.
 // ---------------------------------------------------------------------------
 
-/// The auth middleware of the v2 routes.
+/// The auth middleware of the v2 routes. On success it resolves the core
+/// auth identity and makes sure the handler runs inside a [`RequestContext`]
+/// carrying that caller (unless the service HTTP layer already resolved a
+/// service-contributed caller), the request trace id and shared request state.
 pub async fn auth_mw(
   State(state): State<std::sync::Arc<AppState>>,
-  req: Request,
+  mut req: Request,
   next: Next,
 ) -> Response {
-  if let Err(error) = check_auth(&state.config, req.headers()) {
-    tracing::warn!(
-      method = %req.method(),
-      path = req.uri().path(),
-      "Auth denied"
-    );
-    return error.into_response();
+  let core_auth = match resolve_core_auth(&state.config, req.headers()) {
+    Ok(auth) => auth,
+    Err(error) => {
+      tracing::warn!(
+        method = %req.method(),
+        path = req.uri().path(),
+        "Auth denied"
+      );
+      return error.into_response();
+    }
+  };
+  let service_caller = req.extensions().get::<Caller>().cloned();
+  let trace_id = request_trace_id(req.headers());
+  let mut ctx = current()
+    .or_else(|| req.extensions().get::<RequestContext>().cloned())
+    .unwrap_or_else(|| {
+      request_context(RequestFacts {
+        team_id: core_auth.caller.team_id.clone(),
+        trace_id: Some(trace_id.clone()),
+        request_id: Some(trace_id.clone()),
+        ..RequestFacts::default()
+      })
+    });
+  if service_caller.is_none() {
+    ctx = ctx.with_team(&core_auth.caller.team_id);
+    req.extensions_mut().insert(core_auth.caller.clone());
   }
-  next.run(req).await
+  if ctx.trace_id.is_empty() {
+    ctx.trace_id = trace_id.clone();
+  }
+  if ctx.request_id.is_none() {
+    ctx.request_id = Some(trace_id);
+  }
+  if ctx.owner.is_empty() {
+    ctx.owner = ctx.team_id.clone();
+  }
+  req.extensions_mut().insert(ctx.clone());
+  scope(ctx, next.run(req)).await
 }
 
 /// Admin key middleware, ported from `adminAuth` in `lib/admin-auth.ts`:

@@ -82,7 +82,11 @@ pub fn build_router_with_service(mut state: AppState, service: &Service) -> Rout
       .map(|(_, definition)| (definition.method, definition.path))
       .collect::<Vec<_>>(),
   );
-  let app = crate::service::http::install_service_http(core, Arc::new(service.clone()));
+  let app = crate::service::http::install_service_http_with_config(
+    core,
+    Arc::new(service.clone()),
+    Some(state.config.clone()),
+  );
   let app = app.layer(from_fn_with_state(
     (state.clone(), contributed),
     contributed_route_auth_mw,
