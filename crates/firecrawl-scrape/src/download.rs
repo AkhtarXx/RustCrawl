@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use firecrawl_types::ScrapeFailure;
+use firecrawl_types::net::GuardedSendError;
 
 use crate::meta::ScrapeMeta;
 
@@ -68,7 +69,7 @@ pub async fn fetch_file_to_buffer(
   while let Some(chunk) = response
     .chunk()
     .await
-    .map_err(|error| classify_download_error(&error, meta))?
+    .map_err(|error| classify_download_error(&GuardedSendError::from(error), meta))?
   {
     if let Some(max_size) = max_size
       && (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_size
@@ -164,7 +165,7 @@ async fn write_download_to_temp(
   while let Some(chunk) = response
     .chunk()
     .await
-    .map_err(|error| classify_download_error(&error, meta))?
+    .map_err(|error| classify_download_error(&GuardedSendError::from(error), meta))?
   {
     if let Some(max_size) = max_size {
       written = written.saturating_add(chunk.len() as u64);
@@ -232,15 +233,21 @@ fn response_content_type(response: &reqwest::Response) -> Option<String> {
 /// codes, DNS failures `DNSResolutionError`, TLS certificate failures
 /// `SSLError`, and connection resets `ERR_CONNECTION_RESET`. Anything else
 /// stays an unexpected engine error.
-fn classify_download_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeFailure {
+fn classify_download_error(error: &GuardedSendError, meta: &ScrapeMeta) -> ScrapeFailure {
   if error.is_timeout() {
     return ScrapeFailure::site("ERR_TIMED_OUT");
   }
-  let causes = firecrawl_types::net::error_causes(error);
+  let causes = error.causes();
   let lowered = causes.to_ascii_lowercase();
-  // The guard refuses inside DNS resolution, which is not a DNS failure.
-  if causes.contains(firecrawl_types::net::INSECURE_CONNECTION) {
-    return ScrapeFailure::Unknown { inner: causes };
+  // The guard refuses inside DNS resolution or while following a redirect,
+  // which is not a DNS failure.
+  if error.is_refused() || causes.contains(firecrawl_types::net::INSECURE_CONNECTION) {
+    let inner = if causes.is_empty() {
+      error.to_string()
+    } else {
+      causes
+    };
+    return ScrapeFailure::Unknown { inner };
   }
   if lowered.contains("refused") || lowered.contains("unreachable") {
     return ScrapeFailure::site("ERR_CONNECT_REFUSED");
@@ -266,7 +273,11 @@ fn classify_download_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeF
     return ScrapeFailure::site("ERR_CONNECTION_RESET");
   }
   ScrapeFailure::Unknown {
-    inner: format!("{error}: {causes}"),
+    inner: if causes.is_empty() {
+      error.to_string()
+    } else {
+      format!("{error}: {causes}")
+    },
   }
 }
 

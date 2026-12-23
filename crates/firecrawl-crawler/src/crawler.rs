@@ -22,7 +22,7 @@ use url::Url;
 use crate::lock;
 use crate::markdown::is_markdown_content_type;
 use crate::options::{CrawlerOptions, SitemapMode};
-use firecrawl_types::net::GuardedClient;
+use firecrawl_types::net::{GuardedClient, GuardedSendError};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::robots::{RobotsTxtChecker, create_robots_checker, fetch_robots_txt};
@@ -848,7 +848,7 @@ impl Crawler {
       Ok(body) => body,
       Err(error) => {
         tracing::debug!(method = "getLinks", url, error = %error, "Page body read failed");
-        return Err(page_fetch_failure(error));
+        return Err(page_fetch_failure(GuardedSendError::from(error)));
       }
     };
     Ok((content_type, body))
@@ -1297,7 +1297,7 @@ fn link_host_is(link: &str, hostname: &str) -> bool {
 
 /// Maps a page-fetch failure to the scrape taxonomy: timeouts surface as
 /// scrape timeouts, everything else as the fetch engine failing.
-fn page_fetch_failure(error: reqwest::Error) -> ScrapeFailure {
+fn page_fetch_failure(error: GuardedSendError) -> ScrapeFailure {
   if error.is_timeout() {
     ScrapeFailure::Timeout { processing: None }
   } else {

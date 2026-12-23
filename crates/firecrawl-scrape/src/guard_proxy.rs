@@ -561,6 +561,35 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn guard_proxy_with_upstream_rejects_private_hostnames_before_dialing() {
+    let blocked = [
+      ("private.example", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+      (
+        "private-net.example",
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+      ),
+      ("loopback.example", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+      (
+        "metadata.example",
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+      ),
+    ];
+    for (host, address) in blocked {
+      let rules = rules_with_lookup(
+        false,
+        upstream_at(9),
+        ControlledDns::new(vec![dns_answer(address)]),
+      );
+      let proxy = GuardProxy::start(rules).await.unwrap();
+      assert_eq!(
+        ask(&proxy, host, 80).await.0,
+        REPLY_NOT_ALLOWED,
+        "{host} resolving to {address} must be refused before the upstream proxy is dialed"
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn upstream_proxy_is_pinned_to_the_locally_validated_address() {
     let (port, server) = one_shot(b"HTTP/1.1 200 OK\r\n\r\npong").await;
     let rules = rules_with_lookup(
