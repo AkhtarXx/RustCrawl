@@ -3294,6 +3294,47 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn extended_sidecar_serves_network_capture() {
+    let scrape_body = format!(
+      r#"{{"content":"<html><body><p>Count 137</p></body></html>","pageStatusCode":200,"network":[{{"url":"https://example.com/data/stock","status":200,"contentType":"application/json","body":"{{\"n\":137}}","encoding":"utf8"}}],"capabilities":{EXTENDED_CAPABILITIES}}}"#
+    );
+    let (url, recorded, server) = sidecar_fixture(
+      (
+        200,
+        format!(r#"{{"status":"healthy","capabilities":{EXTENDED_CAPABILITIES}}}"#),
+      ),
+      (200, scrape_body),
+    )
+    .await;
+    let meta = sidecar_meta(ScrapeOptions {
+      formats: vec![firecrawl_types::options::Format::Network(
+        firecrawl_types::options::NetworkOptions {
+          urls: vec!["https://example.com/data/*".into()],
+        },
+      )],
+      ..ScrapeOptions::default()
+    });
+    let result = scrape_url_with_microservice(&meta, &url)
+      .await
+      .expect("extended sidecar network scrape");
+    server.abort();
+    let network = result.network.expect("captured network responses");
+    assert_eq!(network.len(), 1);
+    assert_eq!(network[0].url, "https://example.com/data/stock");
+    assert_eq!(network[0].status, 200);
+    assert_eq!(network[0].encoding, "utf8");
+    assert_eq!(network[0].body, "{\"n\":137}");
+
+    let requests = recorded.lock().unwrap();
+    assert_eq!(requests.len(), 2, "health probe + scrape");
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).expect("request JSON");
+    assert_eq!(
+      body.pointer("/network/urls"),
+      Some(&serde_json::json!(["https://example.com/data/*"]))
+    );
+  }
+
+  #[tokio::test]
   async fn base_sidecar_rejects_unsupported_actions_and_frames_without_posting() {
     let base_health = r#"{"status":"healthy","maxConcurrentPages":10,"activePages":0}"#.to_string();
     let ok_body = r#"{"content":"<html>ok</html>","pageStatusCode":200}"#.to_string();
@@ -3545,6 +3586,8 @@ mod tests {
             "text/html",
             "<html><body><p>SAME-ORIGIN-FRAME</p></body></html>".to_string(),
           )
+        } else if path == "/data/stock" {
+          ("application/json", "{\"n\":137}".to_string())
         } else if path == "/frame.html" {
           (
             "text/html",
@@ -3992,6 +4035,88 @@ mod tests {
         failure,
         ScrapeFailure::Action { ref error_code } if error_code == "BROWSER_ACTION_FAILED"
       ));
+    });
+  }
+
+  #[test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  fn built_in_browser_scrape_selects_and_captures_network_format() {
+    use firecrawl_types::options::{Format, IncludeFrames, NetworkOptions, WaitFor};
+
+    run_live(|| async {
+      let config = live_config();
+      // Mirrors the extensions.py network request: a delayed fetch creates
+      // #loaded, a same-origin frame contributes FRAME-TEXT, and consent /
+      // newsletter dialog layers are dismissed before content extraction.
+      let page = r#"<!doctype html><html><body>
+<main><h1>Fixture</h1><p>Measurement of railway signals at the research institute. Test data used to verify output formats.</p>
+<div role="dialog" aria-label="Cookies">CONSENT-BANNER</div>
+<div role="dialog" aria-label="Newsletter">SUBSCRIBE-BANNER</div>
+<iframe srcdoc="<p>FRAME-TEXT</p>"></iframe>
+<script>
+fetch('/data/stock').then(r=>r.json()).then(v=>{
+  const p=document.createElement('p'); p.id='loaded'; p.textContent='Count '+v.n; document.querySelector('main').append(p);
+});
+</script></main></body></html>"#.to_string();
+      let (base, server) = html_server(page).await;
+      let url = format!("{base}/page.html");
+      let document = crate::scrape(
+        "live-network".to_string(),
+        url.clone(),
+        ScrapeOptions {
+          formats: vec![
+            Format::markdown(),
+            Format::Html,
+            Format::Network(NetworkOptions {
+              urls: vec![format!("{base}/data/*")],
+            }),
+          ],
+          wait_for: WaitFor::Selector("#loaded".to_string()),
+          include_frames: Some(IncludeFrames::Flag(true)),
+          dismiss_cookies: Some(true),
+          dismiss_popups: Some(true),
+          only_main_content: false,
+          timeout: Some(15_000),
+          ..ScrapeOptions::default()
+        },
+        InternalOptions::default(),
+        &config,
+      )
+      .await
+      .expect("built-in browser must be selected for a network format request");
+      let responses = document.network.expect("captured network responses");
+      assert_eq!(responses.len(), 1, "captured responses: {responses:?}");
+      assert_eq!(responses[0].url, format!("{base}/data/stock"));
+      assert_eq!(responses[0].status, 200);
+      assert_eq!(responses[0].encoding, "utf8");
+      assert_eq!(responses[0].body, "{\"n\":137}");
+      let markdown = document.markdown.as_deref().unwrap_or_default();
+      assert!(markdown.contains("Count 137"), "markdown: {markdown}");
+      assert!(markdown.contains("FRAME-TEXT"), "markdown: {markdown}");
+      assert!(markdown.contains("Fixture"), "markdown: {markdown}");
+      assert!(!markdown.contains("BANNER"), "markdown: {markdown}");
+
+      // Network-only requests with no matching response succeed with [].
+      let document = crate::scrape(
+        "live-network-empty".to_string(),
+        url,
+        ScrapeOptions {
+          formats: vec![Format::Network(NetworkOptions {
+            urls: vec![format!("{base}/absent")],
+          })],
+          wait_for: WaitFor::Selector("#loaded".to_string()),
+          timeout: Some(15_000),
+          ..ScrapeOptions::default()
+        },
+        InternalOptions::default(),
+        &config,
+      )
+      .await
+      .expect("network-only scrape with no matches must succeed");
+      assert_eq!(document.network, Some(Vec::new()));
+      assert!(document.markdown.is_none());
+      shutdown_browser().await;
+      server.abort();
     });
   }
 
