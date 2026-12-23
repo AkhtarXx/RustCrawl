@@ -20,8 +20,10 @@ use uuid::Uuid;
 use crate::controllers::validate_scrape_options;
 use crate::country::{ClientIp, check_country};
 use crate::middleware::{ApiError, AppJson};
-use crate::request_context::current;
-use crate::service::{SearchDispatchOptions, Service, installed_service};
+use crate::request_context::{context_us_only, current};
+use crate::service::{
+  SearchDispatchError, SearchDispatchOptions, SearchDispatchOutcome, Service, installed_service,
+};
 use crate::state::{AppState, TEAM_ID};
 
 /// Result pages scraped at once. The original starts them all together; a
@@ -66,11 +68,13 @@ async fn run_search_request(
   // request context; the self-host port additionally accepts them on the
   // request body (the scrape endpoint accepts `zeroDataRetention` too) and
   // from the hosted `enterprise` mode list.
+  let enterprise_modes = read_enterprise_modes(&body);
   let request_zdr = body
     .get("zeroDataRetention")
     .and_then(Value::as_bool)
     .unwrap_or(false)
-    || enterprise_requests_zdr(&body);
+    || enterprise_modes.zdr
+    || enterprise_modes.anon;
   let request_lockdown = body
     .get("lockdown")
     .and_then(Value::as_bool)
@@ -109,9 +113,15 @@ async fn run_search_request(
   }
   let retention =
     SearchScrapeRetention::from_context(current().as_ref(), request_zdr, request_lockdown);
+  let ctx = current();
+  let dispatch_options = SearchDispatchOptions {
+    us_only: context_us_only(ctx.as_ref(), None),
+    zdr: enterprise_modes.zdr,
+    anon: enterprise_modes.anon,
+  };
 
   let started = Instant::now();
-  let response = run_search(config, service, &request)
+  let response = run_search(config, service, &request, dispatch_options)
     .await
     .map_err(ApiError::from)?;
   let mut data = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
@@ -145,15 +155,26 @@ pub(crate) fn validate_search_wire(body: &mut Value) -> Result<(), ApiError> {
   }
 }
 
-fn enterprise_requests_zdr(body: &Value) -> bool {
-  body
-    .get("enterprise")
-    .and_then(Value::as_array)
-    .is_some_and(|modes| {
-      modes
-        .iter()
-        .any(|mode| matches!(mode.as_str(), Some("zdr") | Some("anon")))
-    })
+/// The `enterprise` mode list of a search body (`readEnterpriseModes` in
+/// `controllers/v2/search.ts`): only the known `"zdr"`/`"anon"` entries count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EnterpriseModes {
+  zdr: bool,
+  anon: bool,
+}
+
+fn read_enterprise_modes(body: &Value) -> EnterpriseModes {
+  let mut modes = EnterpriseModes::default();
+  if let Some(entries) = body.get("enterprise").and_then(Value::as_array) {
+    for entry in entries {
+      match entry.as_str() {
+        Some("zdr") => modes.zdr = true,
+        Some("anon") => modes.anon = true,
+        _ => {}
+      }
+    }
+  }
+  modes
 }
 
 /// Whether `service` has an enabled search provider contributed by an
@@ -176,6 +197,41 @@ fn has_contributed_search_providers(service: &Service) -> bool {
     })
 }
 
+fn dispatch_error_to_failure(error: SearchDispatchError) -> ScrapeFailure {
+  match error {
+    SearchDispatchError::UsOnlyUnavailable => ScrapeFailure::UsOnlyUnavailable {
+      message: error.to_string(),
+    },
+    SearchDispatchError::ModeUnavailable => ScrapeFailure::SearchModeUnavailable { message: None },
+  }
+}
+
+/// Records `firecrawl_search_provider_total` for service-provided providers
+/// attempted by the registry, matching `searchWithProvider` in
+/// `lib/search-metrics.ts`: an answering provider is `served`/`empty` by the
+/// same outcome rules as the built-in dispatch, and every provider that
+/// returned `None` before it is `skipped`. Core-owned providers run through
+/// `firecrawl-search`'s own dispatch, which already records their attempts, so
+/// they are not counted twice here.
+fn record_service_provider_attempts(service: &Service, outcome: &SearchDispatchOutcome) {
+  let described = service.search_providers.describe();
+  let answered = outcome.provider.as_deref();
+  for name in &outcome.attempted {
+    if described
+      .get(name)
+      .is_some_and(|entry| entry.owner == "core")
+    {
+      continue;
+    }
+    let attempt_outcome = if answered == Some(name.as_str()) {
+      firecrawl_search::search_outcome(outcome.response.as_ref())
+    } else {
+      firecrawl_telemetry::SearchOutcome::Skipped
+    };
+    firecrawl_telemetry::record_search_provider_call(name, attempt_outcome);
+  }
+}
+
 /// Runs the search through the installed service's `SearchProviderRegistry`
 /// when a service with contributed providers is available, falling back to
 /// `firecrawl-search`'s built-in provider dispatch when the service has no
@@ -184,16 +240,56 @@ async fn run_search(
   config: &Config,
   service: Option<Arc<Service>>,
   request: &SearchRequest,
+  options: SearchDispatchOptions,
 ) -> Result<SearchResponse, ScrapeFailure> {
   let Some(service) = service.filter(|service| has_contributed_search_providers(service)) else {
+    // The core providers (searxng, duckduckgo) declare no usOnly/zdr/anon
+    // support, so a mode-restricted request cannot be served by the built-in
+    // dispatch either.
+    if options.us_only {
+      return Err(dispatch_error_to_failure(
+        SearchDispatchError::UsOnlyUnavailable,
+      ));
+    }
+    if options.zdr || options.anon {
+      return Err(dispatch_error_to_failure(
+        SearchDispatchError::ModeUnavailable,
+      ));
+    }
     return firecrawl_search::search(config, request).await;
   };
-  let options = SearchDispatchOptions::default();
-  firecrawl_search::search_with_source_dispatch(config, request, move |kind, query| {
-    let service = Arc::clone(&service);
-    async move { service_search_response(&service, kind, query, options).await }
-  })
-  .await
+  let restricted = options.us_only || options.zdr || options.anon;
+  let dispatch_error: Arc<std::sync::Mutex<Option<SearchDispatchError>>> =
+    Arc::new(std::sync::Mutex::new(None));
+  let error_slot = Arc::clone(&dispatch_error);
+  let result =
+    firecrawl_search::search_with_source_dispatch(config, request, move |kind, query| {
+      let service = Arc::clone(&service);
+      let error_slot = Arc::clone(&error_slot);
+      async move {
+        match service_search_response(&service, kind, query, options).await {
+          Ok(Some(response)) => Some(response),
+          // A mode-restricted request must not fall through to built-in
+          // providers that do not declare support for the requested mode.
+          Ok(None) if restricted => Some(SearchResponse::default()),
+          Ok(None) => None,
+          Err(error) => {
+            if let Ok(mut slot) = error_slot.lock()
+              && slot.is_none()
+            {
+              *slot = Some(error);
+            }
+            None
+          }
+        }
+      }
+    })
+    .await;
+  let refusal = dispatch_error.lock().ok().and_then(|mut slot| slot.take());
+  if let Some(error) = refusal {
+    return Err(dispatch_error_to_failure(error));
+  }
+  result
 }
 
 async fn service_search_response(
@@ -201,16 +297,24 @@ async fn service_search_response(
   kind: SearchKind,
   query: SearchQuery,
   options: SearchDispatchOptions,
-) -> Option<SearchResponse> {
+) -> Result<Option<SearchResponse>, SearchDispatchError> {
   let outcome = service
     .search_providers
     .dispatch(kind, query.clone(), options)
     .await;
-  let response = outcome.response?;
+  record_service_provider_attempts(service, &outcome);
+  if let Some(error) = outcome.error {
+    return Err(error);
+  }
+  let Some(response) = outcome.response else {
+    return Ok(None);
+  };
   // Service providers follow the same domain/date filtering and empty-result
   // fallthrough as contributed `firecrawl-search` providers; `None` lets the
   // built-in dispatch answer instead.
-  firecrawl_search::filter_contributed_response(response, &query, kind)
+  Ok(firecrawl_search::filter_contributed_response(
+    response, &query, kind,
+  ))
 }
 
 /// `getItemsToScrape` + `scrapeSearchResults` + `mergeScrapedContent`: scrapes
@@ -1168,6 +1272,340 @@ mod tests {
           && retention.team_id == "team-forced"
       }));
     }
+    Ok(())
+  }
+
+  fn search_metric(text: &str, provider: &str, outcome: &str) -> f64 {
+    let prefix =
+      format!("firecrawl_search_provider_total{{provider=\"{provider}\",outcome=\"{outcome}\"}} ");
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix(&prefix))
+      .and_then(|value| value.trim().parse::<f64>().ok())
+      .unwrap_or(0.0)
+  }
+
+  #[tokio::test]
+  async fn service_search_provider_attempts_record_telemetry_outcomes()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let skip = test_provider(
+      "svc-skip-telemetry",
+      30,
+      vec![SearchKind::Web, SearchKind::News],
+      Arc::clone(&calls),
+      None,
+    );
+    let served = test_provider(
+      "svc-served-telemetry",
+      20,
+      vec![SearchKind::Web],
+      Arc::clone(&calls),
+      Some(crate::service::search_providers::web_response(
+        "https://svc-served-telemetry.test/hit",
+        "Served",
+      )),
+    );
+    let empty = test_provider(
+      "svc-empty-telemetry",
+      10,
+      vec![SearchKind::News],
+      Arc::clone(&calls),
+      Some(SearchResponse::default()),
+    );
+    let service = test_service(
+      crate::service::Extension::new("test")
+        .search_provider(skip)
+        .search_provider(served)
+        .search_provider(empty),
+    )?;
+    let state = TestSearchState {
+      config: Arc::new(Config::from_env()),
+      service: Some(service),
+      scrapes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = search_app(state);
+
+    let before = firecrawl_telemetry::render_prometheus();
+    let (status, body) =
+      post_search(app.clone(), json!({"query": "rust", "sources": ["web"]})).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+      body["data"]["web"][0]["url"],
+      json!("https://svc-served-telemetry.test/hit")
+    );
+    let (status, body) =
+      post_search(app.clone(), json!({"query": "rust", "sources": ["news"]})).await?;
+    assert_eq!(status, 200, "{body}");
+    let after = firecrawl_telemetry::render_prometheus();
+    assert_eq!(
+      search_metric(&after, "svc-skip-telemetry", "skipped")
+        - search_metric(&before, "svc-skip-telemetry", "skipped"),
+      2.0
+    );
+    assert_eq!(
+      search_metric(&after, "svc-served-telemetry", "served")
+        - search_metric(&before, "svc-served-telemetry", "served"),
+      1.0
+    );
+    assert_eq!(
+      search_metric(&after, "svc-empty-telemetry", "empty")
+        - search_metric(&before, "svc-empty-telemetry", "empty"),
+      1.0
+    );
+    assert_eq!(
+      calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone(),
+      vec![
+        "svc-skip-telemetry:Web:rust",
+        "svc-served-telemetry:Web:rust",
+        "svc-skip-telemetry:News:rust",
+        "svc-empty-telemetry:News:rust",
+      ]
+    );
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn service_search_dispatch_honors_enterprise_modes()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let zdr = test_provider(
+      "svc-mode-zdr",
+      20,
+      vec![SearchKind::Web],
+      Arc::clone(&calls),
+      Some(crate::service::search_providers::web_response(
+        "https://svc-mode-zdr.test/hit",
+        "ZDR",
+      )),
+    )
+    .supports_zdr();
+    let plain = test_provider(
+      "svc-mode-plain",
+      10,
+      vec![SearchKind::Web],
+      Arc::clone(&calls),
+      Some(crate::service::search_providers::web_response(
+        "https://svc-mode-plain.test/hit",
+        "Plain",
+      )),
+    );
+    let service = test_service(
+      crate::service::Extension::new("test")
+        .search_provider(zdr)
+        .search_provider(plain),
+    )?;
+    let state = TestSearchState {
+      config: Arc::new(Config::from_env()),
+      service: Some(service),
+      scrapes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = search_app(state);
+
+    // zdr routes only to the provider declaring supports_zdr.
+    let (status, body) = post_search(
+      app.clone(),
+      json!({"query": "rust", "sources": ["web"], "enterprise": ["zdr"]}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+      body["data"]["web"][0]["url"],
+      json!("https://svc-mode-zdr.test/hit")
+    );
+    assert_eq!(
+      calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone(),
+      vec!["svc-mode-zdr:Web:rust"]
+    );
+
+    // anon has no capable provider: refused with SearchModeUnavailable, no
+    // provider called.
+    calls
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .clear();
+    let (status, body) = post_search(
+      app.clone(),
+      json!({"query": "rust", "sources": ["web"], "enterprise": ["anon"]}),
+    )
+    .await?;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["code"], json!("SEARCH_MODE_UNAVAILABLE"));
+    assert!(
+      calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+    );
+
+    // A core-only service cannot serve mode-restricted search either.
+    let core_only = search_app(TestSearchState {
+      config: Arc::new(Config::from_env()),
+      service: None,
+      scrapes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (status, body) = post_search(
+      core_only,
+      json!({"query": "rust", "sources": ["web"], "enterprise": ["zdr"]}),
+    )
+    .await?;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["code"], json!("SEARCH_MODE_UNAVAILABLE"));
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn service_search_dispatch_honors_us_only_context() -> Result<(), Box<dyn std::error::Error>>
+  {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let us_provider = test_provider(
+      "svc-us-only",
+      20,
+      vec![SearchKind::Web],
+      Arc::clone(&calls),
+      Some(crate::service::search_providers::web_response(
+        "https://svc-us-only.test/hit",
+        "US",
+      )),
+    )
+    .supports_us_only();
+    let plain = test_provider(
+      "svc-us-plain",
+      10,
+      vec![SearchKind::Web],
+      Arc::clone(&calls),
+      Some(crate::service::search_providers::web_response(
+        "https://svc-us-plain.test/hit",
+        "Plain",
+      )),
+    );
+    let service = test_service(
+      crate::service::Extension::new("test")
+        .search_provider(us_provider)
+        .search_provider(plain.clone()),
+    )?;
+    let us_ctx = crate::request_context::RequestContext {
+      team_id: "team-us".into(),
+      flags: Some(json!({"usOnly": true})),
+      ..Default::default()
+    };
+    let scrape: ScrapeResultFn =
+      Arc::new(|url, _options, _retention| Box::pin(async move { fixture_outcome(&url) }));
+    let body = json!({"query": "rust", "sources": ["web"]});
+    let response = crate::request_context::scope(us_ctx, {
+      let service = Arc::clone(&service);
+      let scrape = Arc::clone(&scrape);
+      let body = body.clone();
+      async move {
+        let config = Config::from_env();
+        run_search_request(&config, Some(service), body, scrape).await
+      }
+    })
+    .await
+    .map_err(|error| format!("{error:?}"))?;
+    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await?;
+    let parsed: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+      parsed["data"]["web"][0]["url"],
+      json!("https://svc-us-only.test/hit")
+    );
+    assert_eq!(
+      calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone(),
+      vec!["svc-us-only:Web:rust"]
+    );
+
+    // Without a US-capable provider the request is refused, not routed to a
+    // non-capable provider or built-in fallback.
+    let plain_only = test_service(crate::service::Extension::new("test").search_provider(plain))?;
+    let us_ctx = crate::request_context::RequestContext {
+      team_id: "team-us".into(),
+      flags: Some(json!({"usOnly": true})),
+      ..Default::default()
+    };
+    let result = crate::request_context::scope(us_ctx, {
+      let service = Arc::clone(&plain_only);
+      let scrape = Arc::clone(&scrape);
+      async move {
+        let config = Config::from_env();
+        run_search_request(&config, Some(service), body, scrape).await
+      }
+    })
+    .await;
+    let response = match result {
+      Ok(response) => response,
+      Err(error) => error.into_response(),
+    };
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await?;
+    let parsed: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(parsed["code"], json!("US_ONLY_UNAVAILABLE"));
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn service_provider_receives_legacy_and_page_query_flags()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_provider = Arc::clone(&seen);
+    let provider = crate::service::SearchProvider::new(
+      "svc-flags",
+      10,
+      vec![SearchKind::Web],
+      move |_source, query| {
+        let seen = Arc::clone(&seen_provider);
+        async move {
+          seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((query.legacy, query.page));
+          Some(crate::service::search_providers::web_response(
+            "https://svc-flags.test/hit",
+            "Flags",
+          ))
+        }
+      },
+    );
+    let service = test_service(crate::service::Extension::new("test").search_provider(provider))?;
+    let query = SearchQuery {
+      query: "legacy".into(),
+      num_results: 5,
+      tbs: None,
+      filter: None,
+      lang: None,
+      country: None,
+      location: None,
+      safe: None,
+      timeout: 5_000,
+      include_domains: Vec::new(),
+      exclude_domains: Vec::new(),
+      legacy: true,
+      page: Some(3),
+    };
+    let response = service_search_response(
+      &service,
+      SearchKind::Web,
+      query,
+      SearchDispatchOptions::default(),
+    )
+    .await
+    .expect("dispatch succeeds");
+    assert!(response.is_some());
+    assert_eq!(
+      seen
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone(),
+      vec![(true, Some(3))]
+    );
     Ok(())
   }
 }

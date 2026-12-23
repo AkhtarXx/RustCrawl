@@ -299,6 +299,12 @@ fn provider_outcome(response: Option<&SearchResponse>) -> SearchOutcome {
   }
 }
 
+/// Public outcome mapping for provider attempts outside the built-in dispatch
+/// (embedding service providers), matching `outcomeOf` in `search-metrics.ts`.
+pub fn search_outcome(response: Option<&SearchResponse>) -> SearchOutcome {
+  provider_outcome(response)
+}
+
 /// Counts one provider attempt under its registered name, like
 /// `searchWithProvider` in `search-metrics.ts`. Fixed labels only — never the
 /// query or request options.
@@ -507,10 +513,33 @@ async fn searxng_provider(
   (answer.web.is_some() || answer.images.is_some() || answer.news.is_some()).then_some(answer)
 }
 
+// Test seam: the built-in DuckDuckGo provider normally targets the live
+// `html.duckduckgo.com` endpoint. Unit tests install a local fixture endpoint
+// on the current thread so provider outcome metrics can be asserted offline.
+#[cfg(test)]
+thread_local! {
+  static DDG_TEST_ENDPOINT: std::cell::RefCell<Option<(String, Option<u64>)>> =
+    const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn ddg_test_endpoint() -> Option<(String, Option<u64>)> {
+  DDG_TEST_ENDPOINT.with(|endpoint| endpoint.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn ddg_test_endpoint() -> Option<(String, Option<u64>)> {
+  None
+}
+
 /// The duckduckgo provider of `search/providers.ts`: always enabled, so
 /// search works with no backend configured at all.
 async fn duckduckgo_provider(config: &Config, query: &SearchQuery) -> Option<SearchResponse> {
   tracing::info!("Using DuckDuckGo search");
+  let (endpoint, page_sleep_ms) = match ddg_test_endpoint() {
+    Some((endpoint, page_sleep_ms)) => (Some(endpoint), page_sleep_ms),
+    None => (None, None),
+  };
   let answer = ddg_search(
     &query.query,
     &DdgOptions {
@@ -522,8 +551,8 @@ async fn duckduckgo_provider(config: &Config, query: &SearchQuery) -> Option<Sea
       location: None,
       test_suite_self_hosted: config.test_suite_self_hosted,
       timeout: query.timeout,
-      endpoint: None,
-      page_sleep_ms: None,
+      endpoint,
+      page_sleep_ms,
     },
   )
   .await;
@@ -1219,5 +1248,89 @@ mod tests {
     })
     .await;
     assert_eq!(response, SearchResponse::default());
+  }
+
+  fn metric_counter(text: &str, provider: &str, outcome: &str) -> f64 {
+    let prefix =
+      format!("firecrawl_search_provider_total{{provider=\"{provider}\",outcome=\"{outcome}\"}} ");
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix(&prefix))
+      .and_then(|value| value.trim().parse::<f64>().ok())
+      .unwrap_or(0.0)
+  }
+
+  async fn ddg_fixture_server(body: &'static str) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        let mut buffer = [0_u8; 4096];
+        let _ = stream.read(&mut buffer).await;
+        let reply = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+      }
+    });
+    Ok(endpoint)
+  }
+
+  #[tokio::test]
+  async fn builtin_duckduckgo_provider_records_served_and_skipped_offline()
+  -> Result<(), Box<dyn std::error::Error>> {
+    const SERP: &str = include_str!("../tests/fixtures/ddg/normal.html");
+    const EMPTY: &str = include_str!("../tests/fixtures/ddg/empty.html");
+    let mut config = Config::from_env();
+    config.searxng_endpoint = None;
+    let request = SearchRequest {
+      query: "fixture".to_string(),
+      limit: 2,
+      timeout: 2_000,
+      ..SearchRequest::default()
+    };
+
+    let endpoint = ddg_fixture_server(SERP).await?;
+    DDG_TEST_ENDPOINT.with(|seam| *seam.borrow_mut() = Some((endpoint, Some(0))));
+    let before = firecrawl_telemetry::render_prometheus();
+    let response = search(&config, &request).await?;
+    let after_served = firecrawl_telemetry::render_prometheus();
+    DDG_TEST_ENDPOINT.with(|seam| *seam.borrow_mut() = None);
+    assert!(
+      response.web.as_ref().is_some_and(|web| web.len() >= 2),
+      "expected DuckDuckGo fixture results, got {response:?}"
+    );
+    assert_eq!(
+      metric_counter(&after_served, "duckduckgo", "served")
+        - metric_counter(&before, "duckduckgo", "served"),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(&after_served, "duckduckgo", "skipped"),
+      metric_counter(&before, "duckduckgo", "skipped")
+    );
+
+    let endpoint = ddg_fixture_server(EMPTY).await?;
+    DDG_TEST_ENDPOINT.with(|seam| *seam.borrow_mut() = Some((endpoint, Some(0))));
+    let response = search(&config, &request).await?;
+    let after_skipped = firecrawl_telemetry::render_prometheus();
+    DDG_TEST_ENDPOINT.with(|seam| *seam.borrow_mut() = None);
+    assert!(
+      response.web.is_none(),
+      "expected no results, got {response:?}"
+    );
+    assert_eq!(
+      metric_counter(&after_skipped, "duckduckgo", "skipped")
+        - metric_counter(&after_served, "duckduckgo", "skipped"),
+      1.0
+    );
+    assert_eq!(
+      metric_counter(&after_skipped, "duckduckgo", "served"),
+      metric_counter(&after_served, "duckduckgo", "served")
+    );
+    Ok(())
   }
 }

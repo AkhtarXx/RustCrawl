@@ -94,6 +94,7 @@ pub fn build_router_with_service(mut state: AppState, service: &Service) -> Rout
   app
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(request_timing))
     .layer(from_fn(cors))
     .with_state(state)
 }
@@ -248,6 +249,7 @@ fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
   core
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(request_timing))
     .layer(from_fn(cors))
     .with_state(state)
 }
@@ -531,9 +533,18 @@ fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> 
     .merge(parse_formats)
     .merge(parse_upload_url)
     .merge(parse_upload_put)
-    .layer(from_fn(request_timing))
 }
 
+/// Self-host request admission. Upstream's `QueueFullError` (HTTP 429) is
+/// thrown by the hosted per-team concurrency-limit job queue
+/// (`queue-jobs.ts`: `getTeamQueueLimit(maxConcurrency)`) when a team's queued
+/// job count reaches its limit. Self-host has no per-team concurrency limit
+/// (`noLimits` -> `maxConcurrency === null`) and no concurrency-limit job
+/// queue, so that 429 branch has no live trigger here. This global
+/// active/waiting HTTP request gate is a separate mechanism and keeps its
+/// documented `503 API_OVERLOADED` response; `QueueFullError` is still
+/// rendered as a plain 429 by [`crate::middleware::ApiError`] if any queue
+/// operation ever returns it.
 async fn admitted(
   admission: Arc<Admission>,
   wait: Duration,

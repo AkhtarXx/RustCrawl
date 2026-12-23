@@ -384,9 +384,13 @@ pub enum ScrapeFailure {
   #[error("{RACED_REDIRECT_MESSAGE}")]
   RacedRedirect,
 
-  /// `SitemapError`.
+  /// `SitemapError`. `cause` is the optional upstream `ErrorOptions.cause`
+  /// value (arbitrary JSON: an error object, HTTP status code, or string).
   #[error("{message}")]
-  Sitemap { message: String },
+  Sitemap {
+    message: String,
+    cause: Option<serde_json::Value>,
+  },
 
   /// `CrawlDenialError`.
   #[error("{reason}")]

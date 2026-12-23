@@ -18,6 +18,7 @@ use std::time::Duration;
 use firecrawl_types::ScrapeFailure;
 use firecrawl_types::net::GuardedClient;
 use futures::StreamExt;
+use serde_json::Value;
 use url::Url;
 
 use crate::crawler::{SITEMAP_FETCH_CONCURRENCY, SITEMAP_LIMIT};
@@ -117,14 +118,24 @@ async fn fetch_sitemap_xml(
   if sitemap_url.to_ascii_lowercase().ends_with(".gz") {
     let buffer = fetch_bounded_bytes(client, sitemap_url, timeout, MAX_GUNZIPPED_FILE_SIZE)
       .await
-      .map_err(|error| ScrapeFailure::Sitemap { message: error })?;
+      .map_err(|error| ScrapeFailure::Sitemap {
+        cause: Some(Value::String(error.clone())),
+        message: error,
+      })?;
     let inflated =
       tokio::task::spawn_blocking(move || gunzip_bounded(&buffer, MAX_GUNZIPPED_FILE_SIZE))
         .await
-        .map_err(|error| ScrapeFailure::Sitemap {
-          message: format!("The gzipped sitemap could not be decompressed: {error}"),
+        .map_err(|error| {
+          let detail = error.to_string();
+          ScrapeFailure::Sitemap {
+            message: format!("The gzipped sitemap could not be decompressed: {detail}"),
+            cause: Some(Value::String(detail)),
+          }
         })?
-        .map_err(|message| ScrapeFailure::Sitemap { message })?;
+        .map_err(|message| ScrapeFailure::Sitemap {
+          cause: Some(Value::String(message.clone())),
+          message,
+        })?;
     return Ok(String::from_utf8_lossy(&inflated).into_owned());
   }
 
@@ -132,12 +143,14 @@ async fn fetch_sitemap_xml(
     .get(sitemap_url)
     .await
     .map_err(|error| ScrapeFailure::Sitemap {
+      cause: Some(Value::String(error.to_string())),
       message: format!("{FETCH_FAILED}{error}"),
     })?
     .timeout(timeout)
     .send()
     .await
     .map_err(|error| ScrapeFailure::Sitemap {
+      cause: Some(Value::String(error.to_string())),
       message: format!("{FETCH_FAILED}{error}"),
     })?;
   let status = response.status();
@@ -147,17 +160,20 @@ async fn fetch_sitemap_xml(
         "Failed to fetch the sitemap from the website. The server returned HTTP status code {}. This usually means: (1) The sitemap doesn't exist at this URL (404), (2) Access is forbidden (403), or (3) The server encountered an error (5xx). Verify the sitemap URL is correct and accessible.",
         status.as_u16()
       ),
+      cause: Some(Value::from(status.as_u16())),
     });
   }
   let body = response
     .text()
     .await
     .map_err(|error| ScrapeFailure::Sitemap {
+      cause: Some(Value::String(error.to_string())),
       message: format!("{FETCH_FAILED}{error}"),
     })?;
   if body.is_empty() {
     return Err(ScrapeFailure::Sitemap {
       message: "The sitemap fetch succeeded but returned no HTML body.".to_string(),
+      cause: None,
     });
   }
   Ok(body)
@@ -199,12 +215,16 @@ pub async fn scrape_sitemap(
     firecrawl_core::crawler::process_sitemap(&xml).map_err(|error| {
       if error.contains("XML parsing error") || error.contains("Parse sitemap error") {
         ScrapeFailure::Sitemap {
+          cause: Some(Value::String(error.clone())),
           message: format!(
             "The sitemap XML could not be parsed because it contains invalid or malformed XML. This is a problem with the website's sitemap, not with your request. Details: {error}. The website owner should fix their sitemap to be valid XML. You can try using a different starting URL or the /map endpoint instead."
           ),
         }
       } else {
-        ScrapeFailure::Sitemap { message: error }
+        ScrapeFailure::Sitemap {
+          cause: Some(Value::String(error.clone())),
+          message: error,
+        }
       }
     })?;
 
@@ -233,6 +253,7 @@ fn valid_sitemap_url(url: &str) -> Result<String, ScrapeFailure> {
     .map(|_| url.to_string())
     .map_err(|_| ScrapeFailure::Sitemap {
       message: format!("Invalid URL: {url}"),
+      cause: None,
     })
 }
 
@@ -402,5 +423,47 @@ mod tests {
   fn unparseable_content_yields_nothing() {
     assert!(parse_sitemap_urls("not xml").is_none());
     assert!(parse_sitemap_urls("<invalid></invalid>").is_none());
+  }
+
+  #[tokio::test]
+  async fn sitemap_failures_carry_typed_cause() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let server = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await?;
+      let mut request = [0_u8; 1024];
+      let _ = stream.read(&mut request).await?;
+      stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+      Ok::<_, std::io::Error>(())
+    });
+    let mut config = firecrawl_types::Config::from_env();
+    config.allow_local_webhooks = true;
+    let client = GuardedClient::new(&config, 5, false, |builder| builder);
+    let failure = scrape_sitemap(
+      &client,
+      &format!("http://{address}/sitemap.xml"),
+      Duration::from_secs(5),
+    )
+    .await
+    .expect_err("404 is a sitemap failure");
+    match failure {
+      ScrapeFailure::Sitemap { message, cause } => {
+        assert!(message.contains("HTTP status code 404"), "{message}");
+        assert_eq!(cause, Some(Value::from(404)));
+      }
+      other => panic!("unexpected failure: {other:?}"),
+    }
+    server.await.expect("fixture task").expect("fixture server");
+
+    let failure = valid_sitemap_url("not a url").expect_err("invalid URL");
+    assert!(matches!(
+      failure,
+      ScrapeFailure::Sitemap { cause: None, .. }
+    ));
   }
 }
