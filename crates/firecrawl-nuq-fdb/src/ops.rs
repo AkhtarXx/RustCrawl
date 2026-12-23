@@ -451,19 +451,18 @@ pub async fn release_slots_and_promote<T: Tx>(
 
   // Limit-lowering convergence: if the team is over its limit, don't hand off.
   let mut over_limit = false;
-  if held.team {
-    if let Some(limit_buf) = tx
+  if held.team
+    && let Some(limit_buf) = tx
       .get(&ks.team_limit(tid), false)
       .await
       .map_err(Error::Tx)?
-    {
-      let limit = decode_i64(&limit_buf);
-      let snap_active = tx
-        .get(&ks.team_active(tid), true)
-        .await
-        .map_err(Error::Tx)?;
-      over_limit = decode_i64(snap_active.as_deref().unwrap_or_default()) > limit;
-    }
+  {
+    let limit = decode_i64(&limit_buf);
+    let snap_active = tx
+      .get(&ks.team_active(tid), true)
+      .await
+      .map_err(Error::Tx)?;
+    over_limit = decode_i64(snap_active.as_deref().unwrap_or_default()) > limit;
   }
 
   enum TeamHead {
@@ -472,10 +471,11 @@ pub async fn release_slots_and_promote<T: Tx>(
     Consumed,
   }
   let mut team_head = TeamHead::None;
-  if held.team && !over_limit {
-    if let Some(entry) = pop_team_pending(tx, ctx, tid, txc).await? {
-      team_head = TeamHead::Entry(entry);
-    }
+  if held.team
+    && !over_limit
+    && let Some(entry) = pop_team_pending(tx, ctx, tid, txc).await?
+  {
+    team_head = TeamHead::Entry(entry);
   }
 
   // Key slot handoff: promote the key-pending head into the team gate.

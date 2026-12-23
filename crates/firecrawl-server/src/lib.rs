@@ -170,10 +170,9 @@ async fn run_role_in_service(
           | Err(service::ServiceError::Env(_))
           | Err(service::ServiceError::NoServiceInstalled)
       );
-      if should_stop {
-        if let Err(error) = service::shutdown_service(Some(role), Some(&signal)).await {
-          tracing::error!(%error, role, "process.stop hook failed during shutdown");
-        }
+      if should_stop && let Err(error) = service::shutdown_service(Some(role), Some(&signal)).await
+      {
+        tracing::error!(%error, role, "process.stop hook failed during shutdown");
       }
       result
     }

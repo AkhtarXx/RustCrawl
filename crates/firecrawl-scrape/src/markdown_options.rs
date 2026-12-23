@@ -651,12 +651,16 @@ fn normalize_markdown_lines(text: &str) -> String {
   let lines: Vec<&str> = text.split('\n').collect();
   let mut code = vec![false; lines.len()];
   let mut fence: Option<(char, usize)> = None;
-  for (index, line) in lines.iter().enumerate() {
+  for (line, is_code) in lines.iter().zip(&mut code) {
     if let Some((ch, len)) = fence {
-      code[index] = true;
+      *is_code = true;
       let trimmed = line.trim_start();
       let run = trimmed.chars().take_while(|c| *c == ch).count();
-      if run >= len && trimmed[run..].trim().is_empty() {
+      if run >= len
+        && trimmed
+          .get(run..)
+          .is_some_and(|suffix| suffix.trim().is_empty())
+      {
         fence = None;
       }
       continue;
@@ -671,21 +675,23 @@ fn normalize_markdown_lines(text: &str) -> String {
         let info = trimmed.get(run..).unwrap_or_default();
         if run >= 3 && !(ch == '`' && info.contains('`')) {
           fence = Some((ch, run));
-          code[index] = true;
+          *is_code = true;
           continue;
         }
       }
     }
     if line.starts_with("    ") || line.starts_with('\t') {
-      code[index] = true;
+      *is_code = true;
     }
   }
 
   // Blank lines that sit inside indented code blocks are code-adjacent and
   // must be preserved.
   let mut preserve_blank = vec![false; lines.len()];
-  for (index, line) in lines.iter().enumerate() {
-    if line.trim().is_empty() && !code[index] {
+  for (index, ((line, &is_code), preserve)) in
+    lines.iter().zip(&code).zip(&mut preserve_blank).enumerate()
+  {
+    if line.trim().is_empty() && !is_code {
       let prev_indented = (0..index)
         .rev()
         .find(|i| !lines.get(*i).map(|l| l.trim().is_empty()).unwrap_or(false))
@@ -703,15 +709,15 @@ fn normalize_markdown_lines(text: &str) -> String {
               .get(i)
               .is_some_and(|l| l.starts_with("    ") || l.starts_with('\t'))
         });
-      preserve_blank[index] = prev_indented && next_indented;
+      *preserve = prev_indented && next_indented;
     }
   }
 
   let mut out: Vec<String> = Vec::new();
   let mut consecutive_blank = 0_usize;
-  for (index, line) in lines.iter().enumerate() {
+  for ((line, &is_code), &preserve) in lines.iter().zip(&code).zip(&preserve_blank) {
     let is_blank = line.trim().is_empty();
-    if is_blank && !code[index] && !preserve_blank[index] {
+    if is_blank && !is_code && !preserve {
       consecutive_blank = consecutive_blank.saturating_add(1);
       if consecutive_blank <= 1 {
         out.push(String::new());

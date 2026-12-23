@@ -72,6 +72,7 @@ fn build_payload(
 /// webhook target is configured. The `send` callback performs the signed
 /// in-process HTTP POST with the worker's SSRF-guarded client and v1 timeout;
 /// a custom module may queue the delivery or skip calling `send` entirely.
+#[allow(clippy::too_many_arguments)]
 pub async fn deliver_webhook_event(
   service: &Service,
   config: &Config,
@@ -87,9 +88,7 @@ pub async fn deliver_webhook_event(
   if webhook_delivery_disabled() {
     return None;
   }
-  let Some((webhook_config, _)) = get_webhook_config(config, team_id, job_id, webhook) else {
-    return None;
-  };
+  let (webhook_config, _) = get_webhook_config(config, team_id, job_id, webhook)?;
   if !webhook_event_matches_filter(Some(&webhook_config.events), event) {
     return None;
   }

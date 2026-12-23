@@ -339,7 +339,7 @@ impl FdbRuntime {
     let counts = self.scrape.counts().await?;
     Ok(format!(
       "{}{}",
-      format_fdb_queue_metrics(&self.scrape.name(), &counts),
+      format_fdb_queue_metrics(self.scrape.name(), &counts),
       format_fdb_pending_metric(counts.pending_jobs())
     ))
   }
@@ -380,7 +380,12 @@ impl FdbRuntime {
     let runtime = Arc::clone(self);
     let interval = self.config.sweep_interval;
     let task = tokio::spawn(async move {
-      let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+      let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now()
+          .checked_add(interval)
+          .unwrap_or_else(tokio::time::Instant::now),
+        interval,
+      );
       ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
         tokio::select! {
@@ -505,7 +510,12 @@ async fn run_heartbeat(
   mut stop: watch::Receiver<bool>,
 ) {
   let interval = runtime.config.renew_interval;
-  let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+  let mut ticker = tokio::time::interval_at(
+    tokio::time::Instant::now()
+      .checked_add(interval)
+      .unwrap_or_else(tokio::time::Instant::now),
+    interval,
+  );
   ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
   loop {
     tokio::select! {
@@ -988,9 +998,17 @@ fn production_observer(state: Arc<WorkerState>) -> FdbTerminalObserver {
       .unwrap_or("single_urls")
       .to_string();
     let job_id = job.id.clone();
+    let job_data = state.modules.record.as_ref().map(|_| job.payload.clone());
     Box::pin(async move {
       if mode != "single_urls" {
         return;
+      }
+      if let Some(data) = job_data {
+        match state.queue.scrape_queue().get_job(&job_id).await {
+          Ok(Some(job)) => crate::record_in_job_store(&state, &data, &job, success).await,
+          Ok(None) => tracing::warn!(%job_id, "Finished job missing for job store recording"),
+          Err(error) => tracing::warn!(%job_id, %error, "Failed to read finished job"),
+        }
       }
       let Some(crawl_id) = crawl_id else {
         return;
@@ -1109,6 +1127,17 @@ pub async fn run_fdb_worker_until<F>(config: Config, shutdown: F) -> Result<(), 
 where
   F: Future<Output = ()> + Send,
 {
+  run_fdb_worker_with_modules(config, shutdown, crate::WorkerModules::default()).await
+}
+
+pub(crate) async fn run_fdb_worker_with_modules<F>(
+  config: Config,
+  shutdown: F,
+  modules: crate::WorkerModules,
+) -> Result<(), WorkerError>
+where
+  F: Future<Output = ()> + Send,
+{
   let runtime_config = FdbRuntimeConfig::from_env();
   let client = open_native_backend(&config, &runtime_config).await?;
   let queue = QueueService::connect_fdb(Arc::clone(&client), runtime_config.queue);
@@ -1118,6 +1147,7 @@ where
   let redis = CrawlState::connect(&config).await?;
   let concurrency = TeamConcurrencyLimiter::new(redis.connection());
   let state = Arc::new(WorkerState {
+    modules,
     config: config.clone(),
     queue,
     store,
@@ -1191,7 +1221,7 @@ mod tests {
     for unit in id.encode_utf16() {
       hash = (hash ^ u32::from(unit)).wrapping_mul(0x01000193);
     }
-    if buckets == 0 { 0 } else { hash % buckets }
+    hash.checked_rem(buckets).unwrap_or_default()
   }
 
   fn wall_ms() -> i64 {
@@ -2445,8 +2475,7 @@ mod tests {
     let config = Config::from_env();
     let error = open_native_backend(&config, &FdbRuntimeConfig::default())
       .await
-      .err()
-      .expect("non-native build rejects FDB backend");
+      .expect_err("non-native build rejects FDB backend");
     assert!(matches!(error, WorkerError::FdbUnavailable(_)));
   }
 }

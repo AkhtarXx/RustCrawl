@@ -154,7 +154,7 @@ impl BoundedQueue {
     if *queued >= self.capacity {
       return Err(QueueFullError::new(*queued as u64, self.capacity as u64));
     }
-    *queued += 1;
+    *queued = queued.saturating_add(1);
     Ok(QueueSlot {
       queue: Arc::clone(self),
     })
@@ -242,7 +242,7 @@ mod tests {
     assert!(queue.is_full());
     assert_eq!(queue.len(), 2);
 
-    let error = queue.try_admit().err().expect("queue is full");
+    let error = queue.try_admit().expect_err("queue is full");
     assert_eq!(error.name(), "QueueFullError");
     assert_eq!(error.status_code(), 429);
     assert_eq!(error.queue_size, 2);
@@ -280,7 +280,7 @@ mod tests {
   #[test]
   fn zero_capacity_queue_is_always_full() {
     let queue = BoundedQueue::new(0);
-    let error = queue.try_admit().err().expect("zero capacity");
+    let error = queue.try_admit().expect_err("zero capacity");
     assert_eq!((error.queue_size, error.queue_limit), (0, 0));
   }
 

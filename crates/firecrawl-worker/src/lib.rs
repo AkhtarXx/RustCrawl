@@ -73,11 +73,44 @@ const MAX_STALLED_COUNT: u32 = 9;
 
 /// Default Redis URL when `REDIS_URL` is unset, matching the original's bare
 /// `new IORedis()` fallback.
+pub use webhook::WebhookDispatch;
+
+pub type TeamLimit =
+  dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<u32>> + Send>> + Send + Sync;
+pub type RecordJob =
+  dyn Fn(TerminalJob) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync;
+
+#[derive(Debug)]
+pub struct TerminalJob {
+  pub id: String,
+  pub request: firecrawl_types::request_context::RequestContext,
+  pub url: Option<String>,
+  pub outcome: Result<Value, String>,
+}
+
+#[derive(Default)]
+pub struct WorkerModules {
+  pub webhooks: Option<Arc<WebhookDispatch>>,
+  pub team_limit: Option<Arc<TeamLimit>>,
+  pub record: Option<Arc<RecordJob>>,
+}
+
+impl std::fmt::Debug for WorkerModules {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WorkerModules")
+      .field("webhooks", &self.webhooks.is_some())
+      .field("team_limit", &self.team_limit.is_some())
+      .field("record", &self.record.is_some())
+      .finish()
+  }
+}
+
 const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379";
 
 /// Everything the job processors need, shared behind an `Arc` so the BullMQ
 /// processor closure can be `'static`.
 pub(crate) struct WorkerState {
+  pub(crate) modules: WorkerModules,
   pub(crate) config: Config,
   pub(crate) queue: QueueService,
   pub(crate) store: CrawlStore,
@@ -358,6 +391,19 @@ async fn record_scrape_terminal(
   if !matches!(job.name(), "scrape" | "batch_scrape" | "single_urls") {
     return Ok(());
   }
+  // BullMQ emits Failed for transient attempts as well as final failures.
+  if !success
+    && state
+      .queue
+      .scrape_queue()
+      .get_job_state(job_id)
+      .await
+      .map_err(queue_error)?
+      != JobState::Failed
+  {
+    return Ok(());
+  }
+  record_in_job_store(state, job.data(), &job, success).await;
   if let Some(crawl_id) = job
     .data()
     .get("crawl_id")
@@ -365,22 +411,43 @@ async fn record_scrape_terminal(
     .and_then(Value::as_str)
   {
     if !success {
-      // BullMQ emits Failed for transient attempts as well as final failures.
-      if state
-        .queue
-        .scrape_queue()
-        .get_job_state(job_id)
-        .await
-        .map_err(queue_error)?
-        != JobState::Failed
-      {
-        return Ok(());
-      }
       state.redis.jobs_qualified_remove(crawl_id, job_id).await?;
     }
     mark_crawl_job_done(state, crawl_id, job_id, success).await?;
   }
   Ok(())
+}
+
+async fn record_in_job_store(
+  state: &WorkerState,
+  data: &Value,
+  job: &firecrawl_queue::queue::QueueJob,
+  success: bool,
+) {
+  let Some(record) = &state.modules.record else {
+    return;
+  };
+  let request = firecrawl_types::request_context::job_context(data);
+  let url = (!request.zero_data_retention)
+    .then(|| data.get("url").and_then(Value::as_str).map(str::to_owned))
+    .flatten();
+  let outcome = match (success, request.zero_data_retention) {
+    (true, false) => Ok(serde_json::from_str(job.returnvalue()).unwrap_or(Value::Null)),
+    (true, true) => Ok(Value::Null),
+    (false, false) => Err(job.failed_reason().to_owned()),
+    (false, true) => Err("Scrape failed".into()),
+  };
+  let pending = record(TerminalJob {
+    id: job.id().to_owned(),
+    request,
+    url,
+    outcome,
+  });
+  match tokio::time::timeout(std::time::Duration::from_secs(2), pending).await {
+    Ok(Ok(())) => {}
+    Ok(Err(error)) => tracing::warn!(job_id = job.id(), %error, "Job store recording failed"),
+    Err(_) => tracing::warn!(job_id = job.id(), "Job store recording timed out"),
+  }
 }
 
 /// Runs the scrape-queue and crawl-queue workers until a shutdown signal
@@ -402,17 +469,30 @@ pub async fn run_worker_until<F>(config: Config, shutdown: F) -> Result<(), Work
 where
   F: Future<Output = ()> + Send,
 {
+  run_worker_with_modules(config, shutdown, WorkerModules::default()).await
+}
+
+/// Routes both queue backends through an optional deployment webhook module.
+pub async fn run_worker_with_modules<F>(
+  config: Config,
+  shutdown: F,
+  modules: WorkerModules,
+) -> Result<(), WorkerError>
+where
+  F: Future<Output = ()> + Send,
+{
   if firecrawl_queue::queue::QueueBackendKind::from_env()
     == firecrawl_queue::queue::QueueBackendKind::Fdb
   {
     tracing::info!("NUQ_BACKEND selects FoundationDB; starting NuQ FDB worker");
-    return fdb_runtime::run_fdb_worker_until(config, shutdown).await;
+    return fdb_runtime::run_fdb_worker_with_modules(config, shutdown, modules).await;
   }
   let queue = QueueService::connect(&config).await.map_err(queue_error)?;
   let store = CrawlStore::connect(&config).await.map_err(queue_error)?;
   let redis = CrawlState::connect(&config).await?;
   let concurrency = TeamConcurrencyLimiter::new(redis.connection());
   let state = Arc::new(WorkerState {
+    modules,
     config: config.clone(),
     queue,
     store,
@@ -717,6 +797,7 @@ mod tests {
     let redis = CrawlState::connect(&config).await?;
     let concurrency = TeamConcurrencyLimiter::new(redis.connection());
     let state = Arc::new(WorkerState {
+      modules: WorkerModules::default(),
       config: config.clone(),
       queue,
       store,

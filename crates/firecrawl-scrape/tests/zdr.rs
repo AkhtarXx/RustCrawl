@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 //! Public-entry verification for zero-data-retention plumbing: the job's
 //! `zero_data_retention` flag reaches the transformers and blocks
 //! `enrich: ["file"]` file hosting with the ZDR warning on both the URL scrape

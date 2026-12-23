@@ -566,7 +566,10 @@ pub fn validation_error_message(issues: &[ValidationIssue]) -> String {
     "Unrecognized key in body -- please review the v2 API documentation for request body changes"
       .to_string()
   } else if issues.first().is_some_and(|issue| issue.code == "custom") {
-    issues[0].message.clone()
+    issues
+      .first()
+      .map(|issue| issue.message.clone())
+      .unwrap_or_default()
   } else {
     "Bad Request".to_string()
   }

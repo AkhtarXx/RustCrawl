@@ -3,6 +3,8 @@
 //! local mock LLM server; a process-wide async lock serializes registry and
 //! hook installation inside this test binary.
 
+#![allow(clippy::expect_used, clippy::panic, clippy::type_complexity)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -273,15 +275,16 @@ async fn start_mock_llm(delay_ms: u64, content: &'static str) -> MockLlm {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
           };
-          buf.extend_from_slice(&chunk[..n]);
+          buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
           if let Some(pos) = buf
             .windows(4)
             .position(|window| window == b"\r\n\r\n".as_slice())
           {
-            break pos + 4;
+            break pos.saturating_add(4);
           }
         };
-        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let headers =
+          String::from_utf8_lossy(buf.get(..header_end).unwrap_or_default()).to_string();
         let content_length = headers
           .lines()
           .find_map(|line| {
@@ -298,11 +301,12 @@ async fn start_mock_llm(delay_ms: u64, content: &'static str) -> MockLlm {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
           };
-          buf.extend_from_slice(&chunk[..n]);
+          buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
         }
         let body_end = header_end.saturating_add(content_length).min(buf.len());
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&buf[header_end..body_end])
-          && let Ok(mut requests) = requests.lock()
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(
+          buf.get(header_end..body_end).unwrap_or_default(),
+        ) && let Ok(mut requests) = requests.lock()
         {
           requests.push(value);
         }
@@ -627,7 +631,7 @@ async fn hooks_record_success_order_cancellation_timeout_and_observer_failure() 
   .map(str::to_string)
   .collect();
   assert_eq!(*trace.lock().expect("trace"), expected);
-  let events = finished.lock().expect("finished");
+  let events = finished.lock().expect("finished").clone();
   assert_eq!(events.len(), 1);
   let event = &events[0];
   assert_eq!(event.job_id, "hooks-success");
@@ -671,7 +675,7 @@ async fn hooks_record_success_order_cancellation_timeout_and_observer_failure() 
   .await
   .expect_err("cancellation is a failure");
   assert!(matches!(failure, ScrapeFailure::JobCancelled));
-  let events = finished.lock().expect("finished");
+  let events = finished.lock().expect("finished").clone();
   assert_eq!(events.len(), 1);
   assert!(events[0].document().is_none());
   assert!(matches!(
@@ -717,7 +721,7 @@ async fn hooks_record_success_order_cancellation_timeout_and_observer_failure() 
     ScrapeFailure::Timeout { processing: None }
   ));
   assert!(started.elapsed() < Duration::from_secs(2));
-  let events = finished.lock().expect("finished");
+  let events = finished.lock().expect("finished").clone();
   assert_eq!(events.len(), 1);
   assert!(matches!(
     events[0].error(),
@@ -777,7 +781,7 @@ async fn hooks_record_success_order_cancellation_timeout_and_observer_failure() 
   .expect_err("veto aborts scrape");
   assert!(matches!(failure, ScrapeFailure::BadRequest { .. }));
   assert_eq!(calls.load(Ordering::SeqCst), 0);
-  let events = finished.lock().expect("finished");
+  let events = finished.lock().expect("finished").clone();
   assert_eq!(events.len(), 1);
   assert!(matches!(
     events[0].error(),

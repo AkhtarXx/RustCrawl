@@ -377,7 +377,7 @@ fn parse_gif_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
 }
 
 fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
-  if bytes.len() < 4 || bytes.get(0) != Some(&0xff) || bytes.get(1) != Some(&0xd8) {
+  if bytes.len() < 4 || bytes.first() != Some(&0xff) || bytes.get(1) != Some(&0xd8) {
     return None;
   }
   let mut offset = 2_usize;
@@ -478,7 +478,7 @@ fn parse_bmp_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
 
 fn parse_ico_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
   if bytes.len() < 22
-    || bytes.get(0) != Some(&0x00)
+    || bytes.first() != Some(&0x00)
     || bytes.get(1) != Some(&0x00)
     || !bytes.get(2).is_some_and(|b| matches!(*b, 0x01 | 0x02))
     || bytes.get(3) != Some(&0x00)
@@ -1008,9 +1008,9 @@ fn hamming_distance(a: u64, b: u64) -> u32 {
 fn rgb_distance(a: [u8; 3], b: [u8; 3]) -> f64 {
   let [ar, ag, ab] = a;
   let [br, bg, bb] = b;
-  let dr = f64::from(i32::from(ar) - i32::from(br));
-  let dg = f64::from(i32::from(ag) - i32::from(bg));
-  let db = f64::from(i32::from(ab) - i32::from(bb));
+  let dr = f64::from(i32::from(ar).saturating_sub(i32::from(br)));
+  let dg = f64::from(i32::from(ag).saturating_sub(i32::from(bg)));
+  let db = f64::from(i32::from(ab).saturating_sub(i32::from(bb)));
   (dr * dr + dg * dg + db * db).sqrt()
 }
 
@@ -1431,12 +1431,11 @@ pub(crate) fn classify_image(
   }
 
   // 8. Format / extension fallback
-  if matches!(content_type.as_str(), "image/webp" | "image/avif")
-    || test_re(&PHOTO_EXT_RE, &url_text)
+  if (matches!(content_type.as_str(), "image/webp" | "image/avif")
+    || test_re(&PHOTO_EXT_RE, &url_text))
+    && min_dim.is_none_or(|value| value >= 100)
   {
-    if min_dim.is_none_or(|value| value >= 100) {
-      return "photography";
-    }
+    return "photography";
   }
   if candidate.source == ImageSource::VideoPoster {
     return "photography";

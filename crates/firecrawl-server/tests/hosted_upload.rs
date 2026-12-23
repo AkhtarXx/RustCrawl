@@ -378,16 +378,30 @@ async fn fixture_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  assert_eq!(response["data"]["method"], "POST");
-  assert!(response["data"]["fields"]["key"].is_string());
-  let upload_ref = response["data"]["uploadRef"]
+  assert_eq!(
+    response
+      .pointer("/data/method")
+      .unwrap_or(&serde_json::Value::Null),
+    "POST"
+  );
+  assert!(
+    response
+      .pointer("/data/fields/key")
+      .unwrap_or(&serde_json::Value::Null)
+      .is_string()
+  );
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?;
   let body = json!({"uploadRef":upload_ref,"formats":["markdown"]});
   let (code, document) = post(app.clone(), "/v2/parse", body.clone()).await?;
   assert_eq!(code, 200, "{document}");
   assert!(
-    document["data"]["markdown"]
+    document
+      .pointer("/data/markdown")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|text| text.contains("Hosted Fixture Marker"))
   );
@@ -406,7 +420,10 @@ async fn fixture_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 503, "{error}");
-  assert_eq!(error["code"], "PARSE_UPLOAD_STORAGE_UNAVAILABLE");
+  assert_eq!(
+    error.pointer("/code").unwrap_or(&serde_json::Value::Null),
+    "PARSE_UPLOAD_STORAGE_UNAVAILABLE"
+  );
   assert_eq!(
     *events.lock().unwrap_or_else(|e| e.into_inner()),
     ["prepare", "read", "delete", "prepare", "delete"]
@@ -429,10 +446,27 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  assert_eq!(response["data"]["method"], "PUT");
-  assert!(response["data"]["fields"].is_null());
-  assert_eq!(response["data"]["headers"]["Content-Type"], "text/html");
-  let upload_url = response["data"]["uploadUrl"]
+  assert_eq!(
+    response
+      .pointer("/data/method")
+      .unwrap_or(&serde_json::Value::Null),
+    "PUT"
+  );
+  assert!(
+    response
+      .pointer("/data/fields")
+      .unwrap_or(&serde_json::Value::Null)
+      .is_null()
+  );
+  assert_eq!(
+    response
+      .pointer("/data/headers/Content-Type")
+      .unwrap_or(&serde_json::Value::Null),
+    "text/html"
+  );
+  let upload_url = response
+    .pointer("/data/uploadUrl")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadUrl")?
     .to_string();
@@ -441,7 +475,9 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
     "{upload_url}"
   );
   assert!(upload_url.contains("X-Amz-Signature="), "{upload_url}");
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -451,7 +487,9 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   let (code, missing) = post(app.clone(), "/v2/parse", parse_body.clone()).await?;
   assert_eq!(code, 400, "{missing}");
   assert!(
-    missing["error"]
+    missing
+      .pointer("/error")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|message| message.contains("not available")),
     "{missing}"
@@ -470,7 +508,9 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   let (code, document) = post(app.clone(), "/v2/parse", parse_body.clone()).await?;
   assert_eq!(code, 200, "{document}");
   assert!(
-    document["data"]["markdown"]
+    document
+      .pointer("/data/markdown")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|text| text.contains("S3 Hosted Marker")),
     "{document}"
@@ -529,7 +569,9 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -554,7 +596,9 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   let (code, document) = post(app.clone(), "/v2/parse", parse_body.clone()).await?;
   assert_eq!(code, 200, "{document}");
   assert!(
-    document["data"]["markdown"]
+    document
+      .pointer("/data/markdown")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|text| text.contains("S3 Direct Marker")),
     "{document}"
@@ -570,11 +614,15 @@ async fn s3_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  let upload_url = response["data"]["uploadUrl"]
+  let upload_url = response
+    .pointer("/data/uploadUrl")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadUrl")?
     .to_string();
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -624,7 +672,9 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -646,7 +696,10 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   // Expired refs are refused by parse and by the direct upload route.
   let (code, error) = post(app.clone(), "/v2/parse", json!({"uploadRef": expired_ref})).await?;
   assert_eq!(code, 400, "{error}");
-  assert_eq!(error["error"], "uploadRef has expired.");
+  assert_eq!(
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
+    "uploadRef has expired."
+  );
   let encoded_expired =
     url::form_urlencoded::byte_serialize(expired_ref.as_bytes()).collect::<String>();
   let (code, error) = put_bytes(
@@ -657,7 +710,10 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 400, "{error}");
-  assert_eq!(error["error"], "uploadRef has expired.");
+  assert_eq!(
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
+    "uploadRef has expired."
+  );
 
   // A validly signed ref whose upload ID was never committed (or expired)
   // answers 404 on the direct upload route.
@@ -685,7 +741,10 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 404, "{error}");
-  assert_eq!(error["error"], "Upload URL not found or expired.");
+  assert_eq!(
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
+    "Upload URL not found or expired."
+  );
 
   // Refs minted for another driver are refused.
   let other_driver_ref = sign_upload_ref(
@@ -709,7 +768,10 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 400, "{error}");
-  assert_eq!(error["error"], "uploadRef does not match this upload URL.");
+  assert_eq!(
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
+    "uploadRef does not match this upload URL."
+  );
   let (code, error) = post(
     app.clone(),
     "/v2/parse",
@@ -718,7 +780,7 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   .await?;
   assert_eq!(code, 400, "{error}");
   assert_eq!(
-    error["error"],
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
     "uploadRef does not match configured upload storage."
   );
 
@@ -740,7 +802,9 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   .await?;
   assert_eq!(code, 200, "{document}");
   assert!(
-    document["data"]["markdown"]
+    document
+      .pointer("/data/markdown")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|text| text.contains("Local Marker")),
     "{document}"
@@ -748,7 +812,9 @@ async fn local_refs_flow() -> Result<(), Box<dyn std::error::Error>> {
   let (code, replay) = post(app.clone(), "/v2/parse", json!({"uploadRef": upload_ref})).await?;
   assert_eq!(code, 400, "{replay}");
   assert!(
-    replay["error"]
+    replay
+      .pointer("/error")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|message| message.contains("not available")),
     "{replay}"
@@ -766,7 +832,9 @@ async fn read_only_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -780,8 +848,14 @@ async fn read_only_driver_flow() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 404, "{error}");
-  assert_eq!(error["code"], "NOT_FOUND");
-  assert_eq!(error["error"], "Local parse upload storage is disabled.");
+  assert_eq!(
+    error.pointer("/code").unwrap_or(&serde_json::Value::Null),
+    "NOT_FOUND"
+  );
+  assert_eq!(
+    error.pointer("/error").unwrap_or(&serde_json::Value::Null),
+    "Local parse upload storage is disabled."
+  );
   Ok(())
 }
 
@@ -914,7 +988,9 @@ async fn s3_builtin_env_child() -> Result<(), Box<dyn std::error::Error>> {
   )
   .await?;
   assert_eq!(code, 200, "{response}");
-  let upload_url = response["data"]["uploadUrl"]
+  let upload_url = response
+    .pointer("/data/uploadUrl")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadUrl")?
     .to_string();
@@ -922,7 +998,9 @@ async fn s3_builtin_env_child() -> Result<(), Box<dyn std::error::Error>> {
     upload_url.starts_with(&format!("{endpoint}/test-bucket/parse-uploads/bypass/")),
     "{upload_url}"
   );
-  let upload_ref = response["data"]["uploadRef"]
+  let upload_ref = response
+    .pointer("/data/uploadRef")
+    .unwrap_or(&serde_json::Value::Null)
     .as_str()
     .ok_or("missing uploadRef")?
     .to_string();
@@ -937,7 +1015,9 @@ async fn s3_builtin_env_child() -> Result<(), Box<dyn std::error::Error>> {
   let (code, document) = post(app.clone(), "/v2/parse", parse_body.clone()).await?;
   assert_eq!(code, 200, "{document}");
   assert!(
-    document["data"]["markdown"]
+    document
+      .pointer("/data/markdown")
+      .unwrap_or(&serde_json::Value::Null)
       .as_str()
       .is_some_and(|text| text.contains("Builtin S3 Env Marker")),
     "{document}"

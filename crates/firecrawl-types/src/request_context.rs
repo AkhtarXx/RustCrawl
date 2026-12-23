@@ -1,4 +1,4 @@
-﻿//! Who sent a request, and the terms the request runs under, ported from
+//! Who sent a request, and the terms the request runs under, ported from
 //! `apps/api/src/service/request-context.ts`, plus the task-local carrier that
 //! propagates the context through asynchronous work in this port.
 //!
@@ -442,16 +442,17 @@ pub fn job_context(data: &Value) -> RequestContext {
   } else {
     nested(data, "internalOptions")
   };
-  let mut facts = RequestFacts::default();
-  facts.team_id = string_field(data, "team_id").unwrap_or_else(|| "bypass".to_string());
-  facts.zero_data_retention = bool_field(data, "zeroDataRetention");
-  facts.flags = options
-    .and_then(|options| options.get("teamFlags"))
-    .cloned();
-  facts.org_id = options.and_then(|options| options.get("orgId")).cloned();
-  facts.api_key_id = data.get("apiKeyId").cloned();
-  facts.billing = data.get("billing").cloned();
-  request_context(facts)
+  request_context(RequestFacts {
+    team_id: string_field(data, "team_id").unwrap_or_else(|| "bypass".to_string()),
+    zero_data_retention: bool_field(data, "zeroDataRetention"),
+    flags: options
+      .and_then(|options| options.get("teamFlags"))
+      .cloned(),
+    org_id: options.and_then(|options| options.get("orgId")).cloned(),
+    api_key_id: data.get("apiKeyId").cloned(),
+    billing: data.get("billing").cloned(),
+    ..Default::default()
+  })
 }
 
 /// The context a crawl runs under, with the same fallback as [`job_context`].
@@ -463,14 +464,15 @@ pub fn crawl_context(crawl: &Value) -> RequestContext {
     return context;
   }
   let options = nested(crawl, "internalOptions");
-  let mut facts = RequestFacts::default();
-  facts.team_id = string_field(crawl, "team_id").unwrap_or_else(|| "bypass".to_string());
-  facts.zero_data_retention = bool_field(crawl, "zeroDataRetention");
-  facts.flags = options
-    .and_then(|options| options.get("teamFlags"))
-    .cloned();
-  facts.org_id = options.and_then(|options| options.get("orgId")).cloned();
-  request_context(facts)
+  request_context(RequestFacts {
+    team_id: string_field(crawl, "team_id").unwrap_or_else(|| "bypass".to_string()),
+    zero_data_retention: bool_field(crawl, "zeroDataRetention"),
+    flags: options
+      .and_then(|options| options.get("teamFlags"))
+      .cloned(),
+    org_id: options.and_then(|options| options.get("orgId")).cloned(),
+    ..Default::default()
+  })
 }
 
 /// Whether a stored payload or crawl record is under zero data retention,

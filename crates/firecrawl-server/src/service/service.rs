@@ -58,9 +58,11 @@ pub struct ServiceLogMeta {
 }
 
 /// Where the service reports a failure it does not pass on to a caller.
+type ServiceLogSink = dyn Fn(&str, ServiceLogMeta) + Send + Sync;
+
 #[derive(Clone)]
 pub struct Logger {
-  func: Arc<dyn Fn(&str, ServiceLogMeta) + Send + Sync>,
+  func: Arc<ServiceLogSink>,
 }
 
 impl fmt::Debug for Logger {
@@ -346,6 +348,9 @@ pub enum ServiceError {
 #[derive(Clone)]
 pub struct Service {
   pub modules: Modules,
+  pub(crate) custom_worker_webhooks: bool,
+  pub(crate) custom_worker_limits: bool,
+  pub(crate) custom_worker_job_store: bool,
   pub hooks: Hooks,
   pub engines: EngineRegistry,
   pub search_providers: SearchProviderRegistry,
@@ -463,6 +468,9 @@ pub fn create_service(config: ServiceConfig, parts: CoreParts) -> Result<Service
     }
   }
 
+  let custom_worker_webhooks = config.modules.webhooks.is_some();
+  let custom_worker_limits = config.modules.limits.is_some();
+  let custom_worker_job_store = config.modules.job_store.is_some();
   let modules = Modules::from_config(config.modules);
 
   let mut names: Vec<String> = Vec::with_capacity(extensions.len());
@@ -568,6 +576,9 @@ pub fn create_service(config: ServiceConfig, parts: CoreParts) -> Result<Service
 
   Ok(Service {
     modules,
+    custom_worker_webhooks,
+    custom_worker_limits,
+    custom_worker_job_store,
     hooks,
     engines,
     search_providers,
@@ -781,10 +792,11 @@ pub async fn run_and_shutdown(
   };
   let was_installed = installed_service().is_some();
   let result = run(Arc::clone(&next), role, entry, options).await;
-  if !was_installed && installed_service().is_some() {
-    if let Err(error) = shutdown_service(Some(role), Some(&signal)).await {
-      tracing::error!(%error, role, "process.stop hook failed during shutdown");
-    }
+  if !was_installed
+    && installed_service().is_some()
+    && let Err(error) = shutdown_service(Some(role), Some(&signal)).await
+  {
+    tracing::error!(%error, role, "process.stop hook failed during shutdown");
   }
   result
 }
@@ -795,9 +807,6 @@ pub async fn run_process_stop(role: Option<&str>) -> Result<(), HookError> {
   let Some(current) = installed_service() else {
     return Ok(());
   };
-  if !current.hooks.has(HookPoint::ProcessStop) {
-    return Ok(());
-  }
   let cell = {
     let mut slot = lock(stop_run_slot());
     Arc::clone(slot.get_or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())))
@@ -811,10 +820,17 @@ pub async fn run_process_stop(role: Option<&str>) -> Result<(), HookError> {
   let service_for_stop = current;
   cell
     .get_or_init(|| async move {
-      service_for_stop
+      let stop = service_for_stop
         .hooks
         .run(HookPoint::ProcessStop, json!({ "role": active_role }))
+        .await;
+      let webhooks = service_for_stop
+        .modules
+        .webhooks
+        .shutdown()
         .await
+        .map_err(HookError::Message);
+      stop.and(webhooks)
     })
     .await
     .clone()

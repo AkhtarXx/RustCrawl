@@ -1,4 +1,7 @@
+#![allow(clippy::expect_used)]
+
 use firecrawl_search::{SearchRequest, search};
+
 use firecrawl_types::Config;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -35,7 +38,7 @@ async fn fixture_server(
         if read == 0 {
           break;
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
         if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
           break;
         }

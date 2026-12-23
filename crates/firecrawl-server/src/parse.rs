@@ -2432,14 +2432,14 @@ pub async fn parse_controller(
     TranslatedRequest::Generic(data) => data.body,
     _ => opened.body.clone(),
   };
-  let outcome = run_parse(
+  let outcome = Box::pin(run_parse(
     state.clone(),
     file,
     options,
     job_id.clone(),
     service.clone(),
     ctx.clone(),
-  )
+  ))
   .await;
 
   // The original cleans the staged upload up when the response finishes —
@@ -2570,7 +2570,7 @@ async fn run_parse(
       &state.config,
     ),
   );
-  let document = scope(ctx, scrape)
+  let document = Box::pin(scope(ctx, scrape))
     .await
     .map_err(|failure| ApiError::Scrape {
       failure,

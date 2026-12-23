@@ -111,12 +111,12 @@ fn handle_redis_command(args: &[String], state: &Arc<Mutex<FakeRedisState>>) -> 
     }
     "DEL" => {
       let removed = usize::from(state.strings.remove(&key).is_some())
-        + usize::from(state.sets.remove(&key).is_some());
+        .saturating_add(usize::from(state.sets.remove(&key).is_some()));
       format!(":{removed}\r\n")
     }
     "EXISTS" => {
-      let exists =
-        usize::from(state.strings.contains_key(&key)) + usize::from(state.sets.contains_key(&key));
+      let exists = usize::from(state.strings.contains_key(&key))
+        .saturating_add(usize::from(state.sets.contains_key(&key)));
       format!(":{exists}\r\n")
     }
     "EXPIRE" | "PEXPIRE" => ":1\r\n".to_string(),
@@ -184,7 +184,7 @@ async fn serve_redis_connection(
       else {
         return Ok(());
       };
-      let mut buffer = vec![0u8; length + 2];
+      let mut buffer = vec![0u8; length.saturating_add(2)];
       reader.read_exact(&mut buffer).await?;
       buffer.truncate(length);
       args.push(String::from_utf8_lossy(&buffer).to_string());

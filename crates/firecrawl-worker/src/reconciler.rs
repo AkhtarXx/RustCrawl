@@ -450,8 +450,7 @@ impl ReconcilerBackend for RedisReconcilerBackend {
       if let Some(fdb) = self.queue.fdb_client() {
         let version = tokio::time::timeout(Duration::from_secs(1), fdb.health())
           .await
-          .map_err(|_| "FoundationDB health check timed out".to_string())?
-          .map_err(|error| error)?;
+          .map_err(|_| "FoundationDB health check timed out".to_string())??;
         let _ = version;
       }
       Ok(())

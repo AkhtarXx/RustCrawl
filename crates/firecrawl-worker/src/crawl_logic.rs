@@ -29,7 +29,7 @@ use crate::crawl_state::{
 use crate::scrape_job::{
   ScrapeJobInput, build_crawler, job_error, retryable_error, serialize_plain_error,
 };
-use crate::webhook::{WebhookEvent, WebhookPayload, spawn_webhook_event};
+use crate::webhook::{WebhookEvent, WebhookPayload};
 
 /// "TEMP: max 20 sitemaps per crawl" from scrape-worker.ts.
 const MAX_SITEMAPS_PER_CRAWL: u64 = 20;
@@ -159,8 +159,7 @@ async fn run_kickoff(
   // the self-host env-var webhook does not fire started events.
   let webhook = stored.get("webhook").filter(|value| !value.is_null());
   if webhook.is_some() {
-    spawn_webhook_event(
-      &state.config,
+    state.dispatch_webhook(
       webhook,
       &team_id,
       crawl_id,
@@ -550,8 +549,7 @@ async fn finish_crawl_super(
   } else {
     WebhookEvent::BatchScrapeCompleted
   };
-  spawn_webhook_event(
-    &state.config,
+  state.dispatch_webhook(
     stored.get("webhook"),
     team_id,
     crawl_id,

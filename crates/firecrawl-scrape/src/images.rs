@@ -113,7 +113,7 @@ fn parse_link_sizes(sizes: Option<&str>) -> (Option<u32>, Option<u32>) {
   let Some(re) = LINK_SIZE_RE.as_ref() else {
     return best;
   };
-  for token in sizes.trim().split_whitespace() {
+  for token in sizes.split_whitespace() {
     let Some(caps) = re.captures(token) else {
       continue;
     };
@@ -153,7 +153,12 @@ fn parse_srcset_urls(srcset: &str) -> Vec<String> {
     let start = i;
     let is_data = chars
       .get(i..i.saturating_add(5))
-      .map(|slice| slice.iter().collect::<String>().to_ascii_lowercase() == "data:")
+      .map(|slice| {
+        slice
+          .iter()
+          .collect::<String>()
+          .eq_ignore_ascii_case("data:")
+      })
       .unwrap_or(false);
     if is_data {
       while i < len && chars.get(i).is_some_and(|c| !c.is_whitespace()) {
@@ -352,10 +357,10 @@ fn build_context_hints(
 
 fn first_descendant_named(node: &NodeRef, tag: &str) -> Option<NodeDataRef<ElementData>> {
   for child in node.children() {
-    if let Some(element) = child.clone().into_element_ref() {
-      if tag_name(&element) == tag {
-        return Some(element);
-      }
+    if let Some(element) = child.clone().into_element_ref()
+      && tag_name(&element) == tag
+    {
+      return Some(element);
     }
     if let Some(found) = first_descendant_named(&child, tag) {
       return Some(found);

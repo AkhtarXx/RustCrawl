@@ -387,6 +387,7 @@ pub struct PolicyContextInput {
 
 /// Outcome of resolving a request context for an auxiliary route.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Preserve the public module interface.
 pub enum PolicyContextResult {
   Ok {
     ctx: RequestContext,
@@ -589,12 +590,14 @@ pub enum JobOutcome {
   Failed { error: String },
 }
 
+pub type JobOwnerMatch = dyn Fn(&str) -> bool + Send + Sync;
+
 /// Ownership and optional expiry metadata returned by `JobStoreModule::owner`.
 #[derive(Clone)]
 pub struct JobOwner {
   pub team_id: String,
   pub expires_at_ms: Option<i64>,
-  pub matches_team: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+  pub matches_team: Option<Arc<JobOwnerMatch>>,
 }
 
 impl fmt::Debug for JobOwner {
@@ -852,6 +855,9 @@ pub type WebhookSendFuture<'a> =
 /// Webhook signing and delivery module.
 pub trait WebhooksModule: Send + Sync {
   fn signing_secret<'a>(&'a self) -> ModuleFuture<'a, Option<String>>;
+  fn shutdown(&self) -> ModuleFuture<'_, Result<(), String>> {
+    Box::pin(async { Ok(()) })
+  }
   fn deliver<'a>(
     &'a self,
     ctx: &'a WebhookContext,

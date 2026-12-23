@@ -610,10 +610,7 @@ mod tests {
     let model = registry
       .get("alpha")
       .and_then(|p| p.model("m", &LlmModelOptions::default()).ok());
-    assert_eq!(
-      model.and_then(|m| Some(m.model_id)),
-      Some("new:m".to_string())
-    );
+    assert_eq!(model.map(|m| m.model_id), Some("new:m".to_string()));
   }
 
   #[test]
@@ -952,8 +949,8 @@ mod tests {
               .get("content-length")
               .and_then(|value| value.parse().ok())
               .unwrap_or(0);
-            let body_start = header_end + 4;
-            while buffer.len() < body_start + length {
+            let body_start = header_end.saturating_add(4);
+            while buffer.len() < body_start.saturating_add(length) {
               let read = stream.read(&mut chunk).await.unwrap_or(0);
               if read == 0 {
                 break;
@@ -961,7 +958,7 @@ mod tests {
               buffer.extend_from_slice(&chunk[..read]);
             }
             let body_bytes = buffer
-              .get(body_start..body_start + length)
+              .get(body_start..body_start.saturating_add(length))
               .unwrap_or_default();
             let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
             seen
@@ -1040,7 +1037,7 @@ mod tests {
       }),
       ..Default::default()
     };
-    let document = scope_llm(
+    let document = Box::pin(scope_llm(
       Some(service),
       firecrawl_scrape::scrape(
         "job-llm-bridge".to_string(),
@@ -1049,7 +1046,7 @@ mod tests {
         internal,
         config,
       ),
-    )
+    ))
     .await?;
     Ok(document.json.unwrap_or(Value::Null))
   }
@@ -1079,7 +1076,7 @@ mod tests {
     let Some(custom) = custom else {
       return;
     };
-    let value = scrape_json_with_service(&custom, &config)
+    let value = Box::pin(scrape_json_with_service(&custom, &config))
       .await
       .expect("custom provider extraction");
     assert_eq!(value, serde_json::json!({"answer": 42}));
@@ -1125,7 +1122,7 @@ mod tests {
     let Some(fallback) = fallback else {
       return;
     };
-    let value = scrape_json_with_service(&fallback, &config)
+    let value = Box::pin(scrape_json_with_service(&fallback, &config))
       .await
       .expect("fallback provider extraction");
     assert_eq!(value, serde_json::json!({"answer": 42}));

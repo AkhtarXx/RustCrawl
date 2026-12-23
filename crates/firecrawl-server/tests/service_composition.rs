@@ -215,7 +215,7 @@ async fn defaults_map_self_hosted_modules_and_queue_limits_request_behavior()
       .job_store
       .usage("request-1")
       .await
-      .map_err(|e| std::io::Error::other(e))?,
+      .map_err(std::io::Error::other)?,
     None
   );
   // Limits defaults: unlimited concurrency, base priority.

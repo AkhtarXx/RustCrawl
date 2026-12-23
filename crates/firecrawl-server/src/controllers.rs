@@ -129,6 +129,7 @@ async fn resolve_job_priority(service: &Service, ctx: &RequestContext, base: i32
 }
 
 /// Builds the `JobRecord` core controllers register in the job store.
+#[allow(clippy::too_many_arguments)]
 fn job_record(
   id: &str,
   kind: JobKind,
@@ -937,7 +938,7 @@ pub async fn scrape_controller(
       &state.config,
     )),
   );
-  let document = match scope(ctx.clone(), scrape).await {
+  let document = match Box::pin(scope(ctx.clone(), scrape)).await {
     Ok(document) => document,
     Err(failure) => {
       let _ = service
@@ -1053,7 +1054,7 @@ async fn read_job_json(state: &AppState, job_id: &str) -> Result<Option<Value>, 
     .scrape_queue()
     .get_job(job_id)
     .await
-    .map_err(|error| queue_error(error.into()))?
+    .map_err(queue_error)?
   else {
     return Ok(None);
   };
@@ -1373,7 +1374,7 @@ pub async fn crawl_controller(
   let id = Uuid::now_v7().to_string();
   let zero_data_retention = ctx.zero_data_retention;
 
-  scope(ctx.clone(), async move {
+  Box::pin(scope(ctx.clone(), async move {
   // Claimed only once the request is known to be valid, so a corrected retry
   // can reuse the key.
   if let Some(key) = headers
@@ -1666,7 +1667,7 @@ pub async fn crawl_controller(
     }
   })?;
   Ok(Json(payload).into_response())
-  })
+  }))
   .await
 }
 
@@ -3264,7 +3265,7 @@ pub async fn concurrency_check_controller(
     .scrape_queue()
     .get_job_counts()
     .await
-    .map_err(|error| queue_error(error.into()))?;
+    .map_err(queue_error)?;
   let max_concurrency = match state.service() {
     Some(service) => service
       .modules
@@ -3299,7 +3300,7 @@ pub async fn team_queue_status_controller(
     .scrape_queue()
     .get_job_counts()
     .await
-    .map_err(|error| queue_error(error.into()))?;
+    .map_err(queue_error)?;
 
   let most_recent_success = state
     .store
@@ -3493,7 +3494,7 @@ fn render_admin_metrics(counts: &firecrawl_queue::JobCounts) -> String {
 pub async fn admin_metrics_controller(State(state): State<Arc<AppState>>) -> Response {
   let counts = match state.queue.scrape_queue().get_job_counts().await {
     Ok(counts) => counts,
-    Err(error) => return queue_error(error.into()).into_response(),
+    Err(error) => return queue_error(error).into_response(),
   };
   let text = render_admin_metrics(&counts);
   ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()

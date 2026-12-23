@@ -141,8 +141,9 @@ impl Default for FdbQueueOptions {
 
 /// Job lifecycle states of a NuQ FoundationDB record (`NuqFdbJobStatus` in
 /// `services/worker/nuq-fdb/keyspace.ts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FdbJobStatus {
+  #[default]
   Pending,
   Queued,
   Active,
@@ -178,12 +179,6 @@ pub struct FdbJobSnapshot {
   pub payload: Option<Value>,
   pub returnvalue: Option<Value>,
   pub failed_reason: Option<String>,
-}
-
-impl Default for FdbJobStatus {
-  fn default() -> Self {
-    Self::Pending
-  }
 }
 
 /// One job published to a FoundationDB queue.
@@ -1181,13 +1176,19 @@ mod tests {
       });
     let _ = crate::priority::install_priority_resolver(resolver);
 
-    let mut owner_a = ScrapeJobData::default();
-    owner_a.team_id = "priority-owner-a".to_string();
-    owner_a.zero_data_retention = Some(true);
-    let mut owner_b = ScrapeJobData::default();
-    owner_b.team_id = "priority-owner-b".to_string();
-    let mut failing = ScrapeJobData::default();
-    failing.team_id = "priority-failing-owner".to_string();
+    let owner_a = ScrapeJobData {
+      team_id: "priority-owner-a".into(),
+      zero_data_retention: Some(true),
+      ..Default::default()
+    };
+    let owner_b = ScrapeJobData {
+      team_id: "priority-owner-b".into(),
+      ..Default::default()
+    };
+    let failing = ScrapeJobData {
+      team_id: "priority-failing-owner".into(),
+      ..Default::default()
+    };
 
     assert_eq!(resolved_priority(Some(10), &owner_a).await, 3);
     assert_eq!(resolved_priority(Some(10), &owner_b).await, 40);

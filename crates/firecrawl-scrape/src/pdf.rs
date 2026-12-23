@@ -134,7 +134,10 @@ pub async fn scrape_pdf(meta: &ScrapeMeta) -> Result<EngineScrapeResult, ScrapeF
   // refetch before parsing or base64-encoding the file.
   let had_prefetch = meta.has_pdf_prefetch();
   let prefetch = match meta.take_pdf_prefetch() {
-    Some(slot) => Some(crate::pdf_handoff::recover_prefetch(meta, slot.into_handoff()).await),
+    Some(slot) => match slot.into_handoff() {
+      Some(handoff) => Some(crate::pdf_handoff::recover_prefetch(meta, handoff).await),
+      None => None,
+    },
     None => None,
   };
 

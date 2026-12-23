@@ -673,7 +673,9 @@ mod tests {
   use std::sync::Mutex;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  fn collecting_reporter() -> (HookReporter, Arc<Mutex<Vec<(String, String)>>>) {
+  type ReportedHooks = Arc<Mutex<Vec<(String, String)>>>;
+
+  fn collecting_reporter() -> (HookReporter, ReportedHooks) {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&errors);
     let reporter: HookReporter = Arc::new(move |hook, error| {

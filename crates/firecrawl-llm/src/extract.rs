@@ -993,6 +993,7 @@ const SHADOW_ABSTENTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs one structured extraction request: resolves `$defs`, performs the
 /// completion with the selected model, and unwraps a root-array wrapper.
+#[allow(clippy::too_many_arguments)]
 async fn run_extraction(
   config: &Config,
   markdown: &str,

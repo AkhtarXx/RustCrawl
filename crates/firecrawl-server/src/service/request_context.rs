@@ -92,11 +92,12 @@ mod tests {
       scope(ctx, async move {
         let inner = current().unwrap_or_default();
         inner.state.add_warning("started");
-        spawn(inner, async move {
+        let background = spawn(inner, async move {
           tokio::time::sleep(Duration::from_millis(10)).await;
           let ctx = current();
           let _ = tx.send(ctx.map(|ctx| (ctx.owner, ctx.trace_id, ctx.state.warnings())));
-        })
+        });
+        (background,)
       })
       .await
     };
@@ -109,7 +110,7 @@ mod tests {
         vec!["started".to_string()]
       ))
     );
-    handle.await.unwrap_or_default();
+    handle.0.await.unwrap_or_default();
     assert!(current().is_none());
   }
 }

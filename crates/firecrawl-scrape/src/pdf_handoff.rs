@@ -417,8 +417,8 @@ impl PdfPrefetch {
     Self(Some(handoff))
   }
 
-  pub(crate) fn into_handoff(mut self) -> PdfHandoff {
-    self.0.take().expect("PDF prefetch present")
+  pub(crate) fn into_handoff(mut self) -> Option<PdfHandoff> {
+    self.0.take()
   }
 }
 
@@ -970,7 +970,7 @@ mod tests {
             Ok(received) => {
               raw.extend_from_slice(&buf[..received]);
               if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
-                break Some(pos + 4);
+                break Some(pos.saturating_add(4));
               }
             }
           }
@@ -989,7 +989,7 @@ mod tests {
               .flatten()
           })
           .unwrap_or(0);
-        while raw.len() < header_end + content_length {
+        while raw.len() < header_end.saturating_add(content_length) {
           match socket.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(received) => raw.extend_from_slice(&buf[..received]),

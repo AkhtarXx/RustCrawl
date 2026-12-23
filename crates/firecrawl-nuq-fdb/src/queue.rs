@@ -374,7 +374,7 @@ pub fn split_batches(
   Ok(batches)
 }
 
-fn map_get<'a, V: Copy>(map: &'a [(String, V)], key: &str) -> Option<V> {
+fn map_get<V: Copy>(map: &[(String, V)], key: &str) -> Option<V> {
   map.iter().find(|(k, _)| k == key).map(|(_, value)| *value)
 }
 
@@ -1070,7 +1070,7 @@ pub async fn add_jobs_atomic_core<R: AtomicEnqueueRunner>(
 pub enum TakeOutcome {
   Empty,
   Dropped,
-  Job(ClaimedJobView),
+  Job(Box<ClaimedJobView>),
 }
 
 fn truncate_utf8(value: &str, max: usize) -> &str {
@@ -1355,7 +1355,7 @@ pub async fn take_from_shard_core<T: Tx>(
     set_group_job_index(tx, ks, gid, &entry.i, true, "active")?;
   }
 
-  Ok(TakeOutcome::Job(ClaimedJobView {
+  Ok(TakeOutcome::Job(Box::new(ClaimedJobView {
     id: entry.i.clone(),
     status: "active".to_owned(),
     created_at_ms: meta.c,
@@ -1369,7 +1369,7 @@ pub async fn take_from_shard_core<T: Tx>(
       Some(meta.o)
     },
     group_id: meta.g,
-  }))
+  })))
 }
 
 /// Terminal outcome for `finish_or_fail_core`.
@@ -2384,7 +2384,7 @@ mod native {
           .await
           .map_err(|_| DbError::Deadline)??;
         match outcome {
-          TakeOutcome::Job(job) => return Ok(Some(job)),
+          TakeOutcome::Job(job) => return Ok(Some(*job)),
           TakeOutcome::Empty => return Ok(None),
           TakeOutcome::Dropped => continue,
         }

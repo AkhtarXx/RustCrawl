@@ -394,6 +394,25 @@ pub struct WebhookPayload {
   pub error: Option<String>,
 }
 
+/// Dispatches an event through the deployment that started this worker.
+pub type WebhookDispatch =
+  dyn Fn(&Config, Option<&Value>, &str, &str, WebhookPayload) + Send + Sync;
+
+impl crate::WorkerState {
+  pub(crate) fn dispatch_webhook(
+    &self,
+    webhook: Option<&Value>,
+    team_id: &str,
+    job_id: &str,
+    payload: WebhookPayload,
+  ) {
+    match &self.modules.webhooks {
+      Some(dispatch) => dispatch(&self.config, webhook, team_id, job_id, payload),
+      None => spawn_webhook_event(&self.config, webhook, team_id, job_id, payload),
+    }
+  }
+}
+
 /// Fire-and-forget webhook delivery, the `void sender.send(...)` pattern the
 /// original uses for every worker-side event. Builds a sender from the
 /// request/stored webhook (falling back to `SELF_HOSTED_WEBHOOK_URL`) and

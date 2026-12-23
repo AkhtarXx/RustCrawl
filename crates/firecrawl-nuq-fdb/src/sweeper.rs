@@ -462,7 +462,7 @@ pub async fn process_team_raise_task_core<T: Tx>(
     .await
     .map_err(Error::Tx)?;
   let active = decode_i64(active.as_deref().unwrap_or_default());
-  let mut free = limit.saturating_sub(active).max(0).min(32);
+  let mut free = limit.saturating_sub(active).clamp(0, 32);
   let mut promoted: i64 = 0;
   while free > 0 {
     let Some(entry) = pop_team_pending(tx, ctx, tid, &mut txc).await? else {
@@ -500,7 +500,7 @@ pub async fn process_key_raise_task_core<T: Tx>(
     .map_err(Error::Tx)?
     .map(|buf| decode_i64(&buf))
     .unwrap_or_default();
-  let mut free = limit.saturating_sub(active).max(0).min(32);
+  let mut free = limit.saturating_sub(active).clamp(0, 32);
   let mut promoted: i64 = 0;
   while free > 0 {
     let Some(entry) = pop_key_pending(tx, ctx, kid, &mut txc).await? else {

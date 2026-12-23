@@ -175,7 +175,7 @@ fn strip_fenced_code(text: &str) -> String {
       .and_then(|caps| caps.get(1).map(|m| (m.as_str().to_string(), m.end())));
     if let Some((fence_char, fence_len)) = fence {
       let closes = matched.as_ref().is_some_and(|(run, end)| {
-        run.chars().next() == Some(fence_char)
+        run.starts_with(fence_char)
           && run.len() >= fence_len
           && line.get(*end..).is_some_and(|rest| rest.trim().is_empty())
       });
@@ -396,7 +396,11 @@ fn email_span(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
   let len = bytes.len();
   // An `@` not preceded by a local-part byte cannot start an email-shaped
   // span; rejecting it here keeps pathological runs of `@` linear.
-  if at == 0 || !bytes.get(at - 1).is_some_and(|b| is_local_byte(*b)) {
+  if at == 0
+    || !bytes
+      .get(at.saturating_sub(1))
+      .is_some_and(|b| is_local_byte(*b))
+  {
     return None;
   }
   let mut start = at;
@@ -582,12 +586,10 @@ fn match_itu_country_code(digits: &str) -> Option<&'static str> {
       return Some(code);
     }
   }
-  for code in THREE {
-    if digits.starts_with(code) {
-      return Some(code);
-    }
-  }
-  None
+  THREE
+    .iter()
+    .find(|&code| digits.starts_with(code))
+    .map(|v| v as _)
 }
 
 fn has_balanced_parentheses(raw: &str) -> bool {

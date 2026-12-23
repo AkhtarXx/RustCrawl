@@ -6,6 +6,8 @@
 //! batch registration), `idempotency` (`x-idempotency-key` on `/v2/crawl`),
 //! and `webhooks` (batch scrape `started` delivery).
 
+type RegisteredJob = (String, &'static str, String);
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,14 +121,14 @@ fn handle_redis_command(args: &[String], state: &Arc<Mutex<FakeRedisState>>) -> 
     }
     "DEL" => {
       let removed = usize::from(state.strings.remove(&key).is_some())
-        + usize::from(state.sets.remove(&key).is_some())
-        + usize::from(state.zsets.remove(&key).is_some());
+        .saturating_add(usize::from(state.sets.remove(&key).is_some()))
+        .saturating_add(usize::from(state.zsets.remove(&key).is_some()));
       format!(":{removed}\r\n")
     }
     "EXISTS" => {
       let exists = usize::from(state.strings.contains_key(&key))
-        + usize::from(state.sets.contains_key(&key))
-        + usize::from(state.zsets.contains_key(&key));
+        .saturating_add(usize::from(state.sets.contains_key(&key)))
+        .saturating_add(usize::from(state.zsets.contains_key(&key)));
       format!(":{exists}\r\n")
     }
     "EXPIRE" | "PEXPIRE" => ":1\r\n".to_string(),
@@ -167,25 +169,25 @@ fn handle_redis_command(args: &[String], state: &Arc<Mutex<FakeRedisState>>) -> 
     "SDIFF" => "*0\r\n".to_string(),
     "ZADD" => {
       // ZADD key [NX|XX|GT|LT|CH|INCR] score member ...
-      let mut index = 2;
+      let mut index = 2usize;
       while args.get(index).is_some_and(|arg| {
         matches!(
           arg.to_ascii_uppercase().as_str(),
           "NX" | "XX" | "GT" | "LT" | "CH" | "INCR"
         )
       }) {
-        index += 1;
+        index = index.saturating_add(1);
       }
-      let mut added = 0;
+      let mut added = 0usize;
       let entries = state.zsets.entry(key).or_default();
-      while let (Some(score), Some(member)) = (args.get(index), args.get(index + 1)) {
-        if let Some(score) = redis_score(score) {
-          if !entries.iter().any(|(_, existing)| existing == member) {
-            entries.push((score, member.clone()));
-            added += 1;
-          }
+      while let (Some(score), Some(member)) = (args.get(index), args.get(index.saturating_add(1))) {
+        if let Some(score) = redis_score(score)
+          && !entries.iter().any(|(_, existing)| existing == member)
+        {
+          entries.push((score, member.clone()));
+          added = added.saturating_add(1);
         }
-        index += 2;
+        index = index.saturating_add(2);
       }
       entries.sort_by(|a, b| {
         a.0
@@ -261,19 +263,30 @@ fn handle_redis_command(args: &[String], state: &Arc<Mutex<FakeRedisState>>) -> 
         .any(|arg| arg.eq_ignore_ascii_case("WITHSCORES"));
       let entries = state.zsets.get(&key).cloned().unwrap_or_default();
       let len = entries.len() as isize;
-      let normalize = |index: isize| if index < 0 { len + index } else { index };
+      let normalize = |index: isize| {
+        if index < 0 {
+          len.saturating_add(index)
+        } else {
+          index
+        }
+      };
       let start = normalize(start).max(0);
-      let end = normalize(end).min(len - 1);
+      let end = normalize(end).min(len.saturating_sub(1));
       let selected: Vec<(f64, String)> = if start <= end && start < len {
         entries
           .into_iter()
           .skip(start as usize)
-          .take((end - start + 1) as usize)
+          .take(end.saturating_sub(start).saturating_add(1) as usize)
           .collect()
       } else {
         Vec::new()
       };
-      let mut out = format!("*{}\r\n", selected.len() * if with_scores { 2 } else { 1 });
+      let mut out = format!(
+        "*{}\r\n",
+        selected
+          .len()
+          .saturating_mul(if with_scores { 2 } else { 1 })
+      );
       for (score, member) in selected {
         out.push_str(&bulk(&member));
         if with_scores {
@@ -332,7 +345,7 @@ async fn serve_redis_connection(
       else {
         return Ok(());
       };
-      let mut buffer = vec![0u8; length + 2];
+      let mut buffer = vec![0u8; length.saturating_add(2)];
       reader.read_exact(&mut buffer).await?;
       buffer.truncate(length);
       args.push(String::from_utf8_lossy(&buffer).to_string());
@@ -546,7 +559,7 @@ impl LimitsModule for CustomLimits {
 
   fn job_priority<'a>(&'a self, input: &'a JobPriorityInput) -> ModuleFuture<'a, i32> {
     self.priority_calls.fetch_add(1, Ordering::SeqCst);
-    let priority = input.base + 5;
+    let priority = input.base.saturating_add(5);
     Box::pin(async move { priority })
   }
 
@@ -658,7 +671,7 @@ struct RecordingJobStore {
   owners: Arc<Mutex<HashMap<(String, &'static str), JobOwner>>>,
   reads: Arc<Mutex<HashMap<String, StoredJob>>>,
   usage: Arc<Mutex<HashMap<String, u64>>>,
-  registered: Arc<Mutex<Vec<(String, &'static str, String)>>>,
+  registered: Arc<Mutex<Vec<RegisteredJob>>>,
   recorded: Arc<Mutex<Vec<(String, &'static str)>>>,
   owner_calls: Arc<Mutex<Vec<(String, &'static str)>>>,
 }

@@ -807,7 +807,7 @@ fn match_attr_value(actual: &str, test: &AttrTest) -> bool {
     AttrOp::Includes => {
       !test.value.is_empty()
         && actual
-          .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+          .split([' ', '\t', '\n', '\r', '\x0c'])
           .any(|part| eq(part, &test.value))
     }
     AttrOp::DashMatch => {
@@ -1071,7 +1071,7 @@ fn matches_compound(
       Simple::Id(id) => attr_value(element, "id").is_some_and(|value| value == *id),
       Simple::Class(class) => attr_value(element, "class").is_some_and(|value| {
         value
-          .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+          .split([' ', '\t', '\n', '\r', '\x0c'])
           .any(|part| part == class)
       }),
       Simple::Attr(test) => {
@@ -1339,9 +1339,8 @@ pub(crate) fn select(
     let matched: Vec<(usize, NodeDataRef<ElementData>)> = candidates
       .iter()
       .enumerate()
-      .filter_map(|(idx, candidate)| {
-        matches_complex_at(candidate, complex, rightmost, &ctx).then(|| (idx, candidate.clone()))
-      })
+      .filter(|&(_idx, candidate)| matches_complex_at(candidate, complex, rightmost, &ctx))
+      .map(|(idx, candidate)| (idx, candidate.clone()))
       .collect();
     let positional = positional_tests(complex);
     let filtered = if positional.is_empty() {
@@ -1460,7 +1459,7 @@ mod tests {
     let list = compile(":scope").unwrap_or_else(|_| SelectorList { groups: vec![] });
     let matched = select(&root, Some(article.as_node()), &list);
     assert_eq!(matched.len(), 1);
-    assert_eq!(matched.first().map(|el| element_name(el)), Some("article"));
+    assert_eq!(matched.first().map(element_name), Some("article"));
     let top = select(&root, None, &list);
     assert!(top.is_empty());
   }

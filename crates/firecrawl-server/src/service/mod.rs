@@ -39,6 +39,7 @@ pub mod request;
 pub mod request_context;
 pub mod routes;
 pub mod search_providers;
+#[allow(clippy::module_inception)] // Preserve the public service module path.
 pub mod service;
 pub mod webhooks;
 pub mod workers;

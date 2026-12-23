@@ -585,9 +585,11 @@ mod tests {
 
   #[test]
   fn scrape_response_serializes_tools_inside_data_only_when_present() {
-    let mut document = Document::default();
-    document.url = Some("https://example.com".to_string());
-    document.markdown = Some("# Example".to_string());
+    let document = Document {
+      url: Some("https://example.com".to_string()),
+      markdown: Some("# Example".to_string()),
+      ..Default::default()
+    };
     let body = ScrapeResponse {
       success: True,
       warning: None,

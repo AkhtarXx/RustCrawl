@@ -1249,8 +1249,10 @@ mod tests {
     Ok(())
   }
 
+  type RecordedUpload = (String, Vec<u8>, String);
+
   struct RecordingUploader {
-    records: Arc<Mutex<Vec<(String, Vec<u8>, String)>>>,
+    records: Arc<Mutex<Vec<RecordedUpload>>>,
   }
 
   impl ImageFileUploader for RecordingUploader {

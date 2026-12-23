@@ -141,7 +141,7 @@ async fn claim(
 ) -> Result<Option<crate::queue::ClaimedJobView>, Box<dyn std::error::Error>> {
   let shard = i64::from(time_bucket(id, config.ready_shards));
   match take_from_shard_core(tx, config, shard, lock, now).await? {
-    TakeOutcome::Job(job) => Ok(Some(job)),
+    TakeOutcome::Job(job) => Ok(Some(*job)),
     TakeOutcome::Empty | TakeOutcome::Dropped => Ok(None),
   }
 }
@@ -953,10 +953,7 @@ async fn sweeper_leases_stalls_delayed_and_backlog() -> Result<(), Box<dyn std::
   assert_eq!(group_counter(&gtx, "q-delay", "dg", "cact"), 1);
   let dkey = gks.delayed(0, 3000, "d2");
   let dvalue = gtx.get_raw(&dkey).ok_or("delayed value")?;
-  assert_eq!(
-    process_delayed_core(&gtx, &gconfig, &dkey, Some(&dvalue), 3000).await?,
-    true
-  );
+  assert!(process_delayed_core(&gtx, &gconfig, &dkey, Some(&dvalue), 3000).await?);
   assert!(gtx.get_raw(&dkey).is_none());
   assert_eq!(
     status(&gtx, "q-delay", "d2").map(|s| s.s),

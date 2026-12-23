@@ -21,7 +21,66 @@ use serde_json::{Value, json};
 
 static GLOBAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn recorder() -> (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
+#[tokio::test]
+async fn service_flushes_webhooks_once_even_without_process_stop_hooks()
+-> Result<(), Box<dyn std::error::Error>> {
+  use firecrawl_server::service::modules::{
+    ModuleFuture, ModulesConfig, WebhookContext, WebhookDelivery, WebhookDeliveryResult,
+    WebhookSendFuture, WebhooksModule,
+  };
+
+  struct WebhookProbe(Arc<AtomicUsize>);
+
+  impl WebhooksModule for WebhookProbe {
+    fn signing_secret(&self) -> ModuleFuture<'_, Option<String>> {
+      Box::pin(async { None })
+    }
+
+    fn deliver<'a>(
+      &'a self,
+      _ctx: &'a WebhookContext,
+      _delivery: &'a WebhookDelivery,
+      send: WebhookSendFuture<'a>,
+    ) -> ModuleFuture<'a, Result<WebhookDeliveryResult, String>> {
+      Box::pin(async move {
+        send.await.map(|response| WebhookDeliveryResult {
+          delivered: response.ok,
+          status_code: Some(response.status),
+          queued: false,
+        })
+      })
+    }
+
+    fn shutdown(&self) -> ModuleFuture<'_, Result<(), String>> {
+      Box::pin(async {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+    }
+  }
+
+  let _guard = GLOBAL.lock().await;
+  replace_service(None);
+  let stops = Arc::new(AtomicUsize::new(0));
+  let service = create_service(
+    ServiceConfig::new().modules(ModulesConfig {
+      webhooks: Some(Arc::new(WebhookProbe(Arc::clone(&stops)))),
+      ..Default::default()
+    }),
+    CoreParts::new(Extension::new("core").worker("api", worker(|_| async { Ok(()) }))),
+  )?;
+  run(Arc::new(service), "api", "entry", RunOptions::default()).await?;
+  let (first, second) = tokio::join!(run_process_stop(None), shutdown_service(Some("api"), None));
+  replace_service(None);
+  first?;
+  second?;
+  assert_eq!(stops.load(Ordering::SeqCst), 1);
+  Ok(())
+}
+
+type HookLogs = Arc<Mutex<Vec<(String, String)>>>;
+
+fn recorder() -> (Arc<Mutex<Vec<String>>>, HookLogs) {
   (
     Arc::new(Mutex::new(Vec::new())),
     Arc::new(Mutex::new(Vec::new())),

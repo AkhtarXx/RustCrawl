@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 //! Public-scrape integration tests for the LLM-backed formats, driven by a
 //! deterministic local OpenAI-compatible fixture server (no network, no
 //! credentials). Each test enters through `firecrawl_scrape::scrape` with an
@@ -153,7 +155,7 @@ async fn handle_connection(
   let header_end = loop {
     match stream.read(&mut temp).await {
       Ok(0) => return,
-      Ok(read) => buffer.extend_from_slice(&temp[..read]),
+      Ok(read) => buffer.extend_from_slice(temp.get(..read).unwrap_or_default()),
       Err(_) => return,
     }
     if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -163,7 +165,8 @@ async fn handle_connection(
       return;
     }
   };
-  let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+  let header_text =
+    String::from_utf8_lossy(buffer.get(..header_end).unwrap_or_default()).to_string();
   let mut lines = header_text.split("\r\n");
   let request_line = lines.next().unwrap_or_default();
   let path = request_line
@@ -185,7 +188,7 @@ async fn handle_connection(
   while buffer.len() < body_start.saturating_add(content_length) {
     match stream.read(&mut temp).await {
       Ok(0) => break,
-      Ok(read) => buffer.extend_from_slice(&temp[..read]),
+      Ok(read) => buffer.extend_from_slice(temp.get(..read).unwrap_or_default()),
       Err(_) => break,
     }
   }

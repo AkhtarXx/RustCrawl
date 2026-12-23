@@ -200,9 +200,7 @@ fn get_eligible_wire_scalar_type(prop_schema: &Value) -> Option<Vec<Value>> {
     Value::Array(entries) if !entries.is_empty() => {
       let mut normalized: Vec<String> = Vec::new();
       for entry in entries {
-        let Some(text) = entry.as_str() else {
-          return None;
-        };
+        let text = entry.as_str()?;
         let lower = text.to_ascii_lowercase();
         if !ELIGIBLE_SCALAR_TYPES.contains(&lower.as_str()) {
           return None;

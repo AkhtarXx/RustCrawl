@@ -851,10 +851,10 @@ impl ScrapeOptions {
       match format {
         Format::Network(opt) => opt.validate()?,
         Format::Markdown(opt) => {
-          if let Some(sources) = &opt.source_preference {
-            if sources.is_empty() || opt.accept().is_none() {
-              return Err("sourcePreference entries must be unique".into());
-            }
+          if let Some(sources) = &opt.source_preference
+            && (sources.is_empty() || opt.accept().is_none())
+          {
+            return Err("sourcePreference entries must be unique".into());
           }
         }
         Format::Images(opt) => {
@@ -1483,7 +1483,9 @@ fn validate_screenshot_fields(
         let value = fields.get(key);
         match value.and_then(serde_json::Value::as_f64) {
           Some(number) if number.is_finite() => {
-            numbers[slot] = number;
+            if let Some(target) = numbers.get_mut(slot) {
+              *target = number;
+            }
             let (min, max) = if slot < 2 {
               (0.0, 65_000.0)
             } else {
@@ -1858,7 +1860,8 @@ fn validate_formats(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>
     let item_path = index_path(&path, index);
     match entry {
       serde_json::Value::String(kind) => {
-        *counts.entry(kind.clone()).or_default() += 1;
+        let count = counts.entry(kind.clone()).or_default();
+        *count = count.saturating_add(1);
         if kind == "rawBase64" {
           has_raw_base64 = true;
         }
@@ -1898,7 +1901,8 @@ fn validate_formats(value: &serde_json::Value, issues: &mut Vec<ValidationIssue>
           ));
           continue;
         };
-        *counts.entry(kind.to_string()).or_default() += 1;
+        let count = counts.entry(kind.to_string()).or_default();
+        *count = count.saturating_add(1);
         if kind == "rawBase64" {
           has_raw_base64 = true;
         }
@@ -3106,8 +3110,8 @@ pub fn validate_map_request_wire(value: &serde_json::Value) -> Vec<ValidationIss
 fn is_iso_date_shape(value: &str) -> bool {
   let bytes = value.as_bytes();
   bytes.len() == 10
-    && bytes[4] == b'-'
-    && bytes[7] == b'-'
+    && bytes.get(4) == Some(&b'-')
+    && bytes.get(7) == Some(&b'-')
     && bytes
       .iter()
       .enumerate()
@@ -3323,7 +3327,7 @@ fn is_valid_search_domain(value: &str) -> bool {
   labels
     .iter()
     .enumerate()
-    .all(|(index, label)| label_ok(label, index + 1 < labels.len()))
+    .all(|(index, label)| label_ok(label, index < labels.len().saturating_sub(1)))
 }
 
 fn validate_domain_array_wire(
@@ -3571,7 +3575,8 @@ fn scrape_options_refinements(
       Some(value) => value.as_i64().unwrap_or(0),
       None => 0,
     };
-    if action_wait + wait_for_ms > ACTIONS_MAX_WAIT_TIME as i64 * 1000 {
+    if action_wait.saturating_add(wait_for_ms) > (ACTIONS_MAX_WAIT_TIME as i64).saturating_mul(1000)
+    {
       issues.push(ValidationIssue::custom(
         vec![serde_json::Value::String("actions".to_string())],
         format!(
@@ -4274,11 +4279,13 @@ mod wire_validation_tests {
     }
 
     // ScrapeOptions::validate uses the same table, not just a 2-letter shape.
-    let mut options = ScrapeOptions::default();
-    options.location = Some(Location {
-      country: Some("XK".to_string()),
-      languages: None,
-    });
+    let mut options = ScrapeOptions {
+      location: Some(Location {
+        country: Some("XK".to_string()),
+        languages: None,
+      }),
+      ..Default::default()
+    };
     assert!(options.validate().is_ok());
     options.location.as_mut().expect("location").country = Some("UK".to_string());
     assert_eq!(

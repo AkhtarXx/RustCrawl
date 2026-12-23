@@ -66,15 +66,22 @@ pub async fn search_controller(
   let scrape: ScrapeResultFn = Arc::new(move |url, options, retention| {
     let state = Arc::clone(&state_for_scrape);
     let service = service_for_scrape.clone();
-    Box::pin(
-      async move { scrape_result(&state, service.as_deref(), &url, &options, &retention).await },
-    )
+    Box::pin(async move {
+      Box::pin(scrape_result(
+        &state,
+        service.as_deref(),
+        &url,
+        &options,
+        &retention,
+      ))
+      .await
+    })
   });
   let config = state.config.clone();
-  scope(
+  Box::pin(scope(
     ctx,
     run_search_request(&config, Some(service), opened.body, scrape),
-  )
+  ))
   .await
 }
 
@@ -601,7 +608,7 @@ async fn scrape_result(
     zero_data_retention: retention.zero_data_retention,
     ..InternalOptions::default()
   };
-  let scraped = crate::service::llm_providers::scope_llm(
+  let scraped = Box::pin(crate::service::llm_providers::scope_llm(
     service,
     firecrawl_scrape::scrape(
       Uuid::now_v7().to_string(),
@@ -610,7 +617,7 @@ async fn scrape_result(
       internal,
       &state.config,
     ),
-  )
+  ))
   .await;
   match scraped {
     Ok(mut document) => {
@@ -1296,7 +1303,7 @@ mod tests {
       ..Default::default()
     };
     let scrapes_for_scope = Arc::clone(&scrapes);
-    let response = crate::request_context::scope(ctx, {
+    let response = Box::pin(crate::request_context::scope(ctx, {
       let config = Config::from_env();
       let service = Arc::clone(&service);
       let scrapes = Arc::clone(&scrapes_for_scope);
@@ -1310,7 +1317,7 @@ mod tests {
         });
         run_search_request(&config, Some(service), scrape_body.clone(), scrape).await
       }
-    })
+    }))
     .await
     .map_err(|error| format!("{error:?}"))?;
     let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await?;
@@ -1557,7 +1564,7 @@ mod tests {
     let scrape: ScrapeResultFn =
       Arc::new(|url, _options, _retention| Box::pin(async move { fixture_outcome(&url) }));
     let body = json!({"query": "rust", "sources": ["web"]});
-    let response = crate::request_context::scope(us_ctx, {
+    let response = Box::pin(crate::request_context::scope(us_ctx, {
       let service = Arc::clone(&service);
       let scrape = Arc::clone(&scrape);
       let body = body.clone();
@@ -1565,7 +1572,7 @@ mod tests {
         let config = Config::from_env();
         run_search_request(&config, Some(service), body, scrape).await
       }
-    })
+    }))
     .await
     .map_err(|error| format!("{error:?}"))?;
     let bytes = axum::body::to_bytes(response.into_body(), 2_000_000).await?;
@@ -1590,14 +1597,14 @@ mod tests {
       flags: Some(json!({"usOnly": true})),
       ..Default::default()
     };
-    let result = crate::request_context::scope(us_ctx, {
+    let result = Box::pin(crate::request_context::scope(us_ctx, {
       let service = Arc::clone(&plain_only);
       let scrape = Arc::clone(&scrape);
       async move {
         let config = Config::from_env();
         run_search_request(&config, Some(service), body, scrape).await
       }
-    })
+    }))
     .await;
     let response = match result {
       Ok(response) => response,

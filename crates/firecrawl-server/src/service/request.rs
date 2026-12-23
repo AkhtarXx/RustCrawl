@@ -320,7 +320,7 @@ impl RequestRegistry {
     let mut names: BTreeSet<String> = BTreeSet::new();
     match kind {
       RequestKind::Scrape => {
-        for ((bucket, field), _) in &self.fields {
+        for (bucket, field) in self.fields.keys() {
           if bucket == "scrape" || bucket == "scrapeOptions" {
             names.insert(field.clone());
           }
@@ -331,21 +331,21 @@ impl RequestRegistry {
         // request-specific fields, so `scrapeOptions` contributions appear at
         // the top level too.
         let kind_bucket = kind.as_str();
-        for ((bucket, field), _) in &self.fields {
+        for (bucket, field) in self.fields.keys() {
           if bucket == kind_bucket || bucket == "scrapeOptions" {
             names.insert(field.clone());
           }
         }
       }
       RequestKind::Search => {
-        for ((bucket, field), _) in &self.fields {
+        for (bucket, field) in self.fields.keys() {
           if bucket == "search" {
             names.insert(field.clone());
           }
         }
       }
       other => {
-        for ((bucket, field), _) in &self.fields {
+        for (bucket, field) in self.fields.keys() {
           if bucket == other.as_str() {
             names.insert(field.clone());
           }
@@ -358,7 +358,7 @@ impl RequestRegistry {
   /// Contributed field names inside a `scrapeOptions` object.
   pub fn scrape_options_fields(&self) -> Vec<String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for ((bucket, field), _) in &self.fields {
+    for (bucket, field) in self.fields.keys() {
       if bucket == "scrapeOptions" {
         names.insert(field.clone());
       }
@@ -422,6 +422,7 @@ pub struct GenericRequestData {
 
 /// The translated public request.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Preserve the public request extension interface.
 pub enum TranslatedRequest {
   Scrape(ScrapeRequestData),
   Search(SearchRequestData),
@@ -1019,10 +1020,8 @@ mod tests {
                 map.entry("maxConcurrency".to_string()).or_insert(json!(7));
               }
             }
-            RequestKind::Map => {
-              if map.get("customMapFlag").and_then(Value::as_bool) == Some(true) {
-                map.entry("limit".to_string()).or_insert(json!(2));
-              }
+            RequestKind::Map if map.get("customMapFlag").and_then(Value::as_bool) == Some(true) => {
+              map.entry("limit".to_string()).or_insert(json!(2));
             }
             _ => {}
           }

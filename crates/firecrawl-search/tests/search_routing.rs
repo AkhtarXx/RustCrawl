@@ -1,8 +1,11 @@
+#![allow(clippy::expect_used)]
+
 use firecrawl_search::{
   PaperSearchResult, SearchKind, SearchQuery, SearchRequest, SearchResponse,
   providers::{self, ProviderFuture, SearchProvider},
   search,
 };
+
 use firecrawl_types::Config;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -75,7 +78,7 @@ async fn fixture_server() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::Join
         if read == 0 {
           break;
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
         if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
           break;
         }
@@ -164,7 +167,10 @@ async fn mixed_web_news_papers_respect_calendar_bounds_and_mixed_sources()
     *calls.lock().unwrap_or_else(|error| error.into_inner()),
     [SearchKind::Papers]
   );
-  let requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+  let requests = requests
+    .lock()
+    .unwrap_or_else(|error| error.into_inner())
+    .clone();
   assert!(
     requests
       .iter()
@@ -178,7 +184,7 @@ async fn mixed_web_news_papers_respect_calendar_bounds_and_mixed_sources()
     "{requests:?}"
   );
   assert!(requests.iter().all(|line| line.contains("q=mixed")));
-  drop(requests);
+
   task.abort();
 
   // Papers-only source routes to the contributed provider without querying

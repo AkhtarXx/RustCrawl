@@ -46,12 +46,79 @@ fn queue_worker_role() -> Arc<dyn Worker> {
   worker(|env: WorkerRunEnv| async move {
     let WorkerRunEnv { config, signal, .. } = env;
     let config = config.unwrap_or_else(Config::from_env);
-    match signal {
-      Some(signal) => {
-        firecrawl_worker::run_worker_until(config, async move { signal.cancelled().await }).await
-      }
-      None => firecrawl_worker::run_worker(config).await,
-    }
+    let service =
+      crate::service::service().map_err(|error| WorkerError::Failed(error.to_string()))?;
+    let webhooks = service.custom_worker_webhooks.then(|| {
+      let service = Arc::clone(&service);
+      let dispatch: Arc<firecrawl_worker::WebhookDispatch> =
+        Arc::new(move |config, webhook, team_id, job_id, payload| {
+          crate::service::spawn_webhook_event(
+            Arc::clone(&service),
+            config.clone(),
+            webhook.cloned(),
+            team_id.to_owned(),
+            job_id.to_owned(),
+            payload.event,
+            payload.success,
+            payload.data,
+            payload.error,
+          );
+        });
+      dispatch
+    });
+    let team_limit = service.custom_worker_limits.then(|| {
+      let service = Arc::clone(&service);
+      let limit: Arc<firecrawl_worker::TeamLimit> = Arc::new(move |team_id| {
+        let service = Arc::clone(&service);
+        Box::pin(async move { service.modules.limits.team_concurrency(&team_id).await })
+      });
+      limit
+    });
+    let record = service.custom_worker_job_store.then(|| {
+      let record: Arc<firecrawl_worker::RecordJob> = Arc::new(move |terminal| {
+        let service = Arc::clone(&service);
+        Box::pin(async move {
+          use crate::service::modules::JobOutcome;
+          use crate::service::{JobKind, JobRecord};
+          let outcome = match terminal.outcome {
+            Ok(document) => JobOutcome::Completed { document },
+            Err(error) => JobOutcome::Failed { error },
+          };
+          let job = JobRecord {
+            id: terminal.id,
+            kind: JobKind::Scrape,
+            request_id: terminal.request.request_id.clone(),
+            ctx: terminal.request,
+            expires_at_ms: None,
+            client_origin: None,
+            estimated_jobs: None,
+            job_access: None,
+            url: terminal.url,
+            credits_billed: None,
+            time_taken_seconds: None,
+            skip_nuq: false,
+            is_parse: false,
+          };
+          service.modules.job_store.record(&job, &outcome).await
+        })
+      });
+      record
+    });
+    firecrawl_worker::run_worker_with_modules(
+      config,
+      async move {
+        match signal {
+          Some(signal) => signal.cancelled().await,
+          None => crate::shutdown_signal().await,
+        }
+      },
+      firecrawl_worker::WorkerModules {
+        webhooks,
+        team_limit,
+        record,
+      },
+    )
+    .await
     .map_err(|error| WorkerError::Failed(error.to_string()))
   })
 }

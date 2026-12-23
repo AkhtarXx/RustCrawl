@@ -257,9 +257,9 @@ mod tests {
       hash = hash.wrapping_mul(16_777_619);
     }
     let bucket = (f64::from(hash) / 4_294_967_296.0) * 100.0;
-    assert!(bucket >= 0.0 && bucket < 100.0);
-    assert_eq!(sampled(key, 0.0), false);
-    assert_eq!(sampled(key, 100.0), true);
-    assert_eq!(sampled(key, bucket + 0.0001), true);
+    assert!((0.0..100.0).contains(&bucket));
+    assert!(!sampled(key, 0.0));
+    assert!(sampled(key, 100.0));
+    assert!(sampled(key, bucket + 0.0001));
   }
 }

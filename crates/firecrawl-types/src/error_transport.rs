@@ -215,9 +215,9 @@ fn valid_code(code: &str) -> bool {
 }
 
 fn shortened(text: &str) -> Cow<'_, str> {
-  let mut units = 0;
+  let mut units = 0usize;
   for (index, ch) in text.char_indices() {
-    units += ch.len_utf16();
+    units = units.saturating_add(ch.len_utf16());
     if units > SHORTENED_LENGTH {
       return Cow::Owned(format!("{}... [truncated]", &text[..index]));
     }
@@ -617,7 +617,7 @@ fn unknown_inner(message: &str) -> String {
 
 fn content_type_from_markdown_message(message: &str) -> Option<String> {
   let marker = "(received Content-Type: ";
-  let start = message.find(marker)? + marker.len();
+  let start = message.find(marker)?.checked_add(marker.len())?;
   let rest = &message[start..];
   let end = rest.find(')')?;
   Some(rest[..end].to_owned())

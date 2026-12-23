@@ -184,31 +184,31 @@ pub fn sniff_image_content_type(data: &[u8]) -> Option<&'static str> {
 /// ignored nonalphabet characters, and the URL-safe alphabet.
 pub fn sniff_image_content_type_from_base64(encoded: &str) -> Option<&'static str> {
   let mut bytes = [0; 12];
-  let mut length = 0;
+  let mut length = 0usize;
   let mut bits = 0u32;
   let mut carry = 0u16;
   for unit in encoded.encode_utf16().take(16) {
     // Buffer.from uses the low byte of each UTF-16 code unit.
     let byte = unit as u8;
     let sextet = match byte {
-      b'A'..=b'Z' => byte - b'A',
-      b'a'..=b'z' => byte - b'a' + 26,
-      b'0'..=b'9' => byte - b'0' + 52,
+      b'A'..=b'Z' => byte.saturating_sub(b'A'),
+      b'a'..=b'z' => byte.saturating_sub(b'a').saturating_add(26),
+      b'0'..=b'9' => byte.saturating_sub(b'0').saturating_add(52),
       b'+' | b'-' => 62,
       b'/' | b'_' => 63,
       b'=' => break,
       _ => continue,
     };
     carry = (carry << 6) | u16::from(sextet);
-    bits += 6;
+    bits = bits.saturating_add(6);
     if bits >= 8 {
-      bits -= 8;
-      bytes[length] = (carry >> bits) as u8;
-      length += 1;
-      carry &= (1 << bits) - 1;
+      bits = bits.saturating_sub(8);
+      *bytes.get_mut(length)? = (carry >> bits) as u8;
+      length = length.saturating_add(1);
+      carry &= (1u32 << bits).saturating_sub(1) as u16;
     }
   }
-  sniff_image_content_type(&bytes[..length])
+  sniff_image_content_type(bytes.get(..length)?)
 }
 
 #[cfg(test)]

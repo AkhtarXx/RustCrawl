@@ -742,7 +742,9 @@ pub fn registered_descriptors(meta: &ScrapeMeta, config: &Config) -> Vec<(Engine
       .iter()
       .position(|(entry, _)| entry.name == descriptor.name);
     if let Some(index) = existing {
-      out[index] = (descriptor, enabled);
+      if let Some(entry) = out.get_mut(index) {
+        *entry = (descriptor, enabled);
+      }
     } else {
       out.push((descriptor, enabled));
     }
@@ -761,10 +763,7 @@ pub fn is_engine_allowed_by_policy(meta: &ScrapeMeta, descriptor: &EngineDescrip
       return false;
     }
   }
-  if (meta.internal.lockdown || meta.internal.agent_index_only) && !descriptor.cache {
-    return false;
-  }
-  true
+  !((meta.internal.lockdown || meta.internal.agent_index_only) && !descriptor.cache)
 }
 
 fn forced_engine_names(meta: &ScrapeMeta) -> Vec<String> {

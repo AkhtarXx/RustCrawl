@@ -1816,7 +1816,8 @@ impl FrameCdp<'_> {
           })
           .await
           .map_err(|error| error.to_string())?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(Duration::from_secs(3)).unwrap_or(now);
         loop {
           let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
           if remaining.is_zero() {
@@ -1919,7 +1920,7 @@ async fn attach_oopifs(
 /// Nesting depth of an OOPIF target among the attached iframe targets, so
 /// children are serialized before their parents.
 fn oopif_depth(target: &OopifTarget, oopifs: &[OopifTarget]) -> usize {
-  let mut depth = 0;
+  let mut depth = 0usize;
   let mut parent = target.parent_frame_id.as_ref();
   while let Some(frame_id) = parent {
     let Some(upstream) = oopifs
@@ -1928,7 +1929,7 @@ fn oopif_depth(target: &OopifTarget, oopifs: &[OopifTarget]) -> usize {
     else {
       break;
     };
-    depth += 1;
+    depth = depth.saturating_add(1);
     parent = upstream.parent_frame_id.as_ref();
     if depth > MAX_FRAMES {
       break;
@@ -2144,10 +2145,9 @@ async fn extract_with_frames(page: &chromiumoxide::Page) -> Option<String> {
   }
 
   // Serialize each OOPIF root in its own session, children before parents.
-  let mut oopif_order: Vec<usize> = (0..oopifs.len()).collect();
-  oopif_order.sort_by_key(|&index| std::cmp::Reverse(oopif_depth(&oopifs[index], &oopifs)));
-  for index in oopif_order {
-    let target = &oopifs[index];
+  let mut oopif_order: Vec<_> = oopifs.iter().collect();
+  oopif_order.sort_by_key(|target| std::cmp::Reverse(oopif_depth(target, &oopifs)));
+  for target in oopif_order {
     let key: String = target.frame_id.clone().into();
     if serialized.contains_key(&key) {
       continue;
@@ -3165,7 +3165,7 @@ mod tests {
           };
           raw.extend_from_slice(&buf[..received]);
           if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
-            break Some(pos + 4);
+            break Some(pos.saturating_add(4));
           }
         };
         let Some(header_end) = header_end else {
@@ -3182,7 +3182,7 @@ mod tests {
               .flatten()
           })
           .unwrap_or(0);
-        while raw.len() < header_end + content_length {
+        while raw.len() < header_end.saturating_add(content_length) {
           match socket.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(received) => raw.extend_from_slice(&buf[..received]),
@@ -3192,7 +3192,7 @@ mod tests {
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_string();
         let path = parts.next().unwrap_or_default().to_string();
-        let body_end = (header_end + content_length).min(raw.len());
+        let body_end = (header_end.saturating_add(content_length)).min(raw.len());
         let body = String::from_utf8_lossy(&raw[header_end..body_end]).to_string();
         log.lock().unwrap().push(RecordedRequest {
           method,

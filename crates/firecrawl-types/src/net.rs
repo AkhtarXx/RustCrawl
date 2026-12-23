@@ -313,6 +313,10 @@ impl SharedDnsCache {
       .len()
   }
 
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
   pub fn clear(&self) {
     self
       .entries
@@ -362,20 +366,19 @@ impl SharedDnsCache {
       .lock()
       .unwrap_or_else(|poison| poison.into_inner());
     entries.retain(|_, entry| entry.expires_at > now);
-    if entries.len() >= MAX_DNS_CACHE_ENTRIES {
-      if let Some(oldest) = entries
+    if entries.len() >= MAX_DNS_CACHE_ENTRIES
+      && let Some(oldest) = entries
         .iter()
         .min_by_key(|(_, entry)| entry.expires_at)
         .map(|(key, _)| key.clone())
-      {
-        entries.remove(&oldest);
-      }
+    {
+      entries.remove(&oldest);
     }
     entries.insert(
       key,
       CacheEntry {
         addresses: addresses.clone(),
-        expires_at: now + ttl,
+        expires_at: now.checked_add(ttl).unwrap_or(now),
       },
     );
     Ok(addresses)
@@ -612,7 +615,7 @@ impl GuardedClient {
     let deadline = request
       .timeout()
       .copied()
-      .map(|timeout| Instant::now() + timeout);
+      .and_then(|timeout| Instant::now().checked_add(timeout));
     let mut redirects = 0usize;
     loop {
       if let Some(deadline) = deadline {
@@ -1144,7 +1147,7 @@ mod tests {
       "blocked target after expiry must be rejected: {refused:?}"
     );
     assert_eq!(lookup.calls(), 3);
-    assert!(cache.len() == 0, "blocked answers are never cached");
+    assert!(cache.is_empty(), "blocked answers are never cached");
   }
 
   #[tokio::test]
@@ -1513,10 +1516,7 @@ mod tests {
         };
         let mut request = Vec::new();
         let mut buffer = [0u8; 1024];
-        loop {
-          let Ok(read) = stream.read(&mut buffer).await else {
-            break;
-          };
+        while let Ok(read) = stream.read(&mut buffer).await {
           if read == 0 {
             break;
           }
@@ -1609,8 +1609,7 @@ mod tests {
       let error = request
         .send()
         .await
-        .err()
-        .expect("redirect to a blocked hostname must fail");
+        .expect_err("redirect to a blocked hostname must fail");
       assert!(
         error.is_refused() && error.to_string().starts_with(INSECURE_CONNECTION),
         "{host} redirect must be refused by the guard: {error}"
@@ -1646,8 +1645,7 @@ mod tests {
       let error = request
         .send()
         .await
-        .err()
-        .expect("metadata redirect must fail even with allow_local");
+        .expect_err("metadata redirect must fail even with allow_local");
       assert!(
         error.is_refused() && error.to_string().starts_with(INSECURE_CONNECTION),
         "{error}"
@@ -1712,8 +1710,7 @@ mod tests {
       let error = request
         .send()
         .await
-        .err()
-        .expect("IP literal redirect must fail");
+        .expect_err("IP literal redirect must fail");
       assert!(
         error.is_refused() && error.to_string().starts_with(INSECURE_CONNECTION),
         "{location} must be refused: {error}"
@@ -1741,8 +1738,7 @@ mod tests {
     let error = request
       .send()
       .await
-      .err()
-      .expect("metadata IP literal redirect must fail");
+      .expect_err("metadata IP literal redirect must fail");
     assert!(error.is_refused());
     assert_eq!(proxy.requests().len(), 1);
   }
@@ -1769,8 +1765,7 @@ mod tests {
     let error = request
       .send()
       .await
-      .err()
-      .expect("the third redirect must fail the limit");
+      .expect_err("the third redirect must fail the limit");
     assert!(!error.is_refused());
     assert!(error.to_string().contains("too many redirects"), "{error}");
     assert_eq!(

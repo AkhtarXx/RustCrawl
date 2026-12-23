@@ -30,7 +30,7 @@ use crate::crawl_state::{
   normalize_url, stored_crawler_bool, stored_crawler_number, stored_crawler_option,
   stored_number_value, strip_non_route_hash,
 };
-use crate::webhook::{WebhookEvent, WebhookPayload, spawn_webhook_event};
+use crate::webhook::{WebhookEvent, WebhookPayload};
 
 /// `serializeThrownError` for a pipeline failure: `CODE|JSON` with the
 /// subclass-specific fields its registered class serializes (timeout
@@ -462,7 +462,7 @@ async fn process_scrape_job_scoped(
   if let Some(crawl_id) = input.crawl_id.as_deref() {
     let sc = state
       .store
-      .get_crawl(&crawl_id)
+      .get_crawl(crawl_id)
       .await
       .map_err(|err| retryable_error(format!("{err}")))?;
     if sc.is_none() {
@@ -624,7 +624,12 @@ async fn run_scrape(
   internal: InternalOptions,
 ) -> Result<Value, bullmq::Error> {
   // The Redis lease is shared across workers processing the same team's jobs.
-  let limit = crate::concurrency::TeamConcurrencyLimiter::limit_for(&state.config);
+  let limit = match &state.modules.team_limit {
+    Some(resolve) => resolve(input.team_id.clone())
+      .await
+      .map(|limit| limit as usize),
+    None => crate::concurrency::TeamConcurrencyLimiter::limit_for(&state.config),
+  };
   let permit = match state
     .concurrency
     .acquire(&input.team_id, &job_id, limit, None)
@@ -669,7 +674,14 @@ async fn run_scrape(
         );
       }
     };
-    finish_scrape_job(work_state, work_job_id, work_input, work_stored, document).await
+    Box::pin(finish_scrape_job(
+      work_state,
+      work_job_id,
+      work_input,
+      work_stored,
+      document,
+    ))
+    .await
   });
   let result = permit
     .run(work)
@@ -874,8 +886,7 @@ async fn finish_scrape_job(
     } else {
       WebhookEvent::BatchScrapePage
     };
-    spawn_webhook_event(
-      &state.config,
+    state.dispatch_webhook(
       input.webhook.as_ref(),
       &team_id,
       &crawl_id,
@@ -1107,8 +1118,7 @@ pub(crate) async fn handle_scrape_failure(
     } else {
       WebhookEvent::BatchScrapePage
     };
-    spawn_webhook_event(
-      &state.config,
+    state.dispatch_webhook(
       input.webhook.as_ref(),
       &input.team_id,
       &crawl_id,

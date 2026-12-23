@@ -4,6 +4,8 @@
 //! request-translation rules apply, and the auth/policy/blocklist/billing/
 //! messages modules gate or observe core requests.
 
+type BillingCharge = (String, Option<String>, String);
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,41 +42,41 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     .get(from..)?
     .windows(2)
     .position(|pair| pair == b"\r\n")
-    .map(|offset| from + offset)
+    .map(|offset| from.saturating_add(offset))
 }
 
 fn parse_resp_command(buf: &[u8]) -> Option<(Vec<String>, usize)> {
   if buf.is_empty() {
     return None;
   }
-  if buf[0] != b'*' {
+  if buf.first() != Some(&b'*') {
     let end = find_crlf(buf, 0)?;
-    let line = String::from_utf8_lossy(&buf[..end]).to_string();
+    let line = String::from_utf8_lossy(buf.get(..end)?).to_string();
     return Some((
       line.split_whitespace().map(str::to_string).collect(),
-      end + 2,
+      end.saturating_add(2),
     ));
   }
   let end = find_crlf(buf, 1)?;
-  let count: usize = std::str::from_utf8(&buf[1..end]).ok()?.parse().ok()?;
-  let mut pos = end + 2;
+  let count: usize = std::str::from_utf8(buf.get(1..end)?).ok()?.parse().ok()?;
+  let mut pos = end.saturating_add(2);
   let mut args = Vec::with_capacity(count);
   for _ in 0..count {
     if buf.get(pos) != Some(&b'$') {
       return None;
     }
-    let len_end = find_crlf(buf, pos + 1)?;
-    let len: usize = std::str::from_utf8(&buf[pos + 1..len_end])
+    let len_end = find_crlf(buf, pos.saturating_add(1))?;
+    let len: usize = std::str::from_utf8(buf.get(pos.saturating_add(1)..len_end)?)
       .ok()?
       .parse()
       .ok()?;
-    let start = len_end + 2;
+    let start = len_end.saturating_add(2);
     let finish = start.checked_add(len)?;
-    if finish + 2 > buf.len() {
+    if finish.saturating_add(2) > buf.len() {
       return None;
     }
-    args.push(String::from_utf8_lossy(&buf[start..finish]).to_string());
-    pos = finish + 2;
+    args.push(String::from_utf8_lossy(buf.get(start..finish)?).to_string());
+    pos = finish.saturating_add(2);
   }
   Some((args, pos))
 }
@@ -97,7 +99,7 @@ async fn spawn_fake_redis() -> Result<String, Box<dyn std::error::Error>> {
             Ok(0) | Err(_) => return,
             Ok(read) => read,
           };
-          buffer.extend_from_slice(&chunk[..read]);
+          buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
           while let Some((args, consumed)) = parse_resp_command(&buffer) {
             buffer.drain(..consumed);
             let command = args
@@ -345,7 +347,7 @@ impl BlocklistModule for HostBlocklist {
 
 #[derive(Clone)]
 struct TeamBilling {
-  charged: Arc<Mutex<Vec<(String, Option<String>, String)>>>,
+  charged: Arc<Mutex<Vec<BillingCharge>>>,
 }
 
 impl BillingModule for TeamBilling {
