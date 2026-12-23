@@ -6,27 +6,22 @@
 
 ## Performance
 
-**[21 December 2026 measurements](docs/VERIFICATION-1E12D9C.md)** · [Rust runtime `1e12d9c`](https://github.com/AkhtarXx/RustCrawl/commit/1e12d9c10980ce5b53d77fd44c9c813b7700b719) · [Firecrawl `9d4422d`](https://github.com/firecrawl/firecrawl/commit/9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0)
+**[23 December 2026 verification](docs/VERIFICATION-DE55093.md)** · RustCrawl `de55093` against a digest-pinned, self-hosted Firecrawl release
 
-Across ten private Cloudflare replicas, both stacks returned **400,000/400,000 valid responses each** in four 100k bursts. Two bursts per stack confirmed 100,000 simultaneous pending HTTP requests using a 4.5-second delay on the first wave. The generators shared hosts with the APIs and used loopback connections.
+Each stack completed a burst of **100,000 TCP-confirmed concurrent requests** across ten private Cloudflare replicas. Both returned **100,000/100,000 valid responses**. RustCrawl delivered **3.96×** the valid throughput in this paired run.
 
-| Workload | RustCrawl | Firecrawl | Valid throughput ratio |
-| --- | ---: | ---: | ---: |
-| 100k requests per burst, no added hold | 18,491/s | 2,763/s | **6.69×** |
-| 100k confirmed in flight, initial hold included | 10,322/s | 2,957/s | **3.49×** |
-| Complex pages, 48 clients on one host | 39.36/s | 18.55/s | **2.12×** |
-
-| Quality and latency | RustCrawl | Firecrawl |
+| Metric | RustCrawl | Firecrawl |
 | --- | ---: | ---: |
-| p99 without the hold | 4.629 s | 34.040 s |
-| p99 with 100k confirmed in flight | 8.768 s | 31.355 s |
-| WCXB text extraction F1 on 511 archived pages | 0.8533 | 0.8533 |
+| Valid responses/s at 100k in flight | **9,975.06** | 2,518.32 |
+| p99 at 100k in flight | **9.321 s** | 38.624 s |
+| HTTP errors and connection failures at 100k | 0 | 0 |
+| Complex pages, 48 clients, median valid responses/s | **38.41** | 18.91 |
 | Strict scrape cases | 28/29 | 28/29 |
 | Browser assertions | 24/24 | 24/24 |
 
-**What 100k means here** is the number of client requests awaiting completion, including queued work. RustCrawl had 2,560 active API slots across the ten replicas. Without the hold, RustCrawl peaked at 97,651 and 96,112 pending requests. The tests used controlled HTML, tables, delayed responses and large documents. Public ingress, browser rendering and search at this concurrency remain unverified. [Trial data and limits](docs/VERIFICATION-1E12D9C.md#100000-requests-per-trial) · [Earlier edge failures](docs/LOAD-TEST.md#independent-cloudflare-generators)
+**What 100k means here** is the number of client requests awaiting completion, including queued work. RustCrawl had 2,560 active API slots across ten replicas. A generator process on each API host sent requests over loopback, with a 4.5-second hold on the first wave. Public ingress, off-host generators, browser rendering and search at this concurrency remain unverified. [Burst protocol and per-replica data](docs/VERIFICATION-DE55093.md#100000-concurrent-requests) · [Earlier release benchmarks](docs/VERIFICATION-1E12D9C.md)
 
-**65/74 normalized API cases matched** using the normal Rust renderer. With source-order PDF output and Firecrawl’s Playwright service, 71/74 matched. The three remaining differences involve a grouped PDF header, local target rejection and queue timestamps. [Case breakdown](docs/VERIFICATION-1E12D9C.md#compatibility)
+Build `de55093` matched **65/74** normalized API cases with the normal Rust renderer and **72/74** with source-order PDF output and Firecrawl’s Playwright service. The two differences in the source-PDF profile were localhost rejection and a queue timestamp. [Case breakdown and reference image](docs/VERIFICATION-DE55093.md#api-and-extraction-quality)
 
 ## Quickstart
 
@@ -59,7 +54,7 @@ The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https
 
 ### Deployment status
 
-Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. The optional FoundationDB NuQ backend, provider extension layer, independent bounded PDF fallback, service modules/request/worker-role wiring, true cross-site OOPIF frames and live built-in-Chrome PDF handoff are implemented; hosted S3/R2 upload verification and a fresh 100k burst remain open. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests)
+Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. Build `de55093` passed native FoundationDB end-to-end checks and a live Cloudflare R2 presigned upload, parse and cleanup check. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests) · [Worker and storage checks](docs/VERIFICATION-DE55093.md#worker-and-storage-checks)
 
 ## Contributing and licensing
 
