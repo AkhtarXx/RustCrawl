@@ -326,6 +326,17 @@ impl RequestRegistry {
           }
         }
       }
+      RequestKind::Parse | RequestKind::BatchScrape => {
+        // Parse and batch scrape flatten the scrape options next to their
+        // request-specific fields, so `scrapeOptions` contributions appear at
+        // the top level too.
+        let kind_bucket = kind.as_str();
+        for ((bucket, field), _) in &self.fields {
+          if bucket == kind_bucket || bucket == "scrapeOptions" {
+            names.insert(field.clone());
+          }
+        }
+      }
       RequestKind::Search => {
         for ((bucket, field), _) in &self.fields {
           if bucket == "search" {
@@ -435,7 +446,7 @@ impl TranslatedRequest {
   }
 }
 
-const SEARCH_KEYS: [&str; 19] = [
+pub const SEARCH_KEYS: [&str; 19] = [
   "query",
   "date",
   "limit",
@@ -455,6 +466,73 @@ const SEARCH_KEYS: [&str; 19] = [
   "ignoreInvalidURLs",
   "asyncScraping",
   "scrapeOptions",
+];
+
+/// Top-level keys accepted by the core crawl request schema.
+pub const CRAWL_REQUEST_KEYS: [&str; 22] = [
+  "url",
+  "origin",
+  "integration",
+  "scrapeOptions",
+  "webhook",
+  "limit",
+  "maxConcurrency",
+  "zeroDataRetention",
+  "prompt",
+  "includePaths",
+  "excludePaths",
+  "maxDiscoveryDepth",
+  "crawlEntireDomain",
+  "allowExternalLinks",
+  "allowSubdomains",
+  "ignoreRobotsTxt",
+  "robotsUserAgent",
+  "sitemap",
+  "deduplicateSimilarURLs",
+  "ignoreQueryParameters",
+  "regexOnFullURL",
+  "delay",
+];
+
+/// Top-level keys accepted by the core batch scrape request schema (the
+/// flattened scrape options are appended by callers alongside this list).
+pub const BATCH_SCRAPE_REQUEST_KEYS: [&str; 8] = [
+  "urls",
+  "origin",
+  "integration",
+  "webhook",
+  "appendToId",
+  "ignoreInvalidURLs",
+  "maxConcurrency",
+  "zeroDataRetention",
+];
+
+/// Top-level keys accepted by the core map request schema.
+pub const MAP_REQUEST_KEYS: [&str; 24] = [
+  "url",
+  "origin",
+  "integration",
+  "includeSubdomains",
+  "ignoreQueryParameters",
+  "search",
+  "sitemap",
+  "limit",
+  "timeout",
+  "useMock",
+  "filterByPath",
+  "location",
+  "headers",
+  "includePaths",
+  "excludePaths",
+  "maxDiscoveryDepth",
+  "crawlEntireDomain",
+  "allowExternalLinks",
+  "allowSubdomains",
+  "ignoreRobotsTxt",
+  "robotsUserAgent",
+  "deduplicateSimilarURLs",
+  "regexOnFullURL",
+  "delay",
 ];
 
 fn apply_rules(
@@ -488,6 +566,24 @@ fn collect_extra(map: &Map<String, Value>, fields: &[String]) -> BTreeMap<String
   extra
 }
 
+/// Contributed fields inside a nested `scrapeOptions` object are preserved
+/// under `scrapeOptions.<field>` so they cannot collide with top-level
+/// contributed fields of the enclosing request.
+fn collect_nested_scrape_options_extra(
+  map: &Map<String, Value>,
+  fields: &[String],
+) -> BTreeMap<String, Value> {
+  let mut extra = BTreeMap::new();
+  if let Some(Value::Object(options)) = map.get("scrapeOptions") {
+    for field in fields {
+      if let Some(value) = options.get(field) {
+        extra.insert(format!("scrapeOptions.{field}"), value.clone());
+      }
+    }
+  }
+  extra
+}
+
 fn check_known_keys(
   map: &Map<String, Value>,
   allowed: &[&str],
@@ -499,6 +595,36 @@ fn check_known_keys(
     }
   }
   Ok(())
+}
+
+fn check_nested_scrape_options(
+  map: &Map<String, Value>,
+  contributed_options: &[String],
+) -> Result<(), RequestError> {
+  if let Some(Value::Object(options)) = map.get("scrapeOptions") {
+    check_known_keys(options, ScrapeOptions::KEYS, contributed_options)?;
+  }
+  Ok(())
+}
+
+/// Removes contributed fields from the working body before it is handed to
+/// the core schema/controller: top-level fields, plus fields inside a nested
+/// `scrapeOptions` object for kinds that embed scrape options that way.
+fn strip_contributed(
+  map: &Map<String, Value>,
+  top_level: &[String],
+  nested_scrape_options: &[String],
+) -> Map<String, Value> {
+  let mut stripped = map.clone();
+  for field in top_level {
+    stripped.remove(field);
+  }
+  if let Some(Value::Object(options)) = stripped.get_mut("scrapeOptions") {
+    for field in nested_scrape_options {
+      options.remove(field);
+    }
+  }
+  stripped
 }
 
 /// Translates a public JSON request body into service-level data, applying
@@ -567,12 +693,18 @@ pub fn translate_request(
     }
     RequestKind::Search => {
       let contributed = registry.top_level_fields(RequestKind::Search);
+      let contributed_options = registry.scrape_options_fields();
       check_known_keys(map, &SEARCH_KEYS, &contributed)?;
-      let extra = collect_extra(map, &contributed);
-      let mut stripped = map.clone();
-      for field in &contributed {
-        stripped.remove(field);
+      check_nested_scrape_options(map, &contributed_options)?;
+      if !map.contains_key("query") {
+        return Err(RequestError::MissingField("query".to_string()));
       }
+      let mut extra = collect_extra(map, &contributed);
+      extra.extend(collect_nested_scrape_options_extra(
+        map,
+        &contributed_options,
+      ));
+      let stripped = strip_contributed(map, &contributed, &contributed_options);
       let request: firecrawl_search::SearchRequest =
         serde_json::from_value(Value::Object(stripped)).map_err(|error| {
           RequestError::InvalidField {
@@ -588,10 +720,63 @@ pub fn translate_request(
     }
     other => {
       let contributed = registry.top_level_fields(other);
-      let extra = collect_extra(map, &contributed);
+      let contributed_options = registry.scrape_options_fields();
+      let nested_scrape_options = matches!(other, RequestKind::Crawl);
+      let mut extra = collect_extra(map, &contributed);
+      if nested_scrape_options {
+        extra.extend(collect_nested_scrape_options_extra(
+          map,
+          &contributed_options,
+        ));
+      }
+      match other {
+        RequestKind::Crawl => {
+          check_known_keys(map, &CRAWL_REQUEST_KEYS, &contributed)?;
+          check_nested_scrape_options(map, &contributed_options)?;
+          if !map
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.trim().is_empty())
+          {
+            return Err(RequestError::MissingField("url".to_string()));
+          }
+        }
+        RequestKind::BatchScrape => {
+          let mut allowed: Vec<&str> = BATCH_SCRAPE_REQUEST_KEYS.to_vec();
+          allowed.extend_from_slice(ScrapeOptions::KEYS);
+          check_known_keys(map, &allowed, &contributed)?;
+          if !map.get("urls").is_some_and(Value::is_array) {
+            return Err(RequestError::MissingField("urls".to_string()));
+          }
+        }
+        RequestKind::Map => {
+          check_known_keys(map, &MAP_REQUEST_KEYS, &contributed)?;
+          if !map
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.trim().is_empty())
+          {
+            return Err(RequestError::MissingField("url".to_string()));
+          }
+        }
+        // Parse keeps its historical permissive core schema (flattened scrape
+        // options ignore unknown keys), while still preserving contributed
+        // fields in `extra`.
+        RequestKind::Parse => {}
+        _ => {}
+      }
+      let stripped = strip_contributed(
+        map,
+        &contributed,
+        if nested_scrape_options {
+          &contributed_options
+        } else {
+          &[]
+        },
+      );
       Ok(TranslatedRequest::Generic(GenericRequestData {
         kind: other,
-        body: working,
+        body: Value::Object(stripped),
         explicit_keys,
         extra,
       }))
@@ -808,6 +993,152 @@ mod tests {
     assert!(explicit.explicit_keys.contains("limit"));
     assert!(explicit.explicit_keys.contains("sources"));
     assert!(explicit.explicit_keys.contains("scrapeOptions"));
+  }
+
+  #[test]
+  fn translates_crawl_batch_and_map_contributions_and_rules() {
+    let registry = RequestRegistry::build(vec![RequestSource {
+      owner: "mine".into(),
+      request: RequestContributions::new()
+        .field("scrapeOptions", "sharedScrapeFlag")
+        .field("crawl", "customCrawlFlag")
+        .field("batchScrape", "customBatchFlag")
+        .field("map", "customMapFlag")
+        .rule("implied-defaults", |body, kind| {
+          let Some(map) = body.as_object_mut() else {
+            return Ok(());
+          };
+          match kind {
+            RequestKind::Crawl => {
+              if map.get("customCrawlFlag").and_then(Value::as_bool) == Some(true) {
+                map.entry("limit".to_string()).or_insert(json!(3));
+              }
+            }
+            RequestKind::BatchScrape => {
+              if map.get("customBatchFlag").and_then(Value::as_bool) == Some(true) {
+                map.entry("maxConcurrency".to_string()).or_insert(json!(7));
+              }
+            }
+            RequestKind::Map => {
+              if map.get("customMapFlag").and_then(Value::as_bool) == Some(true) {
+                map.entry("limit".to_string()).or_insert(json!(2));
+              }
+            }
+            _ => {}
+          }
+          Ok(())
+        }),
+    }])
+    .ok();
+    let Some(registry) = registry else {
+      return;
+    };
+    assert!(
+      registry
+        .top_level_fields(RequestKind::BatchScrape)
+        .contains(&"sharedScrapeFlag".to_string())
+    );
+
+    // Crawl: contributed top-level and nested scrapeOptions fields are
+    // stripped from the core body, preserved in extra, and rules apply an
+    // implied default only when the caller omitted the field.
+    let crawl = translate_request(
+      RequestKind::Crawl,
+      &json!({
+        "url": "https://example.test",
+        "customCrawlFlag": true,
+        "scrapeOptions": { "sharedScrapeFlag": 7 }
+      }),
+      &registry,
+    );
+    let Ok(TranslatedRequest::Generic(crawl)) = crawl else {
+      return;
+    };
+    assert_eq!(crawl.body.get("customCrawlFlag"), None);
+    assert_eq!(
+      crawl
+        .body
+        .get("scrapeOptions")
+        .and_then(|o| o.get("sharedScrapeFlag")),
+      None
+    );
+    assert_eq!(crawl.body.get("limit"), Some(&json!(3)));
+    assert_eq!(crawl.extra.get("customCrawlFlag"), Some(&json!(true)));
+    assert_eq!(
+      crawl.extra.get("scrapeOptions.sharedScrapeFlag"),
+      Some(&json!(7))
+    );
+    assert!(crawl.explicit_keys.contains("customCrawlFlag"));
+    assert!(!crawl.explicit_keys.contains("limit"));
+
+    let crawl_explicit = translate_request(
+      RequestKind::Crawl,
+      &json!({ "url": "https://example.test", "customCrawlFlag": true, "limit": 9 }),
+      &registry,
+    );
+    let Ok(TranslatedRequest::Generic(crawl_explicit)) = crawl_explicit else {
+      return;
+    };
+    assert_eq!(crawl_explicit.body.get("limit"), Some(&json!(9)));
+    assert!(crawl_explicit.explicit_keys.contains("limit"));
+
+    // Batch scrape flattens scrape options, so the scrapeOptions bucket field
+    // is accepted and stripped at the top level.
+    let batch = translate_request(
+      RequestKind::BatchScrape,
+      &json!({
+        "urls": ["https://example.test/a"],
+        "customBatchFlag": true,
+        "sharedScrapeFlag": "flat"
+      }),
+      &registry,
+    );
+    let Ok(TranslatedRequest::Generic(batch)) = batch else {
+      return;
+    };
+    assert_eq!(batch.body.get("customBatchFlag"), None);
+    assert_eq!(batch.body.get("sharedScrapeFlag"), None);
+    assert_eq!(batch.body.get("maxConcurrency"), Some(&json!(7)));
+    assert_eq!(batch.extra.get("customBatchFlag"), Some(&json!(true)));
+    assert_eq!(batch.extra.get("sharedScrapeFlag"), Some(&json!("flat")));
+
+    let map = translate_request(
+      RequestKind::Map,
+      &json!({ "url": "https://example.test", "customMapFlag": true }),
+      &registry,
+    );
+    let Ok(TranslatedRequest::Generic(map)) = map else {
+      return;
+    };
+    assert_eq!(map.body.get("customMapFlag"), None);
+    assert_eq!(map.body.get("limit"), Some(&json!(2)));
+    assert_eq!(map.extra.get("customMapFlag"), Some(&json!(true)));
+
+    // Unknown and missing required fields are rejected for these kinds too.
+    assert_eq!(
+      translate_request(
+        RequestKind::Crawl,
+        &json!({ "url": "https://example.test", "bogus": 1 }),
+        &registry
+      ),
+      Err(RequestError::UnknownField("bogus".to_string()))
+    );
+    assert_eq!(
+      translate_request(RequestKind::Crawl, &json!({}), &registry),
+      Err(RequestError::MissingField("url".to_string()))
+    );
+    assert_eq!(
+      translate_request(RequestKind::Map, &json!({}), &registry),
+      Err(RequestError::MissingField("url".to_string()))
+    );
+    assert_eq!(
+      translate_request(RequestKind::BatchScrape, &json!({}), &registry),
+      Err(RequestError::MissingField("urls".to_string()))
+    );
+    assert_eq!(
+      translate_request(RequestKind::Search, &json!({}), &registry),
+      Err(RequestError::MissingField("query".to_string()))
+    );
   }
 
   #[test]

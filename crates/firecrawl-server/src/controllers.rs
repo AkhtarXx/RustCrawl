@@ -51,7 +51,10 @@ use crate::responses::{
 };
 use crate::service::http::{finalize_response, open_request};
 use crate::service::modules::{BillingOperation, ChargeEvent};
-use crate::service::request::{RequestKind, TranslatedRequest, translate_request};
+use crate::service::request::{
+  BATCH_SCRAPE_REQUEST_KEYS, CRAWL_REQUEST_KEYS, MAP_REQUEST_KEYS, RequestKind, TranslatedRequest,
+  translate_request,
+};
 use crate::state::{AppState, TEAM_ID};
 
 /// The crawl TTL of `lib/crawl-redis.ts` (24h, everywhere).
@@ -284,68 +287,9 @@ fn wait_for_refine(options: &ScrapeOptions) -> Result<(), String> {
   Ok(())
 }
 
-const CRAWL_KEYS: &[&str] = &[
-  "url",
-  "origin",
-  "integration",
-  "scrapeOptions",
-  "webhook",
-  "limit",
-  "maxConcurrency",
-  "zeroDataRetention",
-  "prompt",
-  "includePaths",
-  "excludePaths",
-  "maxDiscoveryDepth",
-  "crawlEntireDomain",
-  "allowExternalLinks",
-  "allowSubdomains",
-  "ignoreRobotsTxt",
-  "robotsUserAgent",
-  "sitemap",
-  "deduplicateSimilarURLs",
-  "ignoreQueryParameters",
-  "regexOnFullURL",
-  "delay",
-];
-
-const BATCH_KEYS: &[&str] = &[
-  "urls",
-  "origin",
-  "integration",
-  "webhook",
-  "appendToId",
-  "ignoreInvalidURLs",
-  "maxConcurrency",
-  "zeroDataRetention",
-];
-
-const MAP_KEYS: &[&str] = &[
-  "url",
-  "origin",
-  "integration",
-  "includeSubdomains",
-  "ignoreQueryParameters",
-  "search",
-  "sitemap",
-  "limit",
-  "timeout",
-  "useMock",
-  "filterByPath",
-  "location",
-  "headers",
-  "includePaths",
-  "excludePaths",
-  "maxDiscoveryDepth",
-  "crawlEntireDomain",
-  "allowExternalLinks",
-  "allowSubdomains",
-  "ignoreRobotsTxt",
-  "robotsUserAgent",
-  "deduplicateSimilarURLs",
-  "regexOnFullURL",
-  "delay",
-];
+const CRAWL_KEYS: &[&str] = &CRAWL_REQUEST_KEYS;
+const BATCH_KEYS: &[&str] = &BATCH_SCRAPE_REQUEST_KEYS;
+const MAP_KEYS: &[&str] = &MAP_REQUEST_KEYS;
 
 /// `webhookSchema`: a URL, or an object with a URL and known events.
 fn validate_webhook(webhook: Option<&Value>) -> Result<(), ApiError> {
@@ -761,7 +705,7 @@ pub(crate) fn current_caller() -> Caller {
 /// Removes extension-contributed fields from a request body before the core
 /// strict wire validation runs; the service request registry validates and
 /// preserves them separately.
-fn strip_contributed_fields(
+pub(crate) fn strip_contributed_fields(
   mut body: Value,
   top_level: &[String],
   scrape_options: &[String],
@@ -1127,13 +1071,44 @@ pub async fn crawl_controller(
   ip: ClientIp,
   headers: HeaderMap,
   AppJson(raw): AppJson<Value>,
-) -> Result<Json<CrawlResponse>, ApiError> {
+) -> Result<Response, ApiError> {
   check_country(&state, &ip, &raw)?;
-  validate_crawl_wire(&raw)?;
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let opened = match open_request(
+    &service,
+    RequestKind::Crawl,
+    current_caller(),
+    raw,
+    Some("/v2/crawl"),
+    Some("POST"),
+    header_map(&headers),
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => return Ok(response),
+  };
+  let contributed = service.requests.top_level_fields(RequestKind::Crawl);
+  let contributed_options = service.requests.scrape_options_fields();
+  let core_body = strip_contributed_fields(opened.body.clone(), &contributed, &contributed_options);
+  validate_crawl_wire(&core_body)?;
   // The original keeps the pre-schema raw body: it decides which fields a
   // prompt-generated option may overlay.
-  let pre_normalized_body = raw.clone();
-  let mut request: CrawlRequest = parse_strict(raw, &[CRAWL_KEYS])?;
+  let pre_normalized_body = core_body;
+  let translated =
+    translate_request(RequestKind::Crawl, &opened.body, &service.requests).map_err(|error| {
+      ApiError::BadRequest {
+        message: error.to_string(),
+      }
+    })?;
+  let TranslatedRequest::Generic(data) = translated else {
+    return Err(ApiError::BadRequest {
+      message: "request translation did not produce crawl data".to_string(),
+    });
+  };
+  let mut request: CrawlRequest = parse_strict(data.body, &[CRAWL_KEYS])?;
 
   let url = admit_url(&request.url, state.config.allow_local_webhooks)
     .map_err(|message| ApiError::BadRequest { message })?;
@@ -1150,7 +1125,7 @@ pub async fn crawl_controller(
   validate_path_filters(&request.include_paths, &request.exclude_paths)?;
   request.scrape_options.apply_request_transforms();
 
-  let mut ctx = active_context();
+  let mut ctx = opened.ctx.clone();
   let team_id = if ctx.team_id.is_empty() {
     TEAM_ID.to_string()
   } else {
@@ -1167,7 +1142,10 @@ pub async fn crawl_controller(
     .unwrap_or(ctx.zero_data_retention);
   let ctx_value = context_value(&ctx);
   let request_id = ctx.request_id.clone();
+  let id = Uuid::now_v7().to_string();
+  let zero_data_retention = ctx.zero_data_retention;
 
+  scope(ctx.clone(), async move {
   // Claimed only once the request is known to be valid, so a corrected retry
   // can reuse the key.
   if let Some(key) = headers
@@ -1180,9 +1158,6 @@ pub async fn crawl_controller(
       message: "Idempotency key already used".to_string(),
     });
   }
-
-  let id = Uuid::now_v7().to_string();
-  let zero_data_retention = ctx.zero_data_retention;
 
   // The prompt flow of crawl.ts: enhance the prompt with the site's URL
   // structure (up to 50 links), generate crawler options from it, then hold
@@ -1409,14 +1384,35 @@ pub async fn crawl_controller(
     final_crawler_options_value = final_value;
   }
 
-  Ok(Json(CrawlResponse {
+  let response = CrawlResponse {
     success: True,
     url: format!("{}/v2/crawl/{}", request_base(&state.config, &headers), id),
     id,
     prompt_generated_options: (!prompt_generated_value.is_null()).then_some(prompt_generated_value),
     final_crawler_options: (!final_crawler_options_value.is_null())
       .then_some(final_crawler_options_value),
-  }))
+  };
+  let payload = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
+    message: error.to_string(),
+  })?;
+  let payload = finalize_response(
+    &service,
+    RequestKind::Crawl,
+    payload,
+    Some(&ctx),
+    ctx.request_id.as_deref().unwrap_or(&response.id),
+    vec![],
+  )
+  .await
+  .map_err(|error| {
+    tracing::error!(%error, "request.responding hook failed");
+    ApiError::Internal {
+      message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+    }
+  })?;
+  Ok(Json(payload).into_response())
+  })
+  .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2123,16 +2119,45 @@ pub async fn batch_scrape_controller(
   ip: ClientIp,
   headers: HeaderMap,
   AppJson(body): AppJson<Value>,
-) -> Result<Json<BatchScrapeResponse>, ApiError> {
+) -> Result<Response, ApiError> {
   check_country(&state, &ip, &body)?;
-  validate_batch_scrape_wire(&body)?;
-  let mut request: BatchScrapeRequest = parse_strict(body, &[BATCH_KEYS, ScrapeOptions::KEYS])?;
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let opened = match open_request(
+    &service,
+    RequestKind::BatchScrape,
+    current_caller(),
+    body,
+    Some("/v2/batch/scrape"),
+    Some("POST"),
+    header_map(&headers),
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => return Ok(response),
+  };
+  let contributed = service.requests.top_level_fields(RequestKind::BatchScrape);
+  let core_body = strip_contributed_fields(opened.body.clone(), &contributed, &[]);
+  validate_batch_scrape_wire(&core_body)?;
+  let translated = translate_request(RequestKind::BatchScrape, &opened.body, &service.requests)
+    .map_err(|error| ApiError::BadRequest {
+      message: error.to_string(),
+    })?;
+  let TranslatedRequest::Generic(data) = translated else {
+    return Err(ApiError::BadRequest {
+      message: "request translation did not produce batch scrape data".to_string(),
+    });
+  };
+  let mut request: BatchScrapeRequest =
+    parse_strict(data.body, &[BATCH_KEYS, ScrapeOptions::KEYS])?;
   validate_scrape_options(&request.options)?;
   validate_webhook(request.webhook.as_ref())?;
   validate_max_concurrency(request.max_concurrency)?;
   request.options.apply_request_transforms();
 
-  let mut ctx = active_context();
+  let mut ctx = opened.ctx.clone();
   let team_id = if ctx.team_id.is_empty() {
     TEAM_ID.to_string()
   } else {
@@ -2150,202 +2175,224 @@ pub async fn batch_scrape_controller(
   let ctx_value = context_value(&ctx);
   let request_id = ctx.request_id.clone();
 
-  // A batch scrape may append to an existing batch (never to a crawl).
-  let mut append_target: Option<StoredCrawl> = None;
-  if let Some(append_to_id) = request.append_to_id.as_deref() {
-    let target = state
-      .store
-      .get_crawl(append_to_id)
-      .await
-      .map_err(queue_error)?;
-    let Some(target) = target else {
-      return Err(ApiError::Plain {
-        status: StatusCode::NOT_FOUND,
-        message: "Job not found".to_string(),
+  scope(ctx.clone(), async move {
+    // A batch scrape may append to an existing batch (never to a crawl).
+    let mut append_target: Option<StoredCrawl> = None;
+    if let Some(append_to_id) = request.append_to_id.as_deref() {
+      let target = state
+        .store
+        .get_crawl(append_to_id)
+        .await
+        .map_err(queue_error)?;
+      let Some(target) = target else {
+        return Err(ApiError::Plain {
+          status: StatusCode::NOT_FOUND,
+          message: "Job not found".to_string(),
+        });
+      };
+      let has_crawler_options = target.crawler_options.as_ref().is_some_and(|options| {
+        serde_json::to_value(options)
+          .ok()
+          .is_some_and(|v| !v.is_null())
       });
-    };
-    let has_crawler_options = target.crawler_options.as_ref().is_some_and(|options| {
-      serde_json::to_value(options)
-        .ok()
-        .is_some_and(|v| !v.is_null())
-    });
-    if has_crawler_options || target.team_id != team_id {
-      return Err(ApiError::Plain {
-        status: StatusCode::NOT_FOUND,
-        message: "Job not found".to_string(),
-      });
+      if has_crawler_options || target.team_id != team_id {
+        return Err(ApiError::Plain {
+          status: StatusCode::NOT_FOUND,
+          message: "Job not found".to_string(),
+        });
+      }
+      append_target = Some(target);
     }
-    append_target = Some(target);
-  }
 
-  // URL validation, ported from the ignoreInvalidURLs partition.
-  let mut urls: Vec<String> = Vec::new();
-  let mut invalid: Vec<String> = Vec::new();
-  if request.ignore_invalid_urls {
-    for url in &request.urls {
-      match admit_url(url, state.config.allow_local_webhooks) {
-        Ok(normalized) => urls.push(normalized),
-        Err(_) => invalid.push(url.clone()),
+    // URL validation, ported from the ignoreInvalidURLs partition.
+    let mut urls: Vec<String> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    if request.ignore_invalid_urls {
+      for url in &request.urls {
+        match admit_url(url, state.config.allow_local_webhooks) {
+          Ok(normalized) => urls.push(normalized),
+          Err(_) => invalid.push(url.clone()),
+        }
+      }
+    } else {
+      for url in &request.urls {
+        let normalized = admit_url(url, state.config.allow_local_webhooks)
+          .map_err(|message| ApiError::BadRequest { message })?;
+        urls.push(normalized);
       }
     }
-  } else {
-    for url in &request.urls {
-      let normalized = admit_url(url, state.config.allow_local_webhooks)
-        .map_err(|message| ApiError::BadRequest { message })?;
-      urls.push(normalized);
+    if urls.is_empty() {
+      return Err(ApiError::Plain {
+        status: StatusCode::BAD_REQUEST,
+        message: "No valid URLs provided".to_string(),
+      });
     }
-  }
-  if urls.is_empty() {
-    return Err(ApiError::Plain {
-      status: StatusCode::BAD_REQUEST,
-      message: "No valid URLs provided".to_string(),
-    });
-  }
-  let invalid_urls = (!invalid.is_empty()).then_some(invalid);
+    let invalid_urls = (!invalid.is_empty()).then_some(invalid);
 
-  let id = request
-    .append_to_id
-    .clone()
-    .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let id = request
+      .append_to_id
+      .clone()
+      .unwrap_or_else(|| Uuid::now_v7().to_string());
 
-  // A batch scrape has no kickoff job, so register the FoundationDB group
-  // record before persisting crawl state or publishing any page jobs, matching
-  // upstream `batch-scrape.ts`'s `crawlGroup.addGroup` call. Redis is a no-op.
-  state
-    .queue
-    .ensure_fdb_group(&id, TEAM_ID)
-    .await
-    .map_err(queue_error)?;
-
-  let priority = if urls.len() > BATCH_LARGE_JOB_THRESHOLD {
-    BATCH_LARGE_JOB_PRIORITY
-  } else {
-    BATCH_JOB_PRIORITY
-  };
-  let zero_data_retention = ctx.zero_data_retention;
-
-  // The stored crawl this batch runs under: the append target when appending,
-  // otherwise a fresh record (`crawlerOptions: null` marks a batch scrape).
-  let stored_value: Value = match append_target.as_ref() {
-    Some(target) => serde_json::to_value(target).unwrap_or(Value::Null),
-    None => json!({
-      "team_id": &team_id,
-      "crawlerOptions": Value::Null,
-      "scrapeOptions": serde_json::to_value(&request.options).unwrap_or(Value::Null),
-      "internalOptions": {
-        "teamId": &team_id,
-        "crawlId": &id,
-        "disableSmartWaitCache": true,
-        "zeroDataRetention": zero_data_retention,
-      },
-      "createdAt": now_ms(),
-      "v1": true,
-      "webhook": &request.webhook,
-      "origin": &request.origin,
-      "maxConcurrency": request.max_concurrency,
-      "zeroDataRetention": zero_data_retention,
-      "requestId": &request_id,
-      "ctx": &ctx_value,
-    }),
-  };
-
-  if append_target.is_none() {
-    let stored: StoredCrawl = from_wire(stored_value.clone(), "batch stored crawl")?;
+    // A batch scrape has no kickoff job, so register the FoundationDB group
+    // record before persisting crawl state or publishing any page jobs, matching
+    // upstream `batch-scrape.ts`'s `crawlGroup.addGroup` call. Redis is a no-op.
     state
-      .store
-      .save_crawl(&id, &stored)
+      .queue
+      .ensure_fdb_group(&id, TEAM_ID)
       .await
       .map_err(queue_error)?;
-  }
 
-  let stored_for_lock: StoredCrawl = from_wire(stored_value, "batch stored crawl")?;
-  state
-    .store
-    .lock_urls(&id, &stored_for_lock, &urls)
-    .await
-    .map_err(queue_error)?;
+    let priority = if urls.len() > BATCH_LARGE_JOB_THRESHOLD {
+      BATCH_LARGE_JOB_PRIORITY
+    } else {
+      BATCH_JOB_PRIORITY
+    };
+    let zero_data_retention = ctx.zero_data_retention;
 
-  let mut jobs: Vec<ScrapeJob> = Vec::with_capacity(urls.len());
-  for url in &urls {
-    let data: ScrapeJobData = from_wire(
-      json!({
-        "mode": "single_urls",
-        "url": url,
+    // The stored crawl this batch runs under: the append target when appending,
+    // otherwise a fresh record (`crawlerOptions: null` marks a batch scrape).
+    let stored_value: Value = match append_target.as_ref() {
+      Some(target) => serde_json::to_value(target).unwrap_or(Value::Null),
+      None => json!({
+        "team_id": &team_id,
+        "crawlerOptions": Value::Null,
         "scrapeOptions": serde_json::to_value(&request.options).unwrap_or(Value::Null),
         "internalOptions": {
           "teamId": &team_id,
           "crawlId": &id,
-          "unnormalizedSourceURL": url,
+          "disableSmartWaitCache": true,
           "zeroDataRetention": zero_data_retention,
         },
-        "team_id": &team_id,
-        "crawl_id": &id,
-        "origin": &request.origin,
+        "createdAt": now_ms(),
+        "v1": true,
         "webhook": &request.webhook,
-        "priority": priority,
+        "origin": &request.origin,
+        "maxConcurrency": request.max_concurrency,
         "zeroDataRetention": zero_data_retention,
         "requestId": &request_id,
         "ctx": &ctx_value,
       }),
-      "batch scrape job",
-    )?;
-    jobs.push(ScrapeJob {
-      job_id: firecrawl_queue::new_job_id(),
-      data,
-      priority: Some(priority),
-    });
-  }
+    };
 
-  // The pages are tracked before anything can look at the batch, so it cannot
-  // complete with some of them missing. A batch has no kickoff job.
-  let job_ids: Vec<String> = jobs.iter().map(|job| job.job_id.clone()).collect();
-  state
-    .store
-    .add_crawl_job_ids(&id, &job_ids)
-    .await
-    .map_err(queue_error)?;
-  state
-    .store
-    .finish_crawl_kickoff(&id)
-    .await
-    .map_err(queue_error)?;
-  state.store.reopen_crawl(&id).await.map_err(queue_error)?;
-  state
-    .store
-    .track_active_crawl(&id)
-    .await
-    .map_err(queue_error)?;
-  state
-    .queue
-    .add_scrape_jobs(jobs)
-    .await
-    .map_err(queue_error)?;
+    if append_target.is_none() {
+      let stored: StoredCrawl = from_wire(stored_value.clone(), "batch stored crawl")?;
+      state
+        .store
+        .save_crawl(&id, &stored)
+        .await
+        .map_err(queue_error)?;
+    }
 
-  if request.webhook.is_some() {
-    firecrawl_worker::spawn_webhook_event(
-      &state.config,
-      request.webhook.as_ref(),
-      &team_id,
-      &id,
-      firecrawl_worker::WebhookPayload {
-        event: firecrawl_worker::WebhookEvent::BatchScrapeStarted,
-        success: true,
-        data: json!([]),
-        error: None,
-      },
-    );
-  }
+    let stored_for_lock: StoredCrawl = from_wire(stored_value, "batch stored crawl")?;
+    state
+      .store
+      .lock_urls(&id, &stored_for_lock, &urls)
+      .await
+      .map_err(queue_error)?;
 
-  Ok(Json(BatchScrapeResponse {
-    success: True,
-    url: format!(
-      "{}/v2/batch/scrape/{}",
-      request_base(&state.config, &headers),
-      id
-    ),
-    id,
-    invalid_urls,
-  }))
+    let mut jobs: Vec<ScrapeJob> = Vec::with_capacity(urls.len());
+    for url in &urls {
+      let data: ScrapeJobData = from_wire(
+        json!({
+          "mode": "single_urls",
+          "url": url,
+          "scrapeOptions": serde_json::to_value(&request.options).unwrap_or(Value::Null),
+          "internalOptions": {
+            "teamId": &team_id,
+            "crawlId": &id,
+            "unnormalizedSourceURL": url,
+            "zeroDataRetention": zero_data_retention,
+          },
+          "team_id": &team_id,
+          "crawl_id": &id,
+          "origin": &request.origin,
+          "webhook": &request.webhook,
+          "priority": priority,
+          "zeroDataRetention": zero_data_retention,
+          "requestId": &request_id,
+          "ctx": &ctx_value,
+        }),
+        "batch scrape job",
+      )?;
+      jobs.push(ScrapeJob {
+        job_id: firecrawl_queue::new_job_id(),
+        data,
+        priority: Some(priority),
+      });
+    }
+
+    // The pages are tracked before anything can look at the batch, so it cannot
+    // complete with some of them missing. A batch has no kickoff job.
+    let job_ids: Vec<String> = jobs.iter().map(|job| job.job_id.clone()).collect();
+    state
+      .store
+      .add_crawl_job_ids(&id, &job_ids)
+      .await
+      .map_err(queue_error)?;
+    state
+      .store
+      .finish_crawl_kickoff(&id)
+      .await
+      .map_err(queue_error)?;
+    state.store.reopen_crawl(&id).await.map_err(queue_error)?;
+    state
+      .store
+      .track_active_crawl(&id)
+      .await
+      .map_err(queue_error)?;
+    state
+      .queue
+      .add_scrape_jobs(jobs)
+      .await
+      .map_err(queue_error)?;
+
+    if request.webhook.is_some() {
+      firecrawl_worker::spawn_webhook_event(
+        &state.config,
+        request.webhook.as_ref(),
+        &team_id,
+        &id,
+        firecrawl_worker::WebhookPayload {
+          event: firecrawl_worker::WebhookEvent::BatchScrapeStarted,
+          success: true,
+          data: json!([]),
+          error: None,
+        },
+      );
+    }
+
+    let response = BatchScrapeResponse {
+      success: True,
+      url: format!(
+        "{}/v2/batch/scrape/{}",
+        request_base(&state.config, &headers),
+        id
+      ),
+      id,
+      invalid_urls,
+    };
+    let payload = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
+      message: error.to_string(),
+    })?;
+    let payload = finalize_response(
+      &service,
+      RequestKind::BatchScrape,
+      payload,
+      Some(&ctx),
+      ctx.request_id.as_deref().unwrap_or(&response.id),
+      vec![],
+    )
+    .await
+    .map_err(|error| {
+      tracing::error!(%error, "request.responding hook failed");
+      ApiError::Internal {
+        message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+      }
+    })?;
+    Ok(Json(payload).into_response())
+  })
+  .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2611,10 +2658,41 @@ const IGNORED_CRAWL_OPTIONS: [&str; 7] = [
 /// ranked like `getMapResults`, answering with the MapResponse envelope.
 pub async fn map_controller(
   State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
   AppJson(raw): AppJson<Value>,
-) -> Result<Json<MapResponse>, ApiError> {
-  validate_map_wire(&raw)?;
-  let request: MapRequest = parse_strict(raw.clone(), &[MAP_KEYS])?;
+) -> Result<Response, ApiError> {
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let opened = match open_request(
+    &service,
+    RequestKind::Map,
+    current_caller(),
+    raw,
+    Some("/v2/map"),
+    Some("POST"),
+    header_map(&headers),
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => return Ok(response),
+  };
+  let contributed = service.requests.top_level_fields(RequestKind::Map);
+  let core_body = strip_contributed_fields(opened.body.clone(), &contributed, &[]);
+  validate_map_wire(&core_body)?;
+  let translated =
+    translate_request(RequestKind::Map, &opened.body, &service.requests).map_err(|error| {
+      ApiError::BadRequest {
+        message: error.to_string(),
+      }
+    })?;
+  let TranslatedRequest::Generic(data) = translated else {
+    return Err(ApiError::BadRequest {
+      message: "request translation did not produce map data".to_string(),
+    });
+  };
+  let request: MapRequest = parse_strict(data.body, &[MAP_KEYS])?;
   validate_path_filters(&request.include_paths, &request.exclude_paths)?;
 
   let mut url = admit_url(&request.url, state.config.allow_local_webhooks)
@@ -2630,6 +2708,8 @@ pub async fn map_controller(
     });
   }
 
+  let ctx = opened.ctx.clone();
+  scope(ctx.clone(), async move {
   let map_id = Uuid::now_v7().to_string();
 
   // `getMapResults` builds the crawler with sitemap semantics: a sitemap-only
@@ -2722,7 +2802,7 @@ pub async fn map_controller(
   // Warnings, ported from map.ts: unused crawl-only options, then the
   // single-result hint for non-base-domain starts.
   let mut warnings: Vec<String> = Vec::new();
-  if let Some(body) = raw.as_object() {
+  if let Some(body) = core_body.as_object() {
     let sent: Vec<&str> = IGNORED_CRAWL_OPTIONS
       .into_iter()
       .filter(|key| body.get(*key).is_some_and(|value| !value.is_null()))
@@ -2745,12 +2825,33 @@ pub async fn map_controller(
     ));
   }
 
-  Ok(Json(MapResponse {
+  let response = MapResponse {
     success: True,
     id: map_id,
     links: Some(documents),
     warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
-  }))
+  };
+  let payload = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
+    message: error.to_string(),
+  })?;
+  let payload = finalize_response(
+    &service,
+    RequestKind::Map,
+    payload,
+    Some(&ctx),
+    ctx.request_id.as_deref().unwrap_or(&response.id),
+    vec![],
+  )
+  .await
+  .map_err(|error| {
+    tracing::error!(%error, "request.responding hook failed");
+    ApiError::Internal {
+      message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+    }
+  })?;
+  Ok(Json(payload).into_response())
+  })
+  .await
 }
 
 // ---------------------------------------------------------------------------

@@ -8,20 +8,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Response};
 use firecrawl_scrape::internal::InternalOptions;
 use firecrawl_search::{SearchKind, SearchQuery, SearchRequest, SearchResponse};
-use firecrawl_types::options::ValidationIssue;
 use firecrawl_types::{Config, ScrapeFailure, ScrapeOptions};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::controllers::validate_scrape_options;
+use crate::controllers::{
+  current_caller, header_map, strip_contributed_fields, validate_scrape_options,
+};
 use crate::country::{ClientIp, check_country};
-use crate::middleware::{ApiError, AppJson};
-use crate::request_context::current;
-use crate::service::{SearchDispatchOptions, Service, installed_service};
+use crate::middleware::{ApiError, AppJson, error_contact};
+use crate::request_context::{current, scope};
+use crate::service::http::{finalize_response, open_request};
+use crate::service::request::{RequestKind, RequestRegistry, TranslatedRequest, translate_request};
+use crate::service::{SearchDispatchOptions, Service};
 use crate::state::{AppState, TEAM_ID};
 
 /// Result pages scraped at once. The original starts them all together; a
@@ -35,12 +39,30 @@ type ScrapeResultFn =
 pub async fn search_controller(
   State(state): State<Arc<AppState>>,
   ip: ClientIp,
+  headers: HeaderMap,
   AppJson(body): AppJson<Value>,
 ) -> Result<Response, ApiError> {
   check_country(&state, &ip, &body)?;
-  let service = installed_service();
+  let service = state.service().ok_or_else(|| ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  })?;
+  let opened = match open_request(
+    &service,
+    RequestKind::Search,
+    current_caller(),
+    body,
+    Some("/v2/search"),
+    Some("POST"),
+    header_map(&headers),
+  )
+  .await
+  {
+    Ok(opened) => opened,
+    Err(response) => return Ok(response),
+  };
+  let ctx = opened.ctx.clone();
   let state_for_scrape = Arc::clone(&state);
-  let service_for_scrape = service.clone();
+  let service_for_scrape = Some(Arc::clone(&service));
   let scrape: ScrapeResultFn = Arc::new(move |url, options, retention| {
     let state = Arc::clone(&state_for_scrape);
     let service = service_for_scrape.clone();
@@ -48,7 +70,12 @@ pub async fn search_controller(
       async move { scrape_result(&state, service.as_deref(), &url, &options, &retention).await },
     )
   });
-  run_search_request(&state.config, service, body, scrape).await
+  let config = state.config.clone();
+  scope(
+    ctx,
+    run_search_request(&config, Some(service), opened.body, scrape),
+  )
+  .await
 }
 
 /// The `/v2/search` pipeline after country checks: request parsing, service
@@ -94,15 +121,26 @@ async fn run_search_request(
       options.remove("lockdown");
     }
   }
-  validate_search_wire(&mut body)?;
-  let mut request: SearchRequest = match serde_json::from_value(body) {
-    Ok(request) => request,
-    Err(error) => {
-      return Err(ApiError::Validation {
-        issues: vec![ValidationIssue::custom(vec![], error.to_string())],
-      });
+  let default_registry = RequestRegistry::default();
+  let registry = service
+    .as_deref()
+    .map(|service| &service.requests)
+    .unwrap_or(&default_registry);
+  let contributed = registry.top_level_fields(RequestKind::Search);
+  let contributed_options = registry.scrape_options_fields();
+  let mut core_body = strip_contributed_fields(body.clone(), &contributed, &contributed_options);
+  validate_search_wire(&mut core_body)?;
+  let translated = translate_request(RequestKind::Search, &body, registry).map_err(|error| {
+    ApiError::BadRequest {
+      message: error.to_string(),
     }
+  })?;
+  let TranslatedRequest::Search(data) = translated else {
+    return Err(ApiError::BadRequest {
+      message: "request translation did not produce search data".to_string(),
+    });
   };
+  let mut request: SearchRequest = data.request;
   if let Some(options) = request.scrape_options.as_mut() {
     validate_scrape_options(options)?;
     options.apply_request_transforms();
@@ -111,7 +149,7 @@ async fn run_search_request(
     SearchScrapeRetention::from_context(current().as_ref(), request_zdr, request_lockdown);
 
   let started = Instant::now();
-  let response = run_search(config, service, &request)
+  let response = run_search(config, service.clone(), &request)
     .await
     .map_err(ApiError::from)?;
   let mut data = serde_json::to_value(&response).map_err(|error| ApiError::Internal {
@@ -125,7 +163,30 @@ async fn run_search_request(
   }
 
   let id = Uuid::now_v7().to_string();
-  Ok(Json(json!({ "success": true, "data": data, "id": id })).into_response())
+  let mut payload = json!({ "success": true, "data": data, "id": id });
+  if let Some(service) = service.as_deref() {
+    let ctx = current();
+    let request_id = ctx
+      .as_ref()
+      .and_then(|ctx| ctx.request_id.clone())
+      .unwrap_or_else(|| id.clone());
+    payload = finalize_response(
+      service,
+      RequestKind::Search,
+      payload,
+      ctx.as_ref(),
+      &request_id,
+      vec![],
+    )
+    .await
+    .map_err(|error| {
+      tracing::error!(%error, "request.responding hook failed");
+      ApiError::Internal {
+        message: service.error_contact(Some(&Uuid::now_v7().to_string())),
+      }
+    })?;
+  }
+  Ok(Json(payload).into_response())
 }
 
 /// Drops the agent metadata fields the original strips before parsing, then
