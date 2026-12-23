@@ -2447,7 +2447,7 @@ mod native {
             .await
             .map_err(|_| DbError::Deadline)??;
           match outcome {
-            TakeOutcome::Job(job) => return Ok(Some(job)),
+            TakeOutcome::Job(job) => return Ok(Some(*job)),
             TakeOutcome::Empty => break,
             TakeOutcome::Dropped => continue,
           }
