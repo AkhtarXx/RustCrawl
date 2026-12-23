@@ -1130,6 +1130,19 @@ impl ValidationIssue {
     }
   }
 
+  /// A string-format check failure (zod v4's `invalid_format`, used by
+  /// `.url()` / `.regex()`). The `validationErrorHandler` only turns the
+  /// leading issue's message into `.error` when its code is `custom`; format
+  /// failures therefore render the generic `"Bad Request"` message.
+  pub fn invalid_format(path: Vec<serde_json::Value>, message: impl Into<String>) -> Self {
+    Self {
+      code: "invalid_format".to_string(),
+      path,
+      message: message.into(),
+      keys: None,
+    }
+  }
+
   pub fn invalid_type(
     path: Vec<serde_json::Value>,
     expected: &str,
@@ -2272,34 +2285,7 @@ pub fn validate_scrape_request_wire(value: &serde_json::Value) -> Vec<Validation
   match obj.get("url") {
     Some(serde_json::Value::String(url)) => {
       let path = vec![serde_json::Value::String("url".to_string())];
-      let has_protocol = url.contains("://")
-        || url.split_once(':').is_some_and(|(scheme, _)| {
-          !scheme.is_empty()
-            && scheme
-              .chars()
-              .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
-        });
-      let http_prefix = url
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
-      let https_prefix = url
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-      if has_protocol && !http_prefix && !https_prefix {
-        request_issues.push(ValidationIssue::custom(
-          path,
-          "URL uses unsupported protocol",
-        ));
-      } else {
-        let normalized = if has_protocol {
-          url.clone()
-        } else {
-          format!("http://{url}")
-        };
-        if url::Url::parse(&normalized).is_err() {
-          request_issues.push(ValidationIssue::custom(path, "Invalid URL"));
-        }
-      }
+      validate_url_text(url, path, &mut request_issues);
     }
     other => request_issues.push(ValidationIssue::invalid_type(
       vec![serde_json::Value::String("url".to_string())],
@@ -2377,33 +2363,31 @@ fn prefix_issues(
 }
 
 fn validate_url_text(url: &str, path: Vec<serde_json::Value>, issues: &mut Vec<ValidationIssue>) {
-  let has_protocol = url.contains("://")
-    || url.split_once(':').is_some_and(|(scheme, _)| {
-      !scheme.is_empty()
-        && scheme
-          .chars()
-          .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
-    });
-  let http_prefix = url
+  // Mirrors the `URL` zod schema in `controllers/v2/types.ts`:
+  // 1. `.overwrite` prepends `http://` unless `protocolIncluded` matches
+  //    `^[^.:]+://` (so `host:port/path` stays scheme-less and is normalized).
+  // 2. `.url()` rejects strings that are not absolute URLs (`invalid_format`,
+  //    "Invalid URL").
+  // 3. `.regex(/^https?:\/\//i, "URL uses unsupported protocol")` rejects
+  //    other schemes (`invalid_format`, "URL uses unsupported protocol").
+  // Neither format failure is a `custom` issue, so the global error handler
+  // renders the generic "Bad Request" message for them.
+  let normalized = crate::url::normalize_protocol(url);
+  if url::Url::parse(&normalized).is_err() {
+    issues.push(ValidationIssue::invalid_format(path, "Invalid URL"));
+    return;
+  }
+  let http_prefix = normalized
     .get(..7)
     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
-  let https_prefix = url
+  let https_prefix = normalized
     .get(..8)
     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-  if has_protocol && !http_prefix && !https_prefix {
-    issues.push(ValidationIssue::custom(
+  if !http_prefix && !https_prefix {
+    issues.push(ValidationIssue::invalid_format(
       path,
       "URL uses unsupported protocol",
     ));
-    return;
-  }
-  let normalized = if has_protocol {
-    url.to_string()
-  } else {
-    format!("http://{url}")
-  };
-  if url::Url::parse(&normalized).is_err() {
-    issues.push(ValidationIssue::custom(path, "Invalid URL"));
   }
 }
 
@@ -2648,7 +2632,10 @@ fn validate_webhook_wire(
   match value {
     serde_json::Value::String(url) => {
       if url::Url::parse(url).is_err() {
-        issues.push(ValidationIssue::custom(path, "Invalid URL"));
+        issues.push(ValidationIssue::invalid_format(
+          child_path(&path, "url"),
+          "Invalid URL",
+        ));
       }
     }
     serde_json::Value::Object(fields) => {
@@ -2661,7 +2648,7 @@ fn validate_webhook_wire(
       match fields.get("url") {
         Some(serde_json::Value::String(url)) => {
           if url::Url::parse(url).is_err() {
-            issues.push(ValidationIssue::custom(
+            issues.push(ValidationIssue::invalid_format(
               child_path(&path, "url"),
               "Invalid URL",
             ));
@@ -2982,6 +2969,16 @@ pub fn validate_batch_scrape_request_wire(value: &serde_json::Value) -> Vec<Vali
   let empty: Vec<serde_json::Value> = Vec::new();
   let mut issues = validate_options_fields(obj, BATCH_WIRE_KEYS);
   let mut request_issues = Vec::new();
+  // `parseBatchScrapeRequest` / `defaultRequestParsers.batchScrape` select
+  // `batchScrapeRequestSchemaNoURLValidation` whenever
+  // `{ ignoreInvalidURLs: z.literal(true).optional() }` accepts the body:
+  // an absent or `true` flag skips per-URL validation and lets the controller
+  // partition invalid URLs; only an explicit `false` validates every URL
+  // upfront through the URL schema.
+  let validate_urls = !matches!(
+    obj.get("ignoreInvalidURLs"),
+    None | Some(serde_json::Value::Bool(true))
+  );
   let urls_path = vec![serde_json::Value::String("urls".to_string())];
   match obj.get("urls") {
     Some(serde_json::Value::Array(items)) => {
@@ -2995,7 +2992,11 @@ pub fn validate_batch_scrape_request_wire(value: &serde_json::Value) -> Vec<Vali
       for (index, item) in items.iter().enumerate() {
         let item_path = index_path(&urls_path, index);
         match item.as_str() {
-          Some(url) => validate_url_text(url, item_path, &mut request_issues),
+          Some(url) => {
+            if validate_urls {
+              validate_url_text(url, item_path, &mut request_issues);
+            }
+          }
           None => request_issues.push(ValidationIssue::invalid_type(
             item_path,
             "string",
@@ -4374,6 +4375,7 @@ mod wire_validation_tests {
       "origin": 7,
       "webhook": { "url": "not-a-url", "events": ["bogus"], "extra": true },
       "appendToId": "not-a-uuid",
+      "ignoreInvalidURLs": false,
       "maxConcurrency": 0,
       "formats": [{ "type": "screenshot", "quality": 0 }],
       "timeout": 10,
@@ -4403,11 +4405,77 @@ mod wire_validation_tests {
       issues[2].keys.as_deref(),
       Some(&["mystery".to_string()][..])
     );
+    assert_eq!(issues[3].code, "invalid_format");
     assert_eq!(issues[3].message, "URL uses unsupported protocol");
     assert_eq!(issues[4].code, "invalid_type");
+    assert_eq!(issues[7].code, "invalid_format");
+    assert_eq!(issues[7].message, "Invalid URL");
     assert_eq!(issues[9].message, "Invalid UUID");
     assert_eq!(issues[10].code, "too_small");
     assert_eq!(issues, validate_batch_scrape_request_wire(&body));
+  }
+
+  #[test]
+  fn url_wire_validation_matches_zod_format_errors_and_scheme_normalization() {
+    // `protocolIncluded` only matches `scheme://`, so host:port/path is
+    // normalized to http:// rather than treated as a custom protocol.
+    assert!(validate_scrape_request_wire(&json!({"url": "127.0.0.1:8099/a"})).is_empty());
+    assert!(validate_crawl_request_wire(&json!({"url": "example.test:8080/a"})).is_empty());
+    assert!(
+      validate_batch_scrape_request_wire(
+        &json!({"urls": ["example.test:8080/a"], "ignoreInvalidURLs": false})
+      )
+      .is_empty()
+    );
+
+    let bad = validate_scrape_request_wire(&json!({"url": "not a url"}));
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].code, "invalid_format");
+    assert_eq!(bad[0].path, vec![json!("url")]);
+    assert_eq!(bad[0].message, "Invalid URL");
+
+    let ftp = validate_scrape_request_wire(&json!({"url": "ftp://example.com/x"}));
+    assert_eq!(ftp.len(), 1);
+    assert_eq!(ftp[0].code, "invalid_format");
+    assert_eq!(ftp[0].path, vec![json!("url")]);
+    assert_eq!(ftp[0].message, "URL uses unsupported protocol");
+
+    let webhook =
+      validate_crawl_request_wire(&json!({"url": "https://example.com", "webhook": "nope"}));
+    assert_eq!(webhook.len(), 1);
+    assert_eq!(webhook[0].code, "invalid_format");
+    assert_eq!(webhook[0].path, vec![json!("webhook"), json!("url")]);
+    assert_eq!(webhook[0].message, "Invalid URL");
+  }
+
+  #[test]
+  fn batch_url_validation_is_skipped_unless_ignore_invalid_urls_is_false() {
+    for body in [
+      json!({"urls": ["nope nope"]}),
+      json!({"urls": ["nope nope"], "ignoreInvalidURLs": true}),
+    ] {
+      assert!(
+        validate_batch_scrape_request_wire(&body).is_empty(),
+        "{body}"
+      );
+    }
+
+    // Non-string items still fail the no-URL-validation schema.
+    let issues = validate_batch_scrape_request_wire(
+      &json!({"urls": ["nope nope", 5], "ignoreInvalidURLs": true}),
+    );
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code, "invalid_type");
+    assert_eq!(issues[0].path, vec![json!("urls"), json!(1)]);
+
+    // An explicit false selects the URL-validating schema.
+    let issues = validate_batch_scrape_request_wire(
+      &json!({"urls": ["nope nope"], "ignoreInvalidURLs": false}),
+    );
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code, "invalid_format");
+    assert_eq!(issues[0].path, vec![json!("urls"), json!(0)]);
+    assert_eq!(issues[0].message, "Invalid URL");
   }
 
   #[test]

@@ -210,7 +210,7 @@ pub(crate) fn validate_search_wire(body: &mut Value) -> Result<(), ApiError> {
   if issues.is_empty() {
     Ok(())
   } else {
-    Err(ApiError::Validation { issues })
+    Err(ApiError::InvalidRequestBody { issues })
   }
 }
 

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +19,12 @@ use firecrawl_queue::queue::{
   FdbQueueCounts, FdbQueueOptions, FdbSweepSummary,
 };
 use firecrawl_queue::{CrawlStore, QueueService};
+use firecrawl_scrape::EngineScrapeResult;
 use firecrawl_search::SearchKind;
 use firecrawl_server::service::search_providers::web_response;
 use firecrawl_server::service::{
-  Extension, HookHandlers, HookPoint, RequestContributions, RequestKind, SearchProvider,
-  ServiceConfig, core_parts, create_service,
+  Engine, EngineRequest, Extension, HookHandlers, HookPoint, RequestContributions, RequestKind,
+  SearchProvider, ServiceConfig, core_parts, create_service,
 };
 use firecrawl_server::{AppState, build_router_with_service};
 use firecrawl_types::Config;
@@ -780,5 +782,144 @@ async fn search_routes_through_request_registry_rules_and_responding_hooks()
     entries.iter().any(|entry| entry["kind"] == "search"),
     "{entries:?}"
   );
+  Ok(())
+}
+
+#[tokio::test]
+async fn validation_replay_regressions_match_original_public_responses()
+-> Result<(), Box<dyn std::error::Error>> {
+  let redis = FakeRedis::start().await?;
+  let engine_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+  let seen_urls = Arc::clone(&engine_urls);
+  let engine_calls = Arc::new(AtomicUsize::new(0));
+  let calls = Arc::clone(&engine_calls);
+  let engine = Engine::new(
+    "recording-test",
+    1000,
+    || true,
+    move |request: EngineRequest| {
+      let seen = Arc::clone(&seen_urls);
+      let calls = Arc::clone(&calls);
+      async move {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut urls) = seen.lock() {
+          urls.push(request.url.clone());
+        }
+        Ok(EngineScrapeResult {
+          url: request.url,
+          html: "<html><body><main><h1>ok</h1><p>enough readable text for scrape</p></main></body></html>".to_string(),
+          status_code: 200,
+          ..EngineScrapeResult::default()
+        })
+      }
+    },
+  );
+  let service = create_service(
+    ServiceConfig::new().extension(Extension::new("ext").engine(engine)),
+    core_parts(),
+  )?;
+  let state = test_state(&redis).await?;
+  let app = build_router_with_service(state, &service);
+
+  // Scheme-less host:port/path is normalized to http:// and scraped.
+  let (status, body) = send(
+    app.clone(),
+    json_request("/v2/scrape", &json!({ "url": "example.test:8080/a" })),
+  )
+  .await?;
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert_eq!(body["success"], json!(true), "{body}");
+  assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
+  assert!(
+    engine_urls
+      .lock()
+      .map(|urls| urls.iter().any(|url| url == "http://example.test:8080/a"))
+      .unwrap_or(false),
+    "engine should receive the normalized URL"
+  );
+
+  // Invalid URL / unsupported protocol / bad webhook URL render the generic
+  // validationErrorHandler envelope.
+  for (uri, payload) in [
+    ("/v2/scrape", json!({ "url": "not a url" })),
+    ("/v2/scrape", json!({ "url": "ftp://example.com/x" })),
+    (
+      "/v2/crawl",
+      json!({ "url": "https://example.test/a", "webhook": "nope" }),
+    ),
+  ] {
+    let (status, body) = send(app.clone(), json_request(uri, &payload)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    assert_eq!(body["success"], json!(false), "{uri}: {body}");
+    assert_eq!(body["code"], json!("BAD_REQUEST"), "{uri}: {body}");
+    assert_eq!(body["error"], json!("Bad Request"), "{uri}: {body}");
+    assert_eq!(
+      body["details"][0]["code"],
+      json!("invalid_format"),
+      "{uri}: {body}"
+    );
+  }
+
+  // `/v2/search` parse errors use the route's no-code envelope.
+  for payload in [json!({ "query": "x", "limitt": 1 }), json!({})] {
+    let (status, body) = send(app.clone(), json_request("/v2/search", &payload)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["success"], json!(false), "{body}");
+    assert!(body.get("code").is_none(), "{body}");
+    assert_eq!(body["error"], json!("Invalid request body"), "{body}");
+    assert!(
+      body["details"]
+        .as_array()
+        .is_some_and(|issues| !issues.is_empty()),
+      "{body}"
+    );
+  }
+
+  // `ignoreInvalidURLs: true` partitions invalid URLs and completes the valid
+  // ones; an explicit `false` validates upfront and rejects the batch.
+  let (status, body) = send(
+    app.clone(),
+    json_request(
+      "/v2/batch/scrape",
+      &json!({
+        "urls": ["https://example.test/a", "nope nope"],
+        "ignoreInvalidURLs": true
+      }),
+    ),
+  )
+  .await?;
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert_eq!(body["success"], json!(true), "{body}");
+  assert!(body["id"].as_str().is_some(), "{body}");
+  assert_eq!(body["invalidURLs"], json!(["nope nope"]), "{body}");
+
+  let (status, body) = send(
+    app.clone(),
+    json_request(
+      "/v2/batch/scrape",
+      &json!({
+        "urls": ["https://example.test/a", "nope nope"],
+        "ignoreInvalidURLs": false
+      }),
+    ),
+  )
+  .await?;
+  assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+  assert_eq!(body["code"], json!("BAD_REQUEST"), "{body}");
+  assert_eq!(body["error"], json!("Bad Request"), "{body}");
+
+  let (status, body) = send(
+    app,
+    json_request(
+      "/v2/batch/scrape",
+      &json!({ "urls": ["nope nope"], "ignoreInvalidURLs": true }),
+    ),
+  )
+  .await?;
+  assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+  assert_eq!(body["success"], json!(false), "{body}");
+  assert!(body.get("code").is_none(), "{body}");
+  assert_eq!(body["error"], json!("No valid URLs provided"), "{body}");
+
   Ok(())
 }
