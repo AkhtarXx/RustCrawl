@@ -626,6 +626,14 @@ pub struct StoredJob {
 /// Job store module: registration, ownership/state reads, terminal recording
 /// and usage lookup.
 pub trait JobStoreModule: Send + Sync {
+  /// True for the built-in queue-backed store, whose `owner`/`read` results
+  /// live in the scrape queue: core controllers fall back to their queue
+  /// handle when this store returns `None` so the default self-hosted
+  /// behavior is preserved. Custom stores leave this `false` and answer
+  /// ownership/state themselves.
+  fn delegates_to_queue(&self) -> bool {
+    false
+  }
   fn stores_results_externally(&self) -> bool;
   fn register<'a>(&'a self, job: &'a JobRecord) -> ModuleFuture<'a, Result<(), String>>;
   fn owner<'a>(
@@ -663,6 +671,14 @@ pub trait IdempotencyModule: Send + Sync {
     key: &'a str,
     ctx: &'a RequestContext,
   ) -> ModuleFuture<'a, Result<bool, String>>;
+
+  /// True when this is the built-in module backed by the process
+  /// `REDIS_URL` configuration. Core controllers use the application
+  /// config's Redis connection when that variable is unset so hermetic
+  /// deployments and tests keep the default self-hosted behavior.
+  fn uses_env_redis(&self) -> bool {
+    false
+  }
 }
 
 /// Default 24 hour TTL for claimed idempotency keys.
@@ -675,6 +691,7 @@ pub const DEFAULT_IDEMPOTENCY_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub struct RedisIdempotency {
   ttl_seconds: u64,
   set_if_absent: SetIfAbsentFn,
+  env_backed: bool,
 }
 
 impl fmt::Debug for RedisIdempotency {
@@ -692,6 +709,9 @@ impl RedisIdempotency {
   }
 
   pub fn with_ttl(ttl_seconds: u64) -> Result<Self, String> {
+    if ttl_seconds == 0 {
+      return Err("Invalid idempotency ttlSeconds".to_string());
+    }
     let client = Arc::new(tokio::sync::Mutex::new(
       None::<redis::aio::ConnectionManager>,
     ));
@@ -730,7 +750,11 @@ impl RedisIdempotency {
         Ok(result.as_deref() == Some("OK"))
       })
     });
-    Self::with_backend(ttl_seconds, set_if_absent)
+    Ok(Self::from_valid_parts_with_backend(
+      ttl_seconds,
+      set_if_absent,
+      true,
+    ))
   }
 
   /// Uses a custom atomic set-if-absent backend.
@@ -738,14 +762,27 @@ impl RedisIdempotency {
     if ttl_seconds == 0 {
       return Err("Invalid idempotency ttlSeconds".to_string());
     }
-    Ok(Self::from_valid_parts(ttl_seconds, set_if_absent))
+    Ok(Self::from_valid_parts_with_backend(
+      ttl_seconds,
+      set_if_absent,
+      false,
+    ))
   }
 
   /// Builds the module from an already-validated TTL.
   pub(crate) fn from_valid_parts(ttl_seconds: u64, set_if_absent: SetIfAbsentFn) -> Self {
+    Self::from_valid_parts_with_backend(ttl_seconds, set_if_absent, false)
+  }
+
+  fn from_valid_parts_with_backend(
+    ttl_seconds: u64,
+    set_if_absent: SetIfAbsentFn,
+    env_backed: bool,
+  ) -> Self {
     Self {
       ttl_seconds,
       set_if_absent,
+      env_backed,
     }
   }
 
@@ -764,6 +801,10 @@ impl IdempotencyModule for RedisIdempotency {
     let backend = Arc::clone(&self.set_if_absent);
     let ttl = self.ttl_seconds;
     Box::pin(async move { backend(scoped, ttl).await })
+  }
+
+  fn uses_env_redis(&self) -> bool {
+    self.env_backed
   }
 }
 
@@ -1240,6 +1281,10 @@ impl UploadsModule for MemoryUploads {
 pub struct QueueJobStore;
 
 impl JobStoreModule for QueueJobStore {
+  fn delegates_to_queue(&self) -> bool {
+    true
+  }
+
   fn stores_results_externally(&self) -> bool {
     false
   }

@@ -49,8 +49,11 @@ use crate::responses::{
   MapResponse, OngoingCrawl, OngoingCrawlsResponse, QueueStatusResponse, ScrapeResponse,
   ScrapeStatusResponse,
 };
+use crate::service::Service;
 use crate::service::http::{finalize_response, open_request};
-use crate::service::modules::{BillingOperation, ChargeEvent};
+use crate::service::modules::{
+  BillingOperation, ChargeEvent, JobKind, JobOutcome, JobPriorityInput, JobRecord,
+};
 use crate::service::request::{
   BATCH_SCRAPE_REQUEST_KEYS, CRAWL_REQUEST_KEYS, MAP_REQUEST_KEYS, RequestKind, TranslatedRequest,
   translate_request,
@@ -98,6 +101,102 @@ fn active_team_id() -> String {
 
 fn context_value(ctx: &RequestContext) -> Value {
   serde_json::to_value(ctx).unwrap_or(Value::Null)
+}
+
+/// Resolves a job priority through the service's `limits` module, falling
+/// back to the base priority on an out-of-range override like the upstream
+/// resolver does on an error. BullMQ's highest accepted priority is 2^21.
+async fn resolve_job_priority(service: &Service, ctx: &RequestContext, base: i32) -> i32 {
+  const MAX_JOB_PRIORITY: i32 = 2_097_152;
+  let priority = service
+    .modules
+    .limits
+    .job_priority(&JobPriorityInput {
+      ctx: ctx.clone(),
+      base,
+    })
+    .await;
+  if (0..=MAX_JOB_PRIORITY).contains(&priority) {
+    priority
+  } else {
+    tracing::warn!(
+      priority,
+      base,
+      "limits module returned an invalid job priority"
+    );
+    base
+  }
+}
+
+/// Builds the `JobRecord` core controllers register in the job store.
+fn job_record(
+  id: &str,
+  kind: JobKind,
+  ctx: &RequestContext,
+  request_id: Option<String>,
+  client_origin: Option<String>,
+  estimated_jobs: Option<u32>,
+  skip_nuq: bool,
+  is_parse: bool,
+) -> JobRecord {
+  JobRecord {
+    id: id.to_string(),
+    kind,
+    ctx: ctx.clone(),
+    request_id,
+    expires_at_ms: Some(now_ms().saturating_add(CRAWL_TTL_MS)),
+    client_origin,
+    estimated_jobs,
+    job_access: None,
+    url: None,
+    credits_billed: None,
+    time_taken_seconds: None,
+    skip_nuq,
+    is_parse,
+  }
+}
+
+/// Logs a job-store registration failure without failing the request, like
+/// the upstream `.catch(...)` around `jobStore.register`.
+fn log_job_register_error(kind: JobKind, error: String) {
+  tracing::error!(?kind, %error, "Failed to register job in the job store");
+}
+
+async fn register_job(service: &Service, job: &JobRecord) {
+  if let Err(error) = service.modules.job_store.register(job).await {
+    log_job_register_error(job.kind, error);
+  }
+}
+
+fn job_store_error(error: String, operation: &str) -> ApiError {
+  tracing::error!(%error, operation, "job store operation failed");
+  ApiError::Internal {
+    message: error_contact(&Uuid::now_v7().to_string()),
+  }
+}
+
+async fn claim_idempotency(
+  service: &Service,
+  config: &Config,
+  key: &str,
+  ctx: &RequestContext,
+) -> Result<bool, ApiError> {
+  let module = &service.modules.idempotency;
+  let env_redis_configured = std::env::var("REDIS_URL")
+    .ok()
+    .map(|value| value.trim().to_string())
+    .is_some_and(|value| !value.is_empty());
+  if module.uses_env_redis() && !env_redis_configured {
+    // The default module reads REDIS_URL at call time; when it is unset,
+    // keep the application-config Redis path used by self-hosted servers.
+    return crate::middleware::claim_idempotency(config, key, &ctx.team_id).await;
+  }
+  module.claim(key, ctx).await.map_err(|error| {
+    tracing::error!(%error, "idempotency claim failed");
+    ApiError::Internal {
+      message: error_contact(&Uuid::now_v7().to_string()),
+    }
+  })
 }
 
 /// `new Date(ms).toISOString()`: millisecond precision, `Z` suffix.
@@ -812,6 +911,21 @@ pub async fn scrape_controller(
   internal.check_robots = ctx.check_robots_on_scrape;
   internal.robots_user_agent = ctx.robots_user_agent.clone();
 
+  let mut scrape_job = job_record(
+    &job_id,
+    JobKind::Scrape,
+    &ctx,
+    ctx.request_id.clone(),
+    Some(request.origin.clone()),
+    Some(1),
+    true,
+    false,
+  );
+  scrape_job.url = Some(request.url.clone());
+  scrape_job.request_id = None;
+  scrape_job.expires_at_ms = None;
+  register_job(&service, &scrape_job).await;
+
   let scrape = crate::service::bridge::scoped_scrape(
     &service,
     &state.config,
@@ -826,6 +940,16 @@ pub async fn scrape_controller(
   let document = match scope(ctx.clone(), scrape).await {
     Ok(document) => document,
     Err(failure) => {
+      let _ = service
+        .modules
+        .job_store
+        .record(
+          &scrape_job,
+          &JobOutcome::Failed {
+            error: failure.message().to_string(),
+          },
+        )
+        .await;
       if let Some(response) =
         crate::service::bridge::unexpected_scrape_response(&service, &failure, Some(job_id.clone()))
       {
@@ -847,6 +971,20 @@ pub async fn scrape_controller(
   // Self-host never queues a direct scrape behind a concurrency limit.
   document.metadata.concurrency_limited = Some(false);
   state.store.record_most_recent_success(&team_id).await;
+  let document_for_store = serde_json::to_value(&document).unwrap_or(Value::Null);
+  if let Err(error) = service
+    .modules
+    .job_store
+    .record(
+      &scrape_job,
+      &JobOutcome::Completed {
+        document: document_for_store.clone(),
+      },
+    )
+    .await
+  {
+    tracing::warn!(%error, job_id = %job_id, "Failed to record scrape job outcome");
+  }
   let _ = service
     .modules
     .billing
@@ -863,7 +1001,7 @@ pub async fn scrape_controller(
 
   // `scrape_id` is only included for website-originated scrapes.
   let scrape_id = request.origin.contains("website").then(|| job_id.clone());
-  let document_json = serde_json::to_value(&document).unwrap_or(Value::Null);
+  let document_json = document_for_store;
   let response = ScrapeResponse {
     success: True,
     warning: None,
@@ -951,6 +1089,34 @@ pub(crate) fn extract_document(raw: Option<&Value>) -> Option<Document> {
   serde_json::from_value(candidate.clone()).ok()
 }
 
+/// Reads one finished scrape document for crawl status: the queue's inline
+/// return value first, then a replaced/external job store's terminal record
+/// (upstream `readStoredJobs` fallback for jobs without inline results).
+async fn read_done_document(state: &AppState, job_id: &str) -> Result<Option<Document>, ApiError> {
+  if let Some(job) = read_job_json(state, job_id).await?
+    && let Some(document) = extract_document(job.get("returnvalue"))
+  {
+    return Ok(Some(document));
+  }
+  let Some(service) = state.service() else {
+    return Ok(None);
+  };
+  if service.modules.job_store.delegates_to_queue() {
+    return Ok(None);
+  }
+  let stored = service
+    .modules
+    .job_store
+    .read(job_id, JobKind::Scrape)
+    .await
+    .map_err(|error| job_store_error(error, "jobStore.read"))?;
+  Ok(
+    stored
+      .and_then(|stored| stored.document)
+      .and_then(|value| serde_json::from_value::<Document>(value).ok()),
+  )
+}
+
 pub async fn scrape_status_controller(
   State(state): State<Arc<AppState>>,
   Path(raw_id): Path<String>,
@@ -963,6 +1129,68 @@ pub async fn scrape_status_controller(
       message: "Your team has zero data retention enabled. This is not supported on scrape status. Please contact support@firecrawl.com to unblock this feature.".to_string(),
     });
   }
+
+  // A replaced job store owns ownership, expiry and terminal document reads
+  // (`scrape-status.ts`). The built-in queue-backed store keeps the queue
+  // path below, which also enforces the stored job's ZDR policy.
+  if let Some(service) = state
+    .service()
+    .filter(|service| !service.modules.job_store.delegates_to_queue())
+  {
+    let team_id = active_team_id();
+    let owner = service
+      .modules
+      .job_store
+      .owner(&job_id, JobKind::Scrape)
+      .await
+      .map_err(|error| job_store_error(error, "jobStore.owner"))?;
+    let Some(owner) = owner else {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job not found.".to_string(),
+      });
+    };
+    if owner
+      .expires_at_ms
+      .is_some_and(|expires| expires <= now_ms())
+    {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job not found.".to_string(),
+      });
+    }
+    let owned = match &owner.matches_team {
+      Some(matches_team) => matches_team(&team_id),
+      None => owner.team_id == team_id,
+    };
+    if !owned {
+      return Err(ApiError::Plain {
+        status: StatusCode::FORBIDDEN,
+        message: "You are not allowed to access this resource.".to_string(),
+      });
+    }
+    let stored = service
+      .modules
+      .job_store
+      .read(&job_id, JobKind::Scrape)
+      .await
+      .map_err(|error| job_store_error(error, "jobStore.read"))?;
+    let Some(document) = stored.and_then(|stored| stored.document) else {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job not found.".to_string(),
+      });
+    };
+    let document: Document =
+      serde_json::from_value(document).map_err(|error| ApiError::Internal {
+        message: format!("Job store returned an invalid document: {error}"),
+      })?;
+    return Ok(Json(ScrapeStatusResponse {
+      success: True,
+      data: document,
+    }));
+  }
+
   let Some(job) = job_json(&state, &job_id).await else {
     return Err(ApiError::Plain {
       status: StatusCode::NOT_FOUND,
@@ -1151,7 +1379,7 @@ pub async fn crawl_controller(
   if let Some(key) = headers
     .get("x-idempotency-key")
     .and_then(|value| value.to_str().ok())
-    && !crate::middleware::claim_idempotency(&state.config, key, &team_id).await?
+    && !claim_idempotency(&service, &state.config, key, &ctx).await?
   {
     return Err(ApiError::Plain {
       status: StatusCode::CONFLICT,
@@ -1259,10 +1487,11 @@ pub async fn crawl_controller(
     );
   }
 
+  let final_limit = final_options.limit.unwrap_or(request.limit);
   let crawler_options = to_v0_crawler_options(V0CrawlerOptions {
     include_paths: final_options.include_paths.as_deref().unwrap_or(&[]),
     exclude_paths: final_options.exclude_paths.as_deref().unwrap_or(&[]),
-    limit: final_options.limit.unwrap_or(request.limit),
+    limit: final_limit,
     crawl_entire_domain: final_options.crawl_entire_domain,
     allow_external_links: final_options.allow_external_links.unwrap_or(false),
     allow_subdomains: final_options.allow_subdomains.unwrap_or(false),
@@ -1275,6 +1504,32 @@ pub async fn crawl_controller(
     max_discovery_depth: final_options.max_discovery_depth,
     delay: final_options.delay,
   });
+
+  // Concurrency and priority come from the service's limits module. The
+  // request's maxConcurrency is clamped by the module's effective limit,
+  // while an absent request value stays absent (upstream crawl.ts).
+  let effective_concurrency = service.modules.limits.concurrency(&ctx).await;
+  let max_concurrency = request
+    .max_concurrency
+    .map(|requested| match effective_concurrency {
+      Some(limit) => requested.min(limit),
+      None => requested,
+    });
+  let estimated_jobs = (final_limit > 0.0)
+    .then(|| u32::try_from(final_limit as u64).ok())
+    .flatten();
+  let crawl_job = job_record(
+    &id,
+    JobKind::Crawl,
+    &ctx,
+    ctx.request_id.clone(),
+    Some(request.origin.clone()),
+    estimated_jobs,
+    false,
+    false,
+  );
+  register_job(&service, &crawl_job).await;
+  let kickoff_priority = resolve_job_priority(&service, &ctx, 10).await;
 
   // Fetched even with ignoreRobotsTxt: it also declares the sitemaps. A
   // failed fetch yields no rules.
@@ -1307,7 +1562,7 @@ pub async fn crawl_controller(
       "v1": true,
       "webhook": &request.webhook,
       "origin": &request.origin,
-      "maxConcurrency": request.max_concurrency,
+      "maxConcurrency": max_concurrency,
       "zeroDataRetention": zero_data_retention,
       "requestId": &request_id,
       "ctx": &ctx_value,
@@ -1335,7 +1590,7 @@ pub async fn crawl_controller(
       "team_id": &team_id,
       "crawl_id": &id,
       "origin": &request.origin,
-      "priority": 10,
+      "priority": kickoff_priority,
       "zeroDataRetention": zero_data_retention,
       "requestId": &request_id,
       "ctx": &ctx_value,
@@ -1344,7 +1599,7 @@ pub async fn crawl_controller(
   )?;
   state
     .queue
-    .add_crawl_job(data, Some(10))
+    .add_crawl_job(data, Some(kickoff_priority))
     .await
     .map_err(queue_error)?;
   // The worker's sweep marks the crawl completed once every page is done.
@@ -1768,6 +2023,22 @@ pub(crate) async fn assemble_crawl_status(
     "scraping"
   };
 
+  // Metered usage comes from the job store; `None` is unmetered (`-1` in
+  // the response, matching the self-hosted default).
+  let usage_request_id = stored.request_id.clone().unwrap_or_else(|| id.to_string());
+  let credits_billed = match state.service() {
+    Some(service) => service
+      .modules
+      .job_store
+      .usage(&usage_request_id)
+      .await
+      .map_err(|error| job_store_error(error, "jobStore.usage"))?,
+    None => None,
+  };
+  let credits_used = credits_billed
+    .map(|credits| i64::try_from(credits).unwrap_or(i64::MAX))
+    .unwrap_or(-1);
+
   // `StoredCrawl.created_at` is `Date.now()` at crawl start; a record
   // without it counts as the epoch.
   let created_ms = stored.created_at.unwrap_or(0);
@@ -1786,7 +2057,7 @@ pub(crate) async fn assemble_crawl_status(
       error,
       completed: 0,
       total: 0,
-      credits_used: -1,
+      credits_used,
       expires_at: expires_at.clone(),
       created_at: created_at.clone(),
       completed_at: created_at,
@@ -1814,10 +2085,7 @@ pub(crate) async fn assemble_crawl_status(
   let mut iterated: u64 = 0;
   let mut bytes: usize = 0;
   for job_id in &done_ids {
-    let document = match read_job_json(state, job_id).await? {
-      Some(job) => extract_document(job.get("returnvalue")),
-      None => None,
-    };
+    let document = read_done_document(state, job_id).await?;
     iterated = iterated.saturating_add(1);
     let Some(document) = document else {
       tracing::warn!(%job_id, "Job was considered done, but returnvalue is undefined!");
@@ -1920,7 +2188,7 @@ pub(crate) async fn assemble_crawl_status(
     status,
     completed,
     total,
-    credits_used: -1,
+    credits_used,
     expires_at,
     created_at: if created_ms != 0 {
       iso_ms(created_ms)
@@ -1992,27 +2260,76 @@ pub async fn crawl_cancel_controller(
 
 pub async fn crawl_errors_controller(
   State(state): State<Arc<AppState>>,
+  uri: axum::http::Uri,
   Path(raw_id): Path<String>,
 ) -> Result<Json<CrawlErrorsResponse>, ApiError> {
   let id = valid_job_id(&raw_id)?.to_string();
 
   let stored = state.store.get_crawl(&id).await.map_err(queue_error)?;
-  let Some(stored) = stored else {
-    return Err(ApiError::Plain {
-      status: StatusCode::NOT_FOUND,
-      message: "Job not found".to_string(),
-    });
+  let zero_data_retention = if let Some(stored) = stored {
+    let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
+    let stored_ctx = crawl_context(&stored_value);
+    let zero_data_retention =
+      stored_zero_data_retention(&stored_value).unwrap_or(stored_ctx.zero_data_retention);
+    if stored_ctx.team_id != active_team_id() {
+      return Err(ApiError::Plain {
+        status: StatusCode::FORBIDDEN,
+        message: "Forbidden".to_string(),
+      });
+    }
+    zero_data_retention
+  } else {
+    // No crawl record in Redis: ownership and expiry are delegated to the
+    // job store (`crawl-errors.ts`). The built-in queue-backed store has no
+    // crawl owner here, preserving the previous "Job not found" answer.
+    let kind = if uri.path().contains("/batch/scrape/") {
+      JobKind::BatchScrape
+    } else {
+      JobKind::Crawl
+    };
+    let custom_store = state
+      .service()
+      .filter(|service| !service.modules.job_store.delegates_to_queue());
+    let Some(service) = custom_store else {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job not found".to_string(),
+      });
+    };
+    let team_id = active_team_id();
+    let owner = service
+      .modules
+      .job_store
+      .owner(&id, kind)
+      .await
+      .map_err(|error| job_store_error(error, "jobStore.owner"))?;
+    let Some(owner) = owner else {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job not found".to_string(),
+      });
+    };
+    let owned = match &owner.matches_team {
+      Some(matches_team) => matches_team(&team_id),
+      None => owner.team_id == team_id,
+    };
+    if !owned {
+      return Err(ApiError::Plain {
+        status: StatusCode::FORBIDDEN,
+        message: "Forbidden".to_string(),
+      });
+    }
+    if owner
+      .expires_at_ms
+      .is_some_and(|expires| expires <= now_ms())
+    {
+      return Err(ApiError::Plain {
+        status: StatusCode::NOT_FOUND,
+        message: "Job expired".to_string(),
+      });
+    }
+    false
   };
-  let stored_value = serde_json::to_value(&stored).unwrap_or(Value::Null);
-  let stored_ctx = crawl_context(&stored_value);
-  let zero_data_retention =
-    stored_zero_data_retention(&stored_value).unwrap_or(stored_ctx.zero_data_retention);
-  if stored_ctx.team_id != active_team_id() {
-    return Err(ApiError::Plain {
-      status: StatusCode::FORBIDDEN,
-      message: "Forbidden".to_string(),
-    });
-  }
 
   let robots_blocked = state
     .store
@@ -2234,6 +2551,20 @@ pub async fn batch_scrape_controller(
       .clone()
       .unwrap_or_else(|| Uuid::now_v7().to_string());
 
+    if request.append_to_id.is_none() {
+      let batch_job = job_record(
+        &id,
+        JobKind::BatchScrape,
+        &ctx,
+        ctx.request_id.clone(),
+        Some(request.origin.clone()),
+        u32::try_from(urls.len()).ok(),
+        false,
+        false,
+      );
+      register_job(&service, &batch_job).await;
+    }
+
     // A batch scrape has no kickoff job, so register the FoundationDB group
     // record before persisting crawl state or publishing any page jobs, matching
     // upstream `batch-scrape.ts`'s `crawlGroup.addGroup` call. Redis is a no-op.
@@ -2244,7 +2575,7 @@ pub async fn batch_scrape_controller(
       .map_err(queue_error)?;
 
     let priority = if urls.len() > BATCH_LARGE_JOB_THRESHOLD {
-      BATCH_LARGE_JOB_PRIORITY
+      resolve_job_priority(&service, &ctx, BATCH_LARGE_JOB_PRIORITY).await
     } else {
       BATCH_JOB_PRIORITY
     };
@@ -2348,17 +2679,16 @@ pub async fn batch_scrape_controller(
       .map_err(queue_error)?;
 
     if request.webhook.is_some() {
-      firecrawl_worker::spawn_webhook_event(
-        &state.config,
-        request.webhook.as_ref(),
-        &team_id,
-        &id,
-        firecrawl_worker::WebhookPayload {
-          event: firecrawl_worker::WebhookEvent::BatchScrapeStarted,
-          success: true,
-          data: json!([]),
-          error: None,
-        },
+      crate::service::spawn_webhook_event(
+        Arc::clone(&service),
+        state.config.clone(),
+        request.webhook.clone(),
+        team_id.clone(),
+        id.clone(),
+        firecrawl_worker::WebhookEvent::BatchScrapeStarted,
+        true,
+        json!([]),
+        None,
       );
     }
 
@@ -2935,11 +3265,19 @@ pub async fn concurrency_check_controller(
     .get_job_counts()
     .await
     .map_err(|error| queue_error(error.into()))?;
+  let max_concurrency = match state.service() {
+    Some(service) => service
+      .modules
+      .limits
+      .concurrency(&ctx)
+      .await
+      .map(i64::from),
+    None => None,
+  };
   Ok(Json(ConcurrencyCheckResponse {
     success: True,
     concurrency: count_i64(counts.active),
-    // Self-host runs the default `noLimits()` module: no cap.
-    max_concurrency: None,
+    max_concurrency,
   }))
 }
 
@@ -2971,14 +3309,22 @@ pub async fn team_queue_status_controller(
       tracing::warn!(%error, "Failed to read most recent success");
       None
     });
+  let max_concurrency = match state.service() {
+    Some(service) => service
+      .modules
+      .limits
+      .concurrency(&ctx)
+      .await
+      .map(i64::from),
+    None => None,
+  };
 
   Ok(Json(QueueStatusResponse {
     success: True,
     jobs_in_queue: count_i64(counts.active.saturating_add(counts.waiting)),
     active_jobs_in_queue: count_i64(counts.active),
     waiting_jobs_in_queue: count_i64(counts.waiting),
-    // Self-host runs the default `noLimits()` module: no cap.
-    max_concurrency: None,
+    max_concurrency,
     most_recent_success,
   }))
 }

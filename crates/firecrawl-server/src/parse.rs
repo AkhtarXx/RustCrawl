@@ -57,10 +57,14 @@ use crate::responses::{
   ParseUploadUrlData, ParseUploadUrlResponse, ScrapeResponse,
 };
 use crate::service::http::{finalize_response, open_request};
-use crate::service::modules::{BillingOperation, ChargeEvent};
+use crate::service::modules::{
+  BillingOperation, ChargeEvent, DirectUploadInput, DirectUploadResult, PrepareUploadInput,
+  PrepareUploadResult, StoredUploadRef as ModuleStoredUploadRef, UploadDriver,
+  UploadTarget as ModuleUploadTarget, UploadsModule,
+};
 use crate::service::request::{RequestKind, TranslatedRequest, translate_request};
 use crate::service::service::Service;
-use crate::state::{AppState, TEAM_ID};
+use crate::state::AppState;
 
 /// `PARSE_UPLOAD_MAX_BYTES` from `controllers/v2/parse-upload.ts`.
 pub const PARSE_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
@@ -462,36 +466,10 @@ pub fn parse_api(api: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// The local storage driver — memoryUploads() from service/defaults.ts.
+// Staged upload driver selection: the service's `uploads` module, with the
+// legacy `PARSE_UPLOAD_STORAGE_DRIVER` registry as the default-service
+// selection mechanism.
 // ---------------------------------------------------------------------------
-
-/// One staged upload, from `LocalUploadRecord` in `service/defaults.ts`.
-/// The filename and content type ride along like the original's record (the
-/// driver's `read` hands back only the bytes — the uploadRef payload is the
-/// source of record for names), so they are kept for fidelity.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct LocalUploadRecord {
-  buffer: Option<Vec<u8>>,
-  filename: String,
-  content_type: Option<String>,
-  team_id: String,
-  expires_at: i64,
-  max_bytes: u64,
-}
-
-/// The in-memory store of the `local` driver — single-instance by design
-/// (`memoryUploads` in `service/defaults.ts`).
-static LOCAL_UPLOADS: OnceLock<Mutex<HashMap<String, LocalUploadRecord>>> = OnceLock::new();
-
-fn local_uploads() -> &'static Mutex<HashMap<String, LocalUploadRecord>> {
-  LOCAL_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// `cleanupExpired`: drop records past their expiry.
-fn cleanup_expired(map: &mut HashMap<String, LocalUploadRecord>, now: i64) {
-  map.retain(|_, record| now <= record.expires_at);
-}
 
 fn driver_name(config: &Config) -> &str {
   config
@@ -687,120 +665,253 @@ async fn storage_result<T>(future: UploadFuture<'_, T>) -> Result<T, String> {
   storage_result_with_deadline(future, STORAGE_DEADLINE).await
 }
 
-async fn delete_staged_object(config: &Config, stored: &StoredUploadRef) {
-  if local_driver_enabled(config) {
-    delete_local_upload(&stored.upload_id);
-  } else if let Some(driver) = external_driver(config)
-    && let Err(error) = storage_result(driver.delete(stored)).await
-  {
-    tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to delete staged upload");
-  }
+/// Metadata for direct uploads routed through a legacy `ParseUploadDriver`.
+/// `DirectUploadInput` only carries the upload id/team/body (the upstream
+/// module contract), while the legacy driver's `receive` needs the object
+/// path and byte bound from the signed `uploadRef`.
+static LEGACY_UPLOAD_REFS: OnceLock<Mutex<HashMap<String, StoredUploadRef>>> = OnceLock::new();
+
+fn legacy_upload_refs() -> &'static Mutex<HashMap<String, StoredUploadRef>> {
+  LEGACY_UPLOAD_REFS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The refusal shape of the driver's `receiveUpload` / `prepareUpload`.
-struct StorageRefusal {
-  status: StatusCode,
-  code: &'static str,
-  message: &'static str,
+fn remember_legacy_upload_ref(stored: &StoredUploadRef) {
+  legacy_upload_refs()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .insert(stored.upload_id.clone(), stored.clone());
 }
 
-impl From<StorageRefusal> for ApiError {
-  fn from(refusal: StorageRefusal) -> Self {
-    ApiError::Coded {
-      status: refusal.status,
-      code: refusal.code,
-      message: refusal.message.to_string(),
+fn legacy_upload_ref(upload_id: &str) -> Option<StoredUploadRef> {
+  legacy_upload_refs()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .get(upload_id)
+    .cloned()
+}
+
+fn forget_legacy_upload_ref(upload_id: &str) {
+  legacy_upload_refs()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .remove(upload_id);
+}
+
+/// Adapter from the legacy/registered `ParseUploadDriver` interface to the
+/// service `UploadDriver` trait, so `install_parse_upload_driver` and the
+/// built-in S3 driver plug into `service.modules.uploads`-driven handlers.
+struct ParseUploadDriverAdapter {
+  name: String,
+  driver: Arc<dyn ParseUploadDriver>,
+}
+
+impl ParseUploadDriverAdapter {
+  fn new(name: impl Into<String>, driver: Arc<dyn ParseUploadDriver>) -> Self {
+    Self {
+      name: name.into(),
+      driver,
     }
   }
 }
 
-/// `parseLocalUploadStorageGuard`'s driver + the driver's `receiveUpload`:
-/// stage the PUT body under the prepared record.
-fn receive_local_upload(upload_id: &str, team_id: &str, body: &[u8]) -> Result<(), StorageRefusal> {
-  let now = now_ms();
-  let Ok(mut map) = local_uploads().lock() else {
-    return Err(StorageRefusal {
-      status: StatusCode::INTERNAL_SERVER_ERROR,
-      code: "UNKNOWN_ERROR",
-      message: "Upload storage is unavailable.",
-    });
-  };
-  cleanup_expired(&mut map, now);
-  let record = map
-    .get_mut(upload_id)
-    .filter(|record| record.team_id == team_id);
-  let Some(record) = record else {
-    return Err(StorageRefusal {
-      status: StatusCode::NOT_FOUND,
-      code: "NOT_FOUND",
-      message: "Upload URL not found or expired.",
-    });
-  };
-  if body.len() as u64 > record.max_bytes {
-    return Err(StorageRefusal {
-      status: StatusCode::BAD_REQUEST,
-      code: "BAD_REQUEST",
-      message: "Uploaded file exceeds maximum size of 50MB.",
-    });
+fn module_stored_ref(stored: &StoredUploadRef) -> ModuleStoredUploadRef {
+  ModuleStoredUploadRef {
+    upload_id: stored.upload_id.clone(),
+    team_id: stored.team_id.clone(),
+    object_path: stored.object_path.clone(),
+    max_bytes: stored.max_bytes,
   }
-  record.buffer = Some(body.to_vec());
-  Ok(())
 }
 
-/// The driver's `read`: the staged bytes, or the original's thrown messages.
-fn read_local_upload(stored: &StoredUploadRef) -> Result<Vec<u8>, String> {
-  let now = now_ms();
-  let Ok(mut map) = local_uploads().lock() else {
-    return Err("Upload storage is unavailable.".to_string());
-  };
-  cleanup_expired(&mut map, now);
-  const NOT_AVAILABLE: &str = "Uploaded file is not available. Upload the file before parsing.";
-  let record = map
-    .get(&stored.upload_id)
-    .filter(|record| record.team_id == stored.team_id)
-    .ok_or(NOT_AVAILABLE.to_string())?;
-  let buffer = record.buffer.clone().ok_or(NOT_AVAILABLE.to_string())?;
-  if buffer.len() as u64 > stored.max_bytes {
-    return Err("Uploaded file exceeds maximum size of 50MB.".to_string());
+impl UploadDriver for ParseUploadDriverAdapter {
+  fn name(&self) -> &str {
+    &self.name
   }
-  Ok(buffer)
+
+  fn prepare_upload<'a>(
+    &'a self,
+    input: PrepareUploadInput,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PrepareUploadResult> + Send + 'a>> {
+    Box::pin(async move {
+      let stored = StoredUploadRef {
+        upload_id: input.upload_id.clone(),
+        team_id: input.team_id.clone(),
+        object_path: input.object_path.clone(),
+        max_bytes: input.max_bytes,
+      };
+      match storage_result(self.driver.prepare(
+        &stored,
+        input.content_type.as_deref(),
+        input.expires_at,
+      ))
+      .await
+      {
+        Ok(target) => {
+          remember_legacy_upload_ref(&stored);
+          PrepareUploadResult::Ok {
+            target: ModuleUploadTarget {
+              upload_url: target.url,
+              method: target.method,
+              headers: target.headers,
+              fields: target.fields,
+            },
+            commit: None,
+          }
+        }
+        Err(error) => {
+          tracing::warn!(%error, upload_id = %input.upload_id, "Failed to prepare staged upload");
+          forget_legacy_upload_ref(&input.upload_id);
+          PrepareUploadResult::Failed {
+            status: 503,
+            code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE".to_string(),
+            error: "Unable to prepare staged upload.".to_string(),
+          }
+        }
+      }
+    })
+  }
+
+  fn supports_direct_upload(&self) -> bool {
+    self.driver.supports_direct_upload()
+  }
+
+  fn receive_upload<'a>(
+    &'a self,
+    input: DirectUploadInput,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DirectUploadResult> + Send + 'a>> {
+    Box::pin(async move {
+      if !self.driver.supports_direct_upload() {
+        return DirectUploadResult::Failed {
+          status: 404,
+          code: "NOT_FOUND".to_string(),
+          error: "Local parse upload storage is disabled.".to_string(),
+        };
+      }
+      let stored = legacy_upload_ref(&input.upload_id).unwrap_or_else(|| StoredUploadRef {
+        upload_id: input.upload_id.clone(),
+        team_id: input.team_id.clone(),
+        object_path: String::new(),
+        max_bytes: u64::MAX,
+      });
+      let Some(future) = self.driver.receive(&stored, &input.body) else {
+        return DirectUploadResult::Failed {
+          status: 404,
+          code: "NOT_FOUND".to_string(),
+          error: "Local parse upload storage is disabled.".to_string(),
+        };
+      };
+      match storage_result(future).await {
+        Ok(()) => DirectUploadResult::Ok,
+        Err(error) => {
+          tracing::warn!(%error, upload_id = %input.upload_id, "Failed to store direct parse upload");
+          DirectUploadResult::Failed {
+            status: 503,
+            code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE".to_string(),
+            error: "Unable to store uploaded file.".to_string(),
+          }
+        }
+      }
+    })
+  }
+
+  fn read<'a>(
+    &'a self,
+    reference: ModuleStoredUploadRef,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+    Box::pin(async move {
+      let stored = StoredUploadRef {
+        upload_id: reference.upload_id,
+        team_id: reference.team_id,
+        object_path: reference.object_path,
+        max_bytes: reference.max_bytes,
+      };
+      storage_result(self.driver.read(&stored)).await
+    })
+  }
+
+  fn delete<'a>(
+    &'a self,
+    reference: ModuleStoredUploadRef,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+      let upload_id = reference.upload_id.clone();
+      let stored = StoredUploadRef {
+        upload_id: reference.upload_id,
+        team_id: reference.team_id,
+        object_path: reference.object_path,
+        max_bytes: reference.max_bytes,
+      };
+      let result = storage_result(self.driver.delete(&stored)).await;
+      forget_legacy_upload_ref(&upload_id);
+      result
+    })
+  }
 }
 
-/// The driver's `delete`: drop the record; missing objects are ignored.
-fn delete_local_upload(upload_id: &str) {
-  let Ok(mut map) = local_uploads().lock() else {
+/// The upload driver selected for a parse upload request.
+struct UploadSelection {
+  name: String,
+  driver: Option<Arc<dyn UploadDriver>>,
+  /// True when `driver` adapts a legacy `ParseUploadDriver`.
+  legacy: bool,
+}
+
+/// Resolves the staged-upload driver. A replaced `uploads` module wins; the
+/// default `local` module defers to the legacy `PARSE_UPLOAD_STORAGE_DRIVER`
+/// selection (registered drivers and the built-in S3 driver) so existing
+/// deployments and tests keep their configured storage backend.
+fn upload_selection(state: &AppState) -> UploadSelection {
+  let module_driver = match state.service() {
+    Some(service) => service.modules.uploads.driver(),
+    None => crate::service::memory_uploads().driver(),
+  };
+  let configured = driver_name(&state.config);
+  if module_driver.name() == "local" && configured != "local" {
+    if let Some(parse_driver) = external_driver(&state.config) {
+      return UploadSelection {
+        name: configured.to_string(),
+        driver: Some(Arc::new(ParseUploadDriverAdapter::new(
+          configured,
+          parse_driver,
+        ))),
+        legacy: true,
+      };
+    }
+    return UploadSelection {
+      name: configured.to_string(),
+      driver: None,
+      legacy: true,
+    };
+  }
+  UploadSelection {
+    name: module_driver.name().to_string(),
+    driver: Some(module_driver),
+    legacy: false,
+  }
+}
+
+async fn with_storage_deadline<T>(
+  future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+  tokio::time::timeout(STORAGE_DEADLINE, future)
+    .await
+    .map_err(|_| "Upload storage timed out.".to_string())
+}
+
+async fn delete_staged_object(driver: Option<Arc<dyn UploadDriver>>, stored: &StoredUploadRef) {
+  let Some(driver) = driver else {
     return;
   };
-  cleanup_expired(&mut map, now_ms());
-  map.remove(upload_id);
-}
-
-/// `prepareUpload`'s commit step: register the record the client will PUT
-/// bytes into. Runs after the quota reservation, like the original's
-/// `prepared.commit()` ordering.
-fn commit_local_upload(
-  upload_id: &str,
-  filename: &str,
-  content_type: Option<&str>,
-  team_id: &str,
-  expires_at: i64,
-  max_bytes: u64,
-) {
-  let Ok(mut map) = local_uploads().lock() else {
-    return;
-  };
-  cleanup_expired(&mut map, now_ms());
-  map.insert(
-    upload_id.to_string(),
-    LocalUploadRecord {
-      buffer: None,
-      filename: filename.to_string(),
-      content_type: content_type.map(str::to_string),
-      team_id: team_id.to_string(),
-      expires_at,
-      max_bytes,
-    },
-  );
+  let reference = module_stored_ref(stored);
+  match with_storage_deadline(driver.delete(reference)).await {
+    Ok(Ok(())) => {}
+    Ok(Err(error)) => {
+      tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to delete staged upload");
+    }
+    Err(error) => {
+      tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to delete staged upload");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1971,6 +2082,8 @@ fn missing_file_upload() -> ApiError {
 /// (the auto-trait leakage limitation).
 async fn resolve_upload_ref_body(
   config: Config,
+  selection: UploadSelection,
+  team_id: String,
   upload_ref: String,
   options: Value,
 ) -> Result<(UploadedFile, Value, StoredUploadRef), ApiError> {
@@ -1982,7 +2095,7 @@ async fn resolve_upload_ref_body(
 
   let payload = verify_upload_ref(&upload_ref).map_err(bad_request)?;
 
-  if payload.team_id != TEAM_ID {
+  if payload.team_id != team_id {
     return Err(ApiError::Coded {
       status: StatusCode::FORBIDDEN,
       code: "FORBIDDEN",
@@ -1990,8 +2103,8 @@ async fn resolve_upload_ref_body(
     });
   }
 
-  // resolveUploadRef: the configured driver must match the ref's.
-  if payload.driver != driver_name(&config) {
+  // resolveUploadRef: the selected driver must match the ref's.
+  if payload.driver != selection.name {
     return Err(bad_request(
       "uploadRef does not match configured upload storage.".to_string(),
     ));
@@ -2003,18 +2116,17 @@ async fn resolve_upload_ref_body(
     object_path: payload.object_path.clone(),
     max_bytes: payload.max_bytes,
   };
-
-  let buffer = if local_driver_enabled(&config) {
-    read_local_upload(&stored).map_err(bad_request)?
-  } else {
-    let driver = external_driver(&config)
-      .ok_or_else(|| bad_request("Upload storage is unavailable.".to_string()))?;
-    storage_result(driver.read(&stored))
-      .await
-      .map_err(bad_request)?
+  let driver = selection
+    .driver
+    .ok_or_else(|| bad_request("Upload storage is unavailable.".to_string()))?;
+  let reference = module_stored_ref(&stored);
+  let buffer = match with_storage_deadline(driver.read(reference)).await {
+    Ok(Ok(buffer)) => buffer,
+    Ok(Err(message)) => return Err(bad_request(message)),
+    Err(message) => return Err(bad_request(message)),
   };
   if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > stored.max_bytes {
-    delete_staged_object(&config, &stored).await;
+    delete_staged_object(Some(Arc::clone(&driver)), &stored).await;
     let _ = release_unparsed_upload_ref(&config, &stored.team_id, &stored.upload_id).await;
     return Err(bad_request(
       "Uploaded file exceeds maximum size of 50MB.".to_string(),
@@ -2030,7 +2142,7 @@ async fn resolve_upload_ref_body(
     // Eligibility changed between minting and parsing (e.g. image OCR was
     // switched off): discard the object and its quota reservation instead
     // of stranding both, like the original.
-    delete_staged_object(&config, &stored).await;
+    delete_staged_object(Some(Arc::clone(&driver)), &stored).await;
     if let Err(error) =
       release_unparsed_upload_ref(&config, &payload.team_id, &stored.upload_id).await
     {
@@ -2146,12 +2258,15 @@ impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
       map.remove("uploadRef");
     }
 
-    // Clone the config out of the state borrow before awaiting: the
-    // `FromRequest` future must be `Send` for every request lifetime, so it
-    // must not hold the `&AppState` (or config borrows through it) across
-    // the await.
+    // Clone the config and resolve the driver out of the state borrow before
+    // awaiting: the `FromRequest` future must be `Send` for every request
+    // lifetime, so it must not hold the `&AppState` (or borrows through it)
+    // across the await.
     let config = state.config.clone();
-    let (file, options, stored) = resolve_upload_ref_body(config, upload_ref, options).await?;
+    let selection = upload_selection(state);
+    let team_id = crate::controllers::current_caller().team_id;
+    let (file, options, stored) =
+      resolve_upload_ref_body(config, selection, team_id, upload_ref, options).await?;
     Ok(Self {
       file,
       options,
@@ -2162,10 +2277,14 @@ impl FromRequest<std::sync::Arc<AppState>> for ParseUpload {
 
 /// The staged-upload cleanup the original runs on response finish: delete
 /// the stored object, then release the unparsed-upload quota reservation.
-/// Takes the config by value so the returned future is `Send` for every
-/// caller lifetime (the handler must be `Send` universally).
-async fn cleanup_staged_upload(config: Config, stored: StoredUploadRef) {
-  delete_staged_object(&config, &stored).await;
+/// Takes the config and driver by value so the returned future is `Send` for
+/// every caller lifetime (the handler must be `Send` universally).
+async fn cleanup_staged_upload(
+  config: Config,
+  driver: Option<Arc<dyn UploadDriver>>,
+  stored: StoredUploadRef,
+) {
+  delete_staged_object(driver, &stored).await;
   if let Err(error) = release_unparsed_upload_ref(&config, &stored.team_id, &stored.upload_id).await
   {
     tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to clean up parse upload");
@@ -2265,10 +2384,11 @@ pub async fn parse_controller(
     cleanup,
   } = upload;
 
+  let cleanup_driver = upload_selection(&state).driver;
   let job_id = Uuid::now_v7().to_string();
   if let Err(refused) = check_country(&state, &ip, &options) {
     if let Some(stored) = cleanup {
-      cleanup_staged_upload(state.config.clone(), stored).await;
+      cleanup_staged_upload(state.config.clone(), cleanup_driver, stored).await;
     }
     return Err(refused);
   }
@@ -2291,7 +2411,7 @@ pub async fn parse_controller(
     Ok(opened) => opened,
     Err(response) => {
       if let Some(stored) = cleanup {
-        cleanup_staged_upload(state.config.clone(), stored).await;
+        cleanup_staged_upload(state.config.clone(), cleanup_driver, stored).await;
       }
       return Ok(response);
     }
@@ -2301,7 +2421,7 @@ pub async fn parse_controller(
     Ok(translated) => translated,
     Err(error) => {
       if let Some(stored) = cleanup {
-        cleanup_staged_upload(state.config.clone(), stored).await;
+        cleanup_staged_upload(state.config.clone(), cleanup_driver, stored).await;
       }
       return Err(ApiError::BadRequest {
         message: error.to_string(),
@@ -2325,7 +2445,7 @@ pub async fn parse_controller(
   // The original cleans the staged upload up when the response finishes —
   // on the error paths too.
   if let Some(stored) = cleanup {
-    cleanup_staged_upload(state.config.clone(), stored).await;
+    cleanup_staged_upload(state.config.clone(), cleanup_driver, stored).await;
   }
 
   let (mut document, request) = match outcome {
@@ -2565,24 +2685,25 @@ pub async fn parse_upload_url_controller(
     });
   }
 
-  let external = external_driver(&state.config);
-  if !local_driver_enabled(&state.config) && external.is_none() {
+  let selection = upload_selection(&state);
+  let Some(driver) = selection.driver.clone() else {
     return Err(ApiError::Coded {
       status: StatusCode::NOT_FOUND,
       code: "NOT_FOUND",
       message: "Local parse upload storage is disabled.".to_string(),
     });
-  }
+  };
+  let team_id = crate::controllers::current_caller().team_id;
 
   let upload_id = Uuid::now_v7().to_string();
   let expires_at = now_ms().saturating_add(PARSE_UPLOAD_TTL_MS);
   let sanitized_filename = sanitize_filename(filename);
-  let object_path = make_object_path(TEAM_ID, &upload_id, &sanitized_filename);
+  let object_path = make_object_path(&team_id, &upload_id, &sanitized_filename);
   let payload = UploadRefPayload {
     v: 1,
-    driver: driver_name(&state.config).to_string(),
+    driver: selection.name.clone(),
     upload_id: upload_id.clone(),
-    team_id: TEAM_ID.to_string(),
+    team_id: team_id.clone(),
     object_path,
     filename: sanitized_filename.clone(),
     content_type: content_type.map(str::to_string),
@@ -2599,61 +2720,64 @@ pub async fn parse_upload_url_controller(
     }
   };
 
-  reserve_unparsed_upload_ref(&state.config, TEAM_ID, &upload_id).await?;
-  let target = if let Some(driver) = external {
-    let object = StoredUploadRef {
-      upload_id: upload_id.clone(),
-      team_id: payload.team_id.clone(),
-      object_path: payload.object_path.clone(),
-      max_bytes: payload.max_bytes,
-    };
-    match storage_result(driver.prepare(&object, content_type, expires_at)).await {
-      Ok(target) => target,
-      Err(_) => {
-        delete_staged_object(&state.config, &object).await;
-        let _ = release_unparsed_upload_ref(&state.config, TEAM_ID, &upload_id).await;
-        return Err(ApiError::Coded {
-          status: StatusCode::SERVICE_UNAVAILABLE,
-          code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE",
-          message: "Unable to prepare staged upload.".to_string(),
-        });
+  let stored = StoredUploadRef {
+    upload_id: upload_id.clone(),
+    team_id: team_id.clone(),
+    object_path: payload.object_path.clone(),
+    max_bytes: payload.max_bytes,
+  };
+  let public_base_url = build_public_base_url(
+    &headers,
+    &crate::controllers::request_base(&state.config, &headers),
+  );
+  let prepared = match with_storage_deadline(driver.prepare_upload(PrepareUploadInput {
+    upload_id: upload_id.clone(),
+    team_id: team_id.clone(),
+    object_path: payload.object_path.clone(),
+    filename: sanitized_filename.clone(),
+    content_type: content_type.map(str::to_string),
+    expires_at,
+    max_bytes: PARSE_UPLOAD_MAX_BYTES,
+    upload_ref: upload_ref.clone(),
+    public_base_url,
+  }))
+  .await
+  {
+    Ok(result) => result,
+    Err(error) => {
+      tracing::warn!(%error, upload_id = %upload_id, "Failed to prepare staged upload");
+      PrepareUploadResult::Failed {
+        status: 503,
+        code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE".to_string(),
+        error: "Unable to prepare staged upload.".to_string(),
       }
     }
-  } else {
-    let base = build_public_base_url(
-      &headers,
-      &crate::controllers::request_base(&state.config, &headers),
-    );
-    let url = format!(
-      "{base}/v2/parse/upload/{upload_id}?uploadRef={}",
-      encode_uri_component(&upload_ref)
-    );
-    let headers = std::collections::BTreeMap::from([(
-      "Content-Type".to_string(),
-      content_type
-        .unwrap_or("application/octet-stream")
-        .to_string(),
-    )]);
-    commit_local_upload(
-      &upload_id,
-      &sanitized_filename,
-      content_type,
-      TEAM_ID,
-      expires_at,
-      PARSE_UPLOAD_MAX_BYTES,
-    );
-    UploadTarget {
-      url,
-      method: "PUT".to_string(),
-      headers,
-      fields: None,
+  };
+  let (target, commit) = match prepared {
+    PrepareUploadResult::Ok { target, commit } => (target, commit),
+    PrepareUploadResult::Failed {
+      status,
+      code,
+      error,
+    } => {
+      delete_staged_object(Some(Arc::clone(&driver)), &stored).await;
+      return Err(ApiError::CodedDynamic {
+        status: StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        code,
+        message: error,
+      });
     }
   };
+
+  reserve_unparsed_upload_ref(&state.config, &team_id, &upload_id).await?;
+  if let Some(commit) = commit {
+    commit();
+  }
 
   Ok(Json(ParseUploadUrlResponse {
     success: True,
     data: ParseUploadUrlData {
-      upload_url: target.url,
+      upload_url: target.upload_url,
       upload_ref,
       method: target.method,
       headers: target.headers,
@@ -2684,20 +2808,18 @@ pub async fn parse_local_upload_controller(
   Query(query): Query<ParseUploadPutQuery>,
   req: Request,
 ) -> Result<Json<ParseUploadStoredResponse>, ApiError> {
-  let local = local_driver_enabled(&state.config);
-  let external = if local {
-    None
-  } else {
-    external_driver(&state.config)
+  let selection = upload_selection(&state);
+  let Some(driver) = selection.driver else {
+    return Err(ApiError::Coded {
+      status: StatusCode::NOT_FOUND,
+      code: "NOT_FOUND",
+      message: "Local parse upload storage is disabled.".to_string(),
+    });
   };
 
-  // parseLocalUploadStorageGuard: the local driver, or an external driver
-  // that implements receiveUpload. Drivers without it disable the route.
-  if !local
-    && !external
-      .as_ref()
-      .is_some_and(|driver| driver.supports_direct_upload())
-  {
+  // parseLocalUploadStorageGuard: the selected driver must implement the
+  // optional direct-upload handler. Drivers without it disable the route.
+  if !driver.supports_direct_upload() {
     return Err(ApiError::Coded {
       status: StatusCode::NOT_FOUND,
       code: "NOT_FOUND",
@@ -2714,7 +2836,8 @@ pub async fn parse_local_upload_controller(
     message,
   })?;
 
-  if payload.team_id != TEAM_ID {
+  let team_id = crate::controllers::current_caller().team_id;
+  if payload.team_id != team_id {
     return Err(ApiError::Coded {
       status: StatusCode::FORBIDDEN,
       code: "FORBIDDEN",
@@ -2722,7 +2845,7 @@ pub async fn parse_local_upload_controller(
     });
   }
 
-  if payload.driver != driver_name(&state.config) || payload.upload_id != upload_id {
+  if payload.driver != selection.name || payload.upload_id != upload_id {
     return Err(ApiError::Coded {
       status: StatusCode::BAD_REQUEST,
       code: "BAD_REQUEST",
@@ -2738,45 +2861,49 @@ pub async fn parse_local_upload_controller(
       message: "Request body is too large".to_string(),
     })?;
 
-  if local {
-    receive_local_upload(&payload.upload_id, &payload.team_id, &body)?;
-  } else {
-    let Some(driver) = external else {
-      return Err(ApiError::Coded {
-        status: StatusCode::NOT_FOUND,
-        code: "NOT_FOUND",
-        message: "Local parse upload storage is disabled.".to_string(),
-      });
-    };
-    let stored = StoredUploadRef {
+  if selection.legacy {
+    remember_legacy_upload_ref(&StoredUploadRef {
       upload_id: payload.upload_id.clone(),
       team_id: payload.team_id.clone(),
       object_path: payload.object_path.clone(),
       max_bytes: payload.max_bytes,
-    };
-    let Some(future) = driver.receive(&stored, &body) else {
-      return Err(ApiError::Coded {
-        status: StatusCode::NOT_FOUND,
-        code: "NOT_FOUND",
-        message: "Local parse upload storage is disabled.".to_string(),
-      });
-    };
-    if let Err(error) = storage_result(future).await {
-      tracing::warn!(%error, upload_id = %stored.upload_id, "Failed to store direct parse upload");
-      return Err(ApiError::Coded {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE",
-        message: "Unable to store uploaded file.".to_string(),
-      });
-    }
+    });
   }
-
-  Ok(Json(ParseUploadStoredResponse { success: True }))
+  let result = match with_storage_deadline(driver.receive_upload(DirectUploadInput {
+    upload_id: payload.upload_id.clone(),
+    team_id: payload.team_id.clone(),
+    body: body.to_vec(),
+  }))
+  .await
+  {
+    Ok(result) => result,
+    Err(error) => {
+      tracing::warn!(%error, upload_id = %payload.upload_id, "Failed to store direct parse upload");
+      DirectUploadResult::Failed {
+        status: 503,
+        code: "PARSE_UPLOAD_STORAGE_UNAVAILABLE".to_string(),
+        error: "Unable to store uploaded file.".to_string(),
+      }
+    }
+  };
+  match result {
+    DirectUploadResult::Ok => Ok(Json(ParseUploadStoredResponse { success: True })),
+    DirectUploadResult::Failed {
+      status,
+      code,
+      error,
+    } => Err(ApiError::CodedDynamic {
+      status: StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+      code,
+      message: error,
+    }),
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::state::TEAM_ID;
   use axum::Router;
   use axum::routing::post;
   use serde_json::json;
@@ -3118,20 +3245,60 @@ mod tests {
     );
   }
 
-  // ---- the local driver -----------------------------------------------------
+  // ---- the local driver (service MemoryUploads) -----------------------------
 
-  #[test]
-  fn local_driver_prepare_receive_read_delete_flow() {
+  async fn prepare_memory_upload(
+    uploads: &crate::service::MemoryUploads,
+    upload_id: &str,
+    team_id: &str,
+    expires_at: i64,
+    max_bytes: u64,
+  ) -> std::sync::Arc<dyn UploadDriver> {
+    let driver = uploads.driver();
+    let prepared = driver
+      .prepare_upload(PrepareUploadInput {
+        upload_id: upload_id.to_string(),
+        team_id: team_id.to_string(),
+        object_path: format!("parse-uploads/{team_id}/{upload_id}/a.html"),
+        filename: "a.html".to_string(),
+        content_type: Some("text/html".to_string()),
+        expires_at,
+        max_bytes,
+        upload_ref: "ref".to_string(),
+        public_base_url: "https://api.example.test".to_string(),
+      })
+      .await;
+    match prepared {
+      PrepareUploadResult::Ok { target, commit } => {
+        assert!(
+          target
+            .upload_url
+            .contains(&format!("/v2/parse/upload/{upload_id}")),
+          "{}",
+          target.upload_url
+        );
+        if let Some(commit) = commit {
+          commit();
+        }
+      }
+      other => panic!("prepare failed: {other:?}"),
+    }
+    driver
+  }
+
+  #[tokio::test]
+  async fn local_driver_prepare_receive_read_delete_flow() {
+    let uploads = crate::service::MemoryUploads::new();
     let upload_id = Uuid::now_v7().to_string();
-    commit_local_upload(
+    let driver = prepare_memory_upload(
+      &uploads,
       &upload_id,
-      "a.html",
-      Some("text/html"),
       TEAM_ID,
       now_ms().saturating_add(60_000),
       1024,
-    );
-    let stored = StoredUploadRef {
+    )
+    .await;
+    let stored = ModuleStoredUploadRef {
       upload_id: upload_id.clone(),
       team_id: TEAM_ID.to_string(),
       object_path: "parse-uploads/x/a.html".to_string(),
@@ -3140,90 +3307,125 @@ mod tests {
 
     // Before any bytes arrive, read reports the original's message.
     assert!(
-      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
+      matches!(driver.read(stored.clone()).await, Err(message) if message.contains("not available"))
     );
 
-    receive_local_upload(&upload_id, TEAM_ID, b"<h1>ok</h1>")
-      .ok()
-      .unwrap_or(());
     assert_eq!(
-      read_local_upload(&stored).ok().unwrap_or_default(),
+      driver
+        .receive_upload(DirectUploadInput {
+          upload_id: upload_id.clone(),
+          team_id: TEAM_ID.to_string(),
+          body: b"<h1>ok</h1>".to_vec(),
+        })
+        .await,
+      DirectUploadResult::Ok
+    );
+    assert_eq!(
+      driver.read(stored.clone()).await.ok().unwrap_or_default(),
       b"<h1>ok</h1>".to_vec()
     );
 
     // A different team never sees the record.
-    let wrong_team = StoredUploadRef {
+    let wrong_team = ModuleStoredUploadRef {
       team_id: "other".to_string(),
       ..stored.clone()
     };
     assert!(
-      matches!(read_local_upload(&wrong_team), Err(message) if message.contains("not available"))
+      matches!(driver.read(wrong_team).await, Err(message) if message.contains("not available"))
     );
 
     // The size cap answer.
-    let small = StoredUploadRef {
+    let small = ModuleStoredUploadRef {
       max_bytes: 4,
       ..stored.clone()
     };
     assert!(
-      matches!(read_local_upload(&small), Err(message) if message == "Uploaded file exceeds maximum size of 50MB.")
+      matches!(driver.read(small).await, Err(message) if message == "Uploaded file exceeds maximum size of 50MB.")
     );
 
-    delete_local_upload(&upload_id);
+    driver.delete(stored.clone()).await.ok().unwrap_or(());
     assert!(
-      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
+      matches!(driver.read(stored.clone()).await, Err(message) if message.contains("not available"))
     );
     // Deleting a missing object is ignored.
-    delete_local_upload(&upload_id);
+    driver.delete(stored).await.ok().unwrap_or(());
   }
 
-  #[test]
-  fn expired_records_are_reclaimed() {
+  #[tokio::test]
+  async fn expired_records_are_reclaimed() {
+    let uploads = crate::service::MemoryUploads::new();
     let upload_id = Uuid::now_v7().to_string();
-    commit_local_upload(
+    let driver = prepare_memory_upload(
+      &uploads,
       &upload_id,
-      "a.html",
-      None,
       TEAM_ID,
       now_ms().saturating_sub(1_000),
       1024,
-    );
+    )
+    .await;
     // An expired record answers the original's 404 on direct upload.
-    let refusal = receive_local_upload(&upload_id, TEAM_ID, b"x");
-    assert!(matches!(&refusal, Err(r) if r.code == "NOT_FOUND"
-        && r.status == StatusCode::NOT_FOUND
-        && r.message == "Upload URL not found or expired."));
-    let stored = StoredUploadRef {
+    let refusal = driver
+      .receive_upload(DirectUploadInput {
+        upload_id: upload_id.clone(),
+        team_id: TEAM_ID.to_string(),
+        body: b"x".to_vec(),
+      })
+      .await;
+    assert!(matches!(
+      &refusal,
+      DirectUploadResult::Failed { status, code, error }
+        if *status == 404 && code == "NOT_FOUND" && error == "Upload URL not found or expired."
+    ));
+    let stored = ModuleStoredUploadRef {
       upload_id,
       team_id: TEAM_ID.to_string(),
       object_path: String::new(),
       max_bytes: 1024,
     };
     // The next pass cleans the expired record out.
-    assert!(
-      matches!(read_local_upload(&stored), Err(message) if message.contains("not available"))
-    );
+    assert!(matches!(driver.read(stored).await, Err(message) if message.contains("not available")));
   }
 
-  #[test]
-  fn receive_rejects_unknown_uploads_and_oversized_bodies() {
-    let refusal = receive_local_upload("missing", TEAM_ID, b"x");
-    assert!(
-      matches!(&refusal, Err(r) if r.code == "NOT_FOUND" && r.status == StatusCode::NOT_FOUND)
-    );
+  #[tokio::test]
+  async fn receive_rejects_unknown_uploads_and_oversized_bodies() {
+    let uploads = crate::service::MemoryUploads::new();
+    let driver = uploads.driver();
+    let refusal = driver
+      .receive_upload(DirectUploadInput {
+        upload_id: "missing".to_string(),
+        team_id: TEAM_ID.to_string(),
+        body: b"x".to_vec(),
+      })
+      .await;
+    assert!(matches!(
+      &refusal,
+      DirectUploadResult::Failed { status, code, .. }
+        if *status == 404 && code == "NOT_FOUND"
+    ));
 
     let upload_id = Uuid::now_v7().to_string();
-    commit_local_upload(
+    let driver = prepare_memory_upload(
+      &uploads,
       &upload_id,
-      "a.html",
-      None,
       TEAM_ID,
       now_ms().saturating_add(60_000),
       8,
-    );
-    let refusal = receive_local_upload(&upload_id, TEAM_ID, b"0123456789");
-    assert!(matches!(&refusal, Err(r) if r.code == "BAD_REQUEST"
-        && r.message == "Uploaded file exceeds maximum size of 50MB."));
+    )
+    .await;
+    let refusal = driver
+      .receive_upload(DirectUploadInput {
+        upload_id,
+        team_id: TEAM_ID.to_string(),
+        body: b"0123456789".to_vec(),
+      })
+      .await;
+    assert!(matches!(
+      &refusal,
+      DirectUploadResult::Failed { status, code, error }
+        if *status == 400
+          && code == "BAD_REQUEST"
+          && error == "Uploaded file exceeds maximum size of 50MB."
+    ));
   }
 
   // ---- the multipart path ---------------------------------------------------
