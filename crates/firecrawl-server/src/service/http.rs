@@ -11,7 +11,10 @@
 //! propagates it through the handler and any nested async work. The same
 //! function is used by the full application router and by
 //! [`build_service_app`] / [`serve_service`], which serve a service's
-//! components without the Redis-backed queue state.
+//! components without the Redis-backed queue state. Both application routers
+//! apply the core `/v2` request-timing, admission and body-limit layers to
+//! contributed `/v2` routes; the low-level [`install_service_http`] helper
+//! leaves layering to the caller.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -684,9 +687,10 @@ pub async fn finalize_response(
 /// endpoints (shadowed by any contributed route for the same path/method),
 /// the service's contributed routes, handlers and middleware, the
 /// request-context middleware, the standard JSON 404 fallback, the 405
-/// method describer and CORS. This is the router served by [`serve_service`]
-/// and used by tests to exercise custom service startup through a listening
-/// server without the Redis-backed application state.
+/// method describer and CORS. Contributed `/v2` routes also receive the core
+/// admission, body-limit and request-timing layers. This is the router served
+/// by [`serve_service`] and used by tests to exercise custom service startup
+/// through a listening server without the Redis-backed application state.
 pub fn build_service_app(service: &Service, config: &Config) -> Router {
   let shadow = service.routes().shadow_set();
   let mut app: Router = Router::new();
@@ -716,6 +720,10 @@ pub fn build_service_app(service: &Service, config: &Config) -> Router {
     );
   }
   let app = install_service_http_with_config(app, Arc::new(service.clone()), Some(config.clone()));
+  let (admission, wait) = crate::routes::core_admission(config);
+  let routes = crate::routes::contributed_route_table(service);
+  let app = crate::routes::apply_contributed_v2_limits(app, Arc::clone(&routes), admission, wait);
+  let app = crate::routes::apply_contributed_v2_timing(app, routes);
   app
     .fallback(crate::routes::not_found)
     .layer(from_fn(crate::routes::describe_wrong_method))
