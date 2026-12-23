@@ -536,6 +536,83 @@ async fn core_routes_keep_interleaved_request_contexts_isolated()
   Ok(())
 }
 
+fn metric_sample(text: &str, series: &str) -> f64 {
+  let prefix = format!("{series} ");
+  text
+    .lines()
+    .find_map(|line| line.strip_prefix(&prefix))
+    .and_then(|value| value.trim().parse::<f64>().ok())
+    .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn unmatched_v2_404_and_wrong_method_record_timing_once()
+-> Result<(), Box<dyn std::error::Error>> {
+  let redis = FakeRedis::start().await?;
+  let app = build_test_app(&redis, Arc::new(MockFdb::default())).await?;
+
+  // Unmatched non-v2 paths never record v2 timing.
+  let before = firecrawl_telemetry::render_prometheus();
+  let non_v2 = send(&app, "GET", "/nope", &[], None).await?;
+  assert_eq!(non_v2.status, StatusCode::NOT_FOUND);
+  let after_non_v2 = firecrawl_telemetry::render_prometheus();
+  let unmatched_404 = "http_request_duration_seconds_count{version=\"v2\",method=\"GET\",route=\"unmatched\",status=\"404\"}";
+  assert_eq!(
+    metric_sample(&after_non_v2, unmatched_404),
+    metric_sample(&before, unmatched_404)
+  );
+
+  // Unmatched /v2/... 404s reach the timing layer and collapse onto the
+  // bounded `unmatched` route label with the NOT_FOUND body code as `other`.
+  let missing = send(
+    &app,
+    "GET",
+    "/v2/definitely-not-a-route/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3",
+    &[],
+    None,
+  )
+  .await?;
+  assert_eq!(missing.status, StatusCode::NOT_FOUND);
+  assert_eq!(missing.json["code"], json!("NOT_FOUND"));
+  let after_missing = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_sample(&after_missing, unmatched_404) - metric_sample(&after_non_v2, unmatched_404),
+    1.0
+  );
+  let unmatched_error = "http_request_errors_total{version=\"v2\",method=\"GET\",route=\"unmatched\",status=\"404\",code=\"other\"}";
+  assert_eq!(
+    metric_sample(&after_missing, unmatched_error) - metric_sample(&after_non_v2, unmatched_error),
+    1.0
+  );
+
+  // A matched v2 route records exactly once under its route template.
+  let matched = "http_request_duration_seconds_count{version=\"v2\",method=\"GET\",route=\"/v2/parse/formats\",status=\"200\"}";
+  let ok = send(&app, "GET", "/v2/parse/formats", &[], None).await?;
+  assert_eq!(ok.status, StatusCode::OK);
+  let after_matched = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_sample(&after_matched, matched) - metric_sample(&after_missing, matched),
+    1.0
+  );
+
+  // A wrong-method hit is labeled `unmatched` (the terminal handler answers
+  // 405) and records once with the METHOD_NOT_ALLOWED code as `other`.
+  let wrong = send(&app, "GET", "/v2/map", &[], None).await?;
+  assert_eq!(wrong.status, StatusCode::METHOD_NOT_ALLOWED);
+  let after_wrong = firecrawl_telemetry::render_prometheus();
+  let wrong_405 = "http_request_duration_seconds_count{version=\"v2\",method=\"GET\",route=\"unmatched\",status=\"405\"}";
+  assert_eq!(
+    metric_sample(&after_wrong, wrong_405) - metric_sample(&after_matched, wrong_405),
+    1.0
+  );
+  let wrong_error = "http_request_errors_total{version=\"v2\",method=\"GET\",route=\"unmatched\",status=\"405\",code=\"other\"}";
+  assert_eq!(
+    metric_sample(&after_wrong, wrong_error) - metric_sample(&after_matched, wrong_error),
+    1.0
+  );
+  Ok(())
+}
+
 #[tokio::test]
 async fn stored_job_and_crawl_context_readers_drive_core_controllers()
 -> Result<(), Box<dyn std::error::Error>> {

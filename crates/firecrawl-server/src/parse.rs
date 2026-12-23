@@ -2423,12 +2423,16 @@ async fn run_parse(
   // `storeInCache: false`, cache knobs this port's ScrapeOptions does not
   // carry — no cache engine exists in self-host.
   let synthetic_url = get_synthetic_url(&file);
+  let zero_data_retention = ctx.zero_data_retention || request.zero_data_retention.unwrap_or(false);
+  let mut ctx = ctx;
+  ctx.zero_data_retention = zero_data_retention;
   let internal = InternalOptions {
     team_id: ctx.team_id.clone(),
     unnormalized_source_url: Some(file.filename.clone()),
     force_engine: vec![engine],
     is_parse: true,
     uploaded_file: Some(file),
+    zero_data_retention,
     lockdown: ctx.lockdown.unwrap_or(false),
     check_robots: ctx.check_robots_on_scrape,
     robots_user_agent: ctx.robots_user_agent.clone(),

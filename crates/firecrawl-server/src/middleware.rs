@@ -356,16 +356,32 @@ pub async fn request_timing(req: Request, next: Next) -> Response {
   let start = Instant::now();
   let method = req.method().clone();
   let path = req.uri().path().to_string();
+  let matched = req
+    .extensions()
+    .get::<axum::extract::MatchedPath>()
+    .map(|route| route.as_str());
+  // The v2 timing middleware is mounted at the `/v2` prefix upstream, so
+  // unmatched `/v2/...` requests that fall through to the top-level 404
+  // handler still record a sample (labeled `unmatched`), while routes outside
+  // `/v2` never do. Matched v2 routes and contributed `/v2` routes are
+  // recorded once here, outside the v2 router, so there is no double count.
+  let v2_scoped = match matched {
+    Some(route) => route == "/v2" || route.starts_with("/v2/"),
+    None => path == "/v2" || path.starts_with("/v2/"),
+  };
+  if !v2_scoped {
+    return next.run(req).await;
+  }
   // The route pattern, never the raw path: ids would make every request its
   // own time series.
-  let route = http_route_label(
-    req
-      .extensions()
-      .get::<axum::extract::MatchedPath>()
-      .map(|route| route.as_str()),
-  );
+  let mut route = http_route_label(matched);
   let mut response = next.run(req).await;
   let status = response.status().as_u16();
+  // Wrong-method hits never reach a route handler upstream; the terminal
+  // not-found handler marks them unmatched.
+  if status == 405 {
+    route = "unmatched".to_string();
+  }
   let mut error_code = None;
   if status >= 400 {
     let proxy_site_error = response.extensions().get::<ProxySiteError>().is_some();
@@ -1074,6 +1090,7 @@ mod tests {
       (
         ScrapeFailure::Sitemap {
           message: "Sitemap failed".to_string(),
+          cause: None,
         },
         500,
         None,

@@ -373,6 +373,11 @@ impl TransportedFailure {
           payload.insert("stats".to_owned(), value);
         }
       }
+      ScrapeFailure::Sitemap {
+        cause: Some(cause), ..
+      } => {
+        payload.insert("cause".to_owned(), cause.clone());
+      }
       _ => {}
     }
     Self { code, payload }
@@ -399,7 +404,10 @@ impl TransportedFailure {
       "MAP_TIMEOUT" => ScrapeFailure::MapTimeout,
       "MAP_FAILED" => ScrapeFailure::MapFailed { message },
       "SCRAPE_RACED_REDIRECT_ERROR" => ScrapeFailure::RacedRedirect,
-      "SCRAPE_SITEMAP_ERROR" => ScrapeFailure::Sitemap { message },
+      "SCRAPE_SITEMAP_ERROR" => ScrapeFailure::Sitemap {
+        message,
+        cause: self.payload.get("cause").cloned(),
+      },
       "CRAWL_DENIAL" => ScrapeFailure::CrawlDenial {
         reason: self.required_str("reason")?,
         robots_blocked_url: self
@@ -755,8 +763,23 @@ mod tests {
       (
         ScrapeFailure::Sitemap {
           message: "Sitemap fetch failed".to_string(),
+          cause: None,
         },
         vec![],
+      ),
+      (
+        ScrapeFailure::Sitemap {
+          message: "Sitemap fetch failed".to_string(),
+          cause: Some(json!({"status": 503, "body": "busy | later"})),
+        },
+        vec![("cause", json!({"status": 503, "body": "busy | later"}))],
+      ),
+      (
+        ScrapeFailure::Sitemap {
+          message: "Sitemap fetch failed".to_string(),
+          cause: Some(json!(404)),
+        },
+        vec![("cause", json!(404))],
       ),
       (
         ScrapeFailure::CrawlDenial {
@@ -993,6 +1016,7 @@ mod tests {
     });
     let failure = ScrapeFailure::Sitemap {
       message: "Sitemap fetch failed".to_string(),
+      cause: None,
     };
     let wire = TransportedFailure::from_failure(&failure)
       .with_cause(nested.clone())
@@ -1002,9 +1026,19 @@ mod tests {
     assert_eq!(
       decoded.to_failure(),
       Some(ScrapeFailure::Sitemap {
-        message: "Sitemap fetch failed".to_string()
+        message: "Sitemap fetch failed".to_string(),
+        cause: Some(nested.clone()),
       })
     );
+    // A typed cause set on the failure itself travels the same wire field.
+    let typed = ScrapeFailure::Sitemap {
+      message: "Sitemap fetch failed".to_string(),
+      cause: Some(nested.clone()),
+    };
+    let wire = TransportedFailure::from_failure(&typed).serialize();
+    let decoded = TransportedFailure::parse(&wire).expect("parses");
+    assert_eq!(decoded.cause(), Some(&nested));
+    assert_eq!(decoded.to_failure(), Some(typed));
 
     let huge_cause = json!({ "body": "x".repeat(100_000) });
     let wire = TransportedFailure::from_failure(&failure)
@@ -1017,7 +1051,8 @@ mod tests {
     assert_eq!(
       decoded.to_failure(),
       Some(ScrapeFailure::Sitemap {
-        message: "Sitemap fetch failed".to_string()
+        message: "Sitemap fetch failed".to_string(),
+        cause: None,
       })
     );
   }

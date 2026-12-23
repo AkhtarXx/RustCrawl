@@ -14,9 +14,11 @@
 //! path and method as a core route shadows that core route (the equivalent
 //! of upstream mounting extension routes before core's), and contributed
 //! middleware and the request-context middleware wrap the complete router.
-//! Contributed `/v2` routes also receive the core layers: request timing,
-//! API-key auth, shared admission control (except health/job-status paths),
-//! and the JSON body limit (with the parse multipart/upload exceptions).
+//! Contributed `/v2` routes also receive the core layers: request timing
+//! (recorded once by the outer `/v2`-scoped timing layer, which also covers
+//! unmatched `/v2` 404/405s), API-key auth, shared admission control (except
+//! health/job-status paths), and the JSON body limit (with the parse
+//! multipart/upload exceptions).
 //! Contributed `/admin` routes keep admin-key auth; other contributed routes
 //! are left to their extensions. [`build_router`] builds the default service
 //! and delegates to it.
@@ -92,10 +94,10 @@ pub fn build_router_with_service(mut state: AppState, service: &Service) -> Rout
     (state.clone(), Arc::clone(&contributed)),
     contributed_route_auth_mw,
   ));
-  let app = apply_contributed_v2_timing(app, contributed);
   app
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(request_timing))
     .layer(from_fn(cors))
     .with_state(state)
 }
@@ -428,6 +430,7 @@ fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
   core
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(request_timing))
     .layer(from_fn(cors))
     .with_state(state)
 }
@@ -714,9 +717,18 @@ fn v2_router(
     .merge(parse_formats)
     .merge(parse_upload_url)
     .merge(parse_upload_put)
-    .layer(from_fn(request_timing))
 }
 
+/// Self-host request admission. Upstream's `QueueFullError` (HTTP 429) is
+/// thrown by the hosted per-team concurrency-limit job queue
+/// (`queue-jobs.ts`: `getTeamQueueLimit(maxConcurrency)`) when a team's queued
+/// job count reaches its limit. Self-host has no per-team concurrency limit
+/// (`noLimits` -> `maxConcurrency === null`) and no concurrency-limit job
+/// queue, so that 429 branch has no live trigger here. This global
+/// active/waiting HTTP request gate is a separate mechanism and keeps its
+/// documented `503 API_OVERLOADED` response; `QueueFullError` is still
+/// rendered as a plain 429 by [`crate::middleware::ApiError`] if any queue
+/// operation ever returns it.
 async fn admitted(
   admission: Arc<Admission>,
   wait: Duration,

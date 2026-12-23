@@ -711,6 +711,67 @@ async fn core_parse_uses_service_hooks_rules_and_modules() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
+async fn core_parse_forwards_zero_data_retention_to_scrape_internal_options()
+-> Result<(), Box<dyn std::error::Error>> {
+  let service = create_service(ServiceConfig::new(), core_parts())?;
+  let state = test_state().await?;
+  let app = build_router_with_service(state, &service);
+  let html = r#"<html><body><main><h1>ZDR Parse</h1><img src="https://example.com/pic.png" alt="Pic"></main></body></html>"#;
+
+  // `zeroDataRetention: true` on the parse request must reach the scrape
+  // pipeline's InternalOptions: image file hosting is blocked with the ZDR
+  // warning instead of the unconfigured-host warning.
+  let options = r#"{"formats":[{"type":"images","enrich":["file"]}],"zeroDataRetention":true}"#;
+  let (content_type, body) = multipart_body("page.html", html, Some(options));
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/parse")
+    .header(header::CONTENT_TYPE, content_type)
+    .body(Body::from(body))?;
+  let (status, response) = send(app.clone(), request).await?;
+  assert_eq!(status, StatusCode::OK, "{response}");
+  let warning = response["data"]["warning"].as_str().unwrap_or_default();
+  assert!(
+    warning.contains("Image file hosting (enrich: 'file') is disabled under zero data retention"),
+    "{warning}"
+  );
+  assert!(
+    !warning.contains("is not configured on this instance"),
+    "{warning}"
+  );
+  let details = response["data"]["imageDetails"]
+    .as_array()
+    .cloned()
+    .unwrap_or_default();
+  assert_eq!(details.len(), 1);
+  assert!(details[0].get("fileUrl").is_none());
+
+  // Control: the omitted flag takes the non-ZDR path.
+  let (content_type, body) = multipart_body(
+    "page.html",
+    html,
+    Some(r#"{"formats":[{"type":"images","enrich":["file"]}]}"#),
+  );
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/parse")
+    .header(header::CONTENT_TYPE, content_type)
+    .body(Body::from(body))?;
+  let (status, response) = send(app, request).await?;
+  assert_eq!(status, StatusCode::OK, "{response}");
+  let warning = response["data"]["warning"].as_str().unwrap_or_default();
+  assert!(
+    warning.contains("Image file hosting (enrich: 'file') is not configured on this instance."),
+    "{warning}"
+  );
+  assert!(
+    !warning.contains("disabled under zero data retention"),
+    "{warning}"
+  );
+  Ok(())
+}
+
+#[tokio::test]
 async fn service_modules_gate_meter_and_format_core_scrape()
 -> Result<(), Box<dyn std::error::Error>> {
   let engine_calls = Arc::new(AtomicUsize::new(0));
