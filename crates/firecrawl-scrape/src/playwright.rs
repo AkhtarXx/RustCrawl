@@ -21,9 +21,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use chromiumoxide::cdp::browser_protocol::dom::{
-  DescribeNodeParams, GetDocumentParams, GetFrameOwnerParams, NodeId, RemoveAttributeParams,
-  SetAttributeValueParams,
+use chromiumoxide::cdp::browser_protocol::dom::GetDocumentParams;
+use chromiumoxide::cdp::browser_protocol::fetch::{
+  ContinueRequestParams as FetchContinueRequestParams,
+  ContinueResponseParams as FetchContinueResponseParams, EnableParams as FetchEnableParams,
+  EventRequestPaused as EventFetchRequestPaused,
+  GetResponseBodyParams as FetchGetResponseBodyParams, RequestPattern as FetchRequestPattern,
+  RequestStage as FetchRequestStage,
 };
 use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
 use chromiumoxide::cdp::browser_protocol::network::{
@@ -32,8 +36,11 @@ use chromiumoxide::cdp::browser_protocol::network::{
   SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-  CaptureScreenshotFormat, CreateIsolatedWorldParams, FrameId, FrameTree, GetFrameTreeParams,
-  PrintToPdfParams, Viewport as CaptureViewport,
+  CaptureScreenshotFormat, FrameId, FrameTree, GetFrameTreeParams, PrintToPdfParams,
+  Viewport as CaptureViewport,
+};
+use chromiumoxide::cdp::browser_protocol::target::{
+  AttachToTargetParams, EventReceivedMessageFromTarget, GetTargetsParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::keys::get_key_definition;
@@ -1094,6 +1101,34 @@ impl DocumentResponse {
       headers,
     }
   }
+
+  /// From a Fetch `requestPaused` event at the response stage. Header names
+  /// are lowercased like the Network domain's response headers.
+  fn from_fetch_event(event: &EventFetchRequestPaused) -> Self {
+    let headers: BTreeMap<String, String> = event
+      .response_headers
+      .as_ref()
+      .map(|entries| {
+        entries
+          .iter()
+          .map(|header| (header.name.to_ascii_lowercase(), header.value.clone()))
+          .collect()
+      })
+      .unwrap_or_default();
+    let header_json = serde_json::Value::Object(
+      headers
+        .iter()
+        .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+        .collect(),
+    );
+    Self {
+      status: event.response_status_code.unwrap_or(0) as i32,
+      etag: header_value(&header_json, "etag"),
+      url: event.request.url.clone(),
+      content_type: header_value(&header_json, "content-type"),
+      headers,
+    }
+  }
 }
 
 /// One header out of a CDP `Headers` JSON value, by case-insensitive name
@@ -1187,12 +1222,31 @@ impl Drop for DocumentWatch {
   }
 }
 
-/// Watches the main frame for a PDF document response. Chrome can swap a PDF
-/// navigation to its built-in PDF viewer (an HTML document with the PDF in a
-/// closed shadow root), so the PDF response itself is captured from the
-/// network event instead of relying on the rendered document's content type.
+/// A PDF document response captured for the handoff. With the Fetch domain
+/// enabled the body is read from the intercepted response before Chrome swaps
+/// the navigation for its built-in PDF viewer; the legacy network watch only
+/// records the request id and reads the body later.
+#[derive(Clone, Debug)]
+enum CapturedPdf {
+  Body {
+    bytes: Vec<u8>,
+    document: DocumentResponse,
+  },
+  Pending {
+    request_id: RequestId,
+    document: DocumentResponse,
+  },
+}
+
+/// Watches the main frame for a PDF document response. Chrome 159 renders a
+/// PDF navigation with its built-in HTML PDF viewer and replaces the
+/// navigation's stored network body with the viewer wrapper, so
+/// `Network.getResponseBody` no longer returns the PDF bytes. Intercepting
+/// Document responses with the Fetch domain at the response stage yields the
+/// original PDF body; if interception cannot be enabled the legacy network
+/// watch is kept as a fallback.
 pub(crate) struct PdfResponseWatch {
-  response: watch::Receiver<Option<(RequestId, DocumentResponse)>>,
+  response: watch::Receiver<Option<CapturedPdf>>,
   tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1201,7 +1255,10 @@ impl PdfResponseWatch {
     let main_frame = page.mainframe().await.ok().flatten();
     let (sender, response) = watch::channel(None);
     let mut tasks = Vec::new();
-    if let Ok(mut events) = page.event_listener::<EventResponseReceived>().await {
+    let fetch_enabled = start_fetch_pdf_watch(page, main_frame.as_ref(), &sender, &mut tasks).await;
+    if !fetch_enabled && let Ok(mut events) = page.event_listener::<EventResponseReceived>().await {
+      let main_frame = main_frame.clone();
+      let sender = sender.clone();
       tasks.push(tokio::spawn(async move {
         while let Some(event) = events.next().await {
           if event.frame_id != main_frame {
@@ -1212,10 +1269,10 @@ impl PdfResponseWatch {
             header_value(response.headers.inner(), "content-type").as_deref(),
           ) || response.mime_type.eq_ignore_ascii_case("application/pdf");
           if is_pdf {
-            sender.send_replace(Some((
-              event.request_id.clone(),
-              DocumentResponse::from_response(response),
-            )));
+            sender.send_replace(Some(CapturedPdf::Pending {
+              request_id: event.request_id.clone(),
+              document: DocumentResponse::from_response(response),
+            }));
             break;
           }
         }
@@ -1224,11 +1281,11 @@ impl PdfResponseWatch {
     Self { response, tasks }
   }
 
-  fn current(&self) -> Option<(RequestId, DocumentResponse)> {
+  fn current(&self) -> Option<CapturedPdf> {
     self.response.borrow().clone()
   }
 
-  async fn seen_within(&self, wait: Duration) -> Option<(RequestId, DocumentResponse)> {
+  async fn seen_within(&self, wait: Duration) -> Option<CapturedPdf> {
     let mut response = self.response.clone();
     let seen = tokio::time::timeout(wait, response.wait_for(Option::is_some)).await;
     seen.ok()?.ok()?.clone()
@@ -1243,6 +1300,103 @@ impl Drop for PdfResponseWatch {
   }
 }
 
+/// Enable response-stage Fetch interception for Document requests and spawn
+/// the task that captures PDF bodies and resumes every paused document.
+async fn start_fetch_pdf_watch(
+  page: &chromiumoxide::Page,
+  main_frame: Option<&FrameId>,
+  sender: &watch::Sender<Option<CapturedPdf>>,
+  tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> bool {
+  let Ok(mut events) = page.event_listener::<EventFetchRequestPaused>().await else {
+    return false;
+  };
+  let pattern = FetchRequestPattern::builder()
+    .url_pattern("*")
+    .resource_type(ResourceType::Document)
+    .request_stage(FetchRequestStage::Response)
+    .build();
+  if page
+    .execute(FetchEnableParams::builder().patterns([pattern]).build())
+    .await
+    .is_err()
+  {
+    return false;
+  }
+  let page = page.clone();
+  let main_frame = main_frame.cloned();
+  let sender = sender.clone();
+  tasks.push(tokio::spawn(async move {
+    while let Some(event) = events.next().await {
+      capture_fetch_pdf(&page, main_frame.as_ref(), &sender, &event).await;
+    }
+  }));
+  true
+}
+
+/// Handle one response-stage Document pause: read the original PDF body when
+/// the response looks like a PDF, store it, then always resume the request so
+/// the page load cannot stall on the interception.
+async fn capture_fetch_pdf(
+  page: &chromiumoxide::Page,
+  main_frame: Option<&FrameId>,
+  sender: &watch::Sender<Option<CapturedPdf>>,
+  event: &EventFetchRequestPaused,
+) {
+  let status = event.response_status_code.unwrap_or(0);
+  let redirect = (300..400).contains(&status);
+  let failed = event.response_error_reason.is_some();
+  let is_main = event.resource_type == ResourceType::Document
+    && main_frame.is_some_and(|frame| frame == &event.frame_id);
+  let can_read_body = is_main
+    && !failed
+    && !redirect
+    && (200..300).contains(&status)
+    && status != 204
+    && status != 304;
+  if can_read_body {
+    let document = DocumentResponse::from_fetch_event(event);
+    let content_type = document.content_type.clone();
+    let pdf_type = crate::browser_outputs::is_pdf_content_type(content_type.as_deref());
+    let might_be_pdf = pdf_type
+      || content_type.as_deref().is_none_or(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("octet-stream") || lower.contains("download")
+      });
+    if might_be_pdf {
+      let body = tokio::time::timeout(
+        Duration::from_secs(2),
+        page.execute(FetchGetResponseBodyParams::new(event.request_id.clone())),
+      )
+      .await;
+      if let Ok(Ok(body)) = body {
+        let bytes = if body.result.base64_encoded {
+          base64::engine::general_purpose::STANDARD
+            .decode(body.result.body)
+            .ok()
+        } else {
+          Some(body.result.body.into_bytes())
+        };
+        if let Some(bytes) = bytes
+          && (pdf_type || crate::pdf::is_pdf_buffer(&bytes))
+        {
+          sender.send_replace(Some(CapturedPdf::Body { bytes, document }));
+        }
+      }
+    }
+  }
+  let request_id = event.request_id.clone();
+  if redirect || failed || status == 0 || status == 204 || status == 304 {
+    let _ = page
+      .execute(FetchContinueRequestParams::new(request_id))
+      .await;
+  } else {
+    let _ = page
+      .execute(FetchContinueResponseParams::new(request_id))
+      .await;
+  }
+}
+
 /// Read the body of a captured PDF response when it really is a PDF. With
 /// `wait = None` only an already-delivered response event is considered (no
 /// delay for ordinary pages); `Some(duration)` waits for the event after a
@@ -1252,12 +1406,20 @@ pub(crate) async fn captured_pdf(
   watch: &PdfResponseWatch,
   wait: Option<Duration>,
 ) -> Option<(Vec<u8>, DocumentResponse)> {
-  let (request_id, document) = match wait {
+  let captured = match wait {
     Some(wait) => watch.seen_within(wait).await?,
     None => watch.current()?,
   };
-  let bytes = browser_document_pdf(page, &request_id, document.content_type.as_deref()).await?;
-  Some((bytes, document))
+  match captured {
+    CapturedPdf::Body { bytes, document } => Some((bytes, document)),
+    CapturedPdf::Pending {
+      request_id,
+      document,
+    } => {
+      let bytes = browser_document_pdf(page, &request_id, document.content_type.as_deref()).await?;
+      Some((bytes, document))
+    }
+  }
 }
 
 /// Deposit a PDF captured by the built-in browser for the PDF engine and ask
@@ -1548,41 +1710,364 @@ fn collect_child_frames(tree: &FrameTree, is_root: bool, out: &mut Vec<FrameId>)
   }
 }
 
+/// An out-of-process iframe target attached to the page's session.
+struct OopifTarget {
+  session_id: String,
+  frame_id: FrameId,
+  parent_frame_id: Option<FrameId>,
+}
+
+/// The CDP session a frame belongs to: the page's main session or an
+/// out-of-process iframe's own session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FrameSession {
+  Main,
+  Oopif(String),
+}
+
+/// A raw CDP command sent through the page's own session (`Page::execute`),
+/// used where the frame extractor works at the JSON level.
+#[derive(Debug)]
+struct RawCdpCommand {
+  method: &'static str,
+  params: serde_json::Value,
+}
+
+impl Serialize for RawCdpCommand {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    self.params.serialize(serializer)
+  }
+}
+
+impl chromiumoxide::Method for RawCdpCommand {
+  fn identifier(&self) -> chromiumoxide::types::MethodId {
+    self.method.into()
+  }
+}
+
+impl chromiumoxide::Command for RawCdpCommand {
+  type Response = serde_json::Value;
+}
+
+/// `Target.sendMessageToTarget` (deprecated, so absent from chromiumoxide's
+/// generated bindings) carries a JSON-encoded CDP command to a non-flattened
+/// target session such as an OOPIF.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendMessageToTargetParams {
+  session_id: String,
+  message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageToTargetReturns {}
+
+impl chromiumoxide::Method for SendMessageToTargetParams {
+  fn identifier(&self) -> chromiumoxide::types::MethodId {
+    "Target.sendMessageToTarget".into()
+  }
+}
+
+impl chromiumoxide::Command for SendMessageToTargetParams {
+  type Response = SendMessageToTargetReturns;
+}
+
+/// Sends CDP commands either on the page session or inside an OOPIF session,
+/// correlating non-flattened session replies from
+/// `Target.receivedMessageFromTarget` events by their inner command id.
+struct FrameCdp<'a> {
+  page: &'a chromiumoxide::Page,
+  received: Option<chromiumoxide::listeners::EventStream<EventReceivedMessageFromTarget>>,
+  next_id: u64,
+}
+
+impl FrameCdp<'_> {
+  async fn call(
+    &mut self,
+    session: &FrameSession,
+    method: &'static str,
+    params: serde_json::Value,
+  ) -> Result<serde_json::Value, String> {
+    match session {
+      FrameSession::Main => self
+        .page
+        .execute(RawCdpCommand { method, params })
+        .await
+        .map(|response| response.result)
+        .map_err(|error| error.to_string()),
+      FrameSession::Oopif(session_id) => {
+        let page = self.page;
+        let received = self
+          .received
+          .as_mut()
+          .ok_or_else(|| "OOPIF session stream is unavailable".to_string())?;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let message = serde_json::json!({
+          "id": id,
+          "method": method,
+          "params": params,
+        })
+        .to_string();
+        page
+          .execute(SendMessageToTargetParams {
+            session_id: session_id.clone(),
+            message,
+          })
+          .await
+          .map_err(|error| error.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+          let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+          if remaining.is_zero() {
+            return Err(format!(
+              "timed out waiting for {method} in an OOPIF session"
+            ));
+          }
+          let event = tokio::time::timeout(remaining, received.next())
+            .await
+            .map_err(|_| format!("timed out waiting for {method} in an OOPIF session"))?
+            .ok_or_else(|| "the OOPIF session event stream ended".to_string())?;
+          if event.session_id.as_ref() != session_id {
+            continue;
+          }
+          let Ok(reply) = serde_json::from_str::<serde_json::Value>(&event.message) else {
+            continue;
+          };
+          if reply.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+            continue;
+          }
+          if let Some(error) = reply.get("error") {
+            return Err(
+              error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("the OOPIF session command failed")
+                .to_string(),
+            );
+          }
+          return Ok(
+            reply
+              .get("result")
+              .cloned()
+              .unwrap_or(serde_json::Value::Null),
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Attach to the out-of-process iframe targets of the page's browser context
+/// through the Target domain. Each iframe target is attached in non-flattened
+/// mode from the page session, so its replies arrive as
+/// `Target.receivedMessageFromTarget` events and its commands travel through
+/// `Target.sendMessageToTarget`.
+async fn attach_oopifs(
+  page: &chromiumoxide::Page,
+) -> (
+  Vec<OopifTarget>,
+  Option<chromiumoxide::listeners::EventStream<EventReceivedMessageFromTarget>>,
+) {
+  let Ok(received) = page
+    .event_listener::<EventReceivedMessageFromTarget>()
+    .await
+  else {
+    return (Vec::new(), None);
+  };
+  let Ok(targets) = page.execute(GetTargetsParams::default()).await else {
+    return (Vec::new(), None);
+  };
+  let infos = targets.result.target_infos;
+  let page_target_id = page.target_id().inner();
+  // Every page in the shared browser gets a browser context of its own, so
+  // iframe targets in the page's context belong to this page.
+  let Some(context) = infos
+    .iter()
+    .find(|info| info.target_id.inner() == page_target_id)
+    .and_then(|info| info.browser_context_id.clone())
+  else {
+    return (Vec::new(), None);
+  };
+  let mut oopifs = Vec::new();
+  for info in &infos {
+    if info.r#type != "iframe"
+      || info
+        .browser_context_id
+        .as_ref()
+        .is_none_or(|id| id.inner() != context.inner())
+    {
+      continue;
+    }
+    let mut attach = AttachToTargetParams::new(info.target_id.clone());
+    attach.flatten = Some(false);
+    let Ok(attached) = page.execute(attach).await else {
+      continue;
+    };
+    oopifs.push(OopifTarget {
+      session_id: attached.result.session_id.as_ref().to_string(),
+      frame_id: FrameId::new(info.target_id.as_ref()),
+      parent_frame_id: info.parent_frame_id.clone(),
+    });
+  }
+  if oopifs.is_empty() {
+    return (Vec::new(), None);
+  }
+  (oopifs, Some(received))
+}
+
+/// Nesting depth of an OOPIF target among the attached iframe targets, so
+/// children are serialized before their parents.
+fn oopif_depth(target: &OopifTarget, oopifs: &[OopifTarget]) -> usize {
+  let mut depth = 0;
+  let mut parent = target.parent_frame_id.as_ref();
+  while let Some(frame_id) = parent {
+    let Some(upstream) = oopifs
+      .iter()
+      .find(|candidate| candidate.frame_id.inner() == frame_id.inner())
+    else {
+      break;
+    };
+    depth += 1;
+    parent = upstream.parent_frame_id.as_ref();
+    if depth > MAX_FRAMES {
+      break;
+    }
+  }
+  depth
+}
+
 /// Serialize a frame's body in an isolated world of that frame's own origin.
 /// The isolated world sees the frame's DOM and same-origin child documents;
 /// nested cross-origin frames come from `cross`, which already holds every
 /// descendant frame processed before this one.
 async fn serialize_frame(
-  page: &chromiumoxide::Page,
+  cdp: &mut FrameCdp<'_>,
+  session: &FrameSession,
   frame_id: &FrameId,
   cross: &BTreeMap<String, String>,
 ) -> Option<String> {
-  let world = page
-    .execute(CreateIsolatedWorldParams {
-      frame_id: frame_id.clone(),
-      world_name: Some("firecrawl-frame-extract".to_string()),
-      grant_univeral_access: Some(true),
-    })
+  let world = cdp
+    .call(
+      session,
+      "Page.createIsolatedWorld",
+      serde_json::json!({
+        "frameId": frame_id.as_ref(),
+        "worldName": "firecrawl-frame-extract",
+        "grantUniveralAccess": true,
+      }),
+    )
     .await
     .ok()?;
-  let mut params = EvaluateParams::new(flatten_script(Some(true), cross, true));
-  params.context_id = Some(world.result.execution_context_id);
-  params.return_by_value = Some(true);
-  params.await_promise = Some(true);
-  page
-    .evaluate_expression(params)
+  let context_id = world.get("executionContextId")?.as_i64()?;
+  let value = cdp
+    .call(
+      session,
+      "Runtime.evaluate",
+      serde_json::json!({
+        "contextId": context_id,
+        "expression": flatten_script(Some(true), cross, true),
+        "returnByValue": true,
+        "awaitPromise": true,
+      }),
+    )
     .await
-    .ok()
-    .and_then(|value| value.into_value::<Option<String>>().ok().flatten())
+    .ok()?;
+  value
+    .get("result")?
+    .get("value")?
+    .as_str()
+    .map(str::to_string)
+}
+
+/// Mark a frame owner element with its frame id in the parent document (in
+/// the main session or inside an OOPIF session).
+async fn mark_frame_owner(
+  cdp: &mut FrameCdp<'_>,
+  parent: &FrameSession,
+  frame_id: &FrameId,
+  frame_key: &str,
+  marked: &mut Vec<(FrameSession, i64)>,
+) -> bool {
+  let Ok(owner) = cdp
+    .call(
+      parent,
+      "DOM.getFrameOwner",
+      serde_json::json!({ "frameId": frame_id.as_ref() }),
+    )
+    .await
+  else {
+    return false;
+  };
+  let mut node_id = owner
+    .get("nodeId")
+    .and_then(serde_json::Value::as_i64)
+    .filter(|id| *id > 0);
+  if node_id.is_none()
+    && let Some(backend_node_id) = owner
+      .get("backendNodeId")
+      .and_then(serde_json::Value::as_i64)
+  {
+    let pushed = cdp
+      .call(
+        parent,
+        "DOM.pushNodesByBackendIdsToFrontend",
+        serde_json::json!({ "backendNodeIds": [backend_node_id] }),
+      )
+      .await
+      .ok();
+    node_id = pushed
+      .as_ref()
+      .and_then(|value| value.get("nodeIds"))
+      .and_then(|ids| ids.get(0))
+      .and_then(serde_json::Value::as_i64)
+      .filter(|id| *id > 0);
+  }
+  let Some(node_id) = node_id else {
+    return false;
+  };
+  if cdp
+    .call(
+      parent,
+      "DOM.setAttributeValue",
+      serde_json::json!({
+        "nodeId": node_id,
+        "name": FRAME_MARKER_ATTR,
+        "value": frame_key,
+      }),
+    )
+    .await
+    .is_ok()
+  {
+    marked.push((parent.clone(), node_id));
+    true
+  } else {
+    false
+  }
+}
+
+/// Remove the temporary frame markers from every document they were set in.
+async fn clear_frame_markers(cdp: &mut FrameCdp<'_>, marked: &[(FrameSession, i64)]) {
+  for (session, node_id) in marked {
+    let _ = cdp
+      .call(
+        session,
+        "DOM.removeAttribute",
+        serde_json::json!({ "nodeId": node_id, "name": FRAME_MARKER_ATTR }),
+      )
+      .await;
+  }
 }
 
 /// Cross-origin frame extraction over CDP: frame owner elements are marked
 /// with their frame id, every child frame's body is serialized in its own
 /// isolated world bottom-up, and the main-frame serializer inlines those
 /// bodies where `contentDocument` is blocked by the same-origin policy.
-/// Markers are removed before returning. Returns `None` when the frame tree
-/// cannot be read so the caller can fall back to the plain same-origin
-/// serializer.
+/// Out-of-process iframes (true cross-site frames) live in separate targets
+/// outside the page's frame tree; they are attached through the Target domain
+/// and serialized in their own sessions. Markers are removed before returning.
+/// Returns `None` when the frame tree cannot be read so the caller can fall
+/// back to the plain same-origin serializer.
 async fn extract_with_frames(page: &chromiumoxide::Page) -> Option<String> {
   // DOM.getDocument enables the DOM domain used by getFrameOwner /
   // setAttributeValue / removeAttribute below.
@@ -1593,55 +2078,98 @@ async fn extract_with_frames(page: &chromiumoxide::Page) -> Option<String> {
     .ok()?
     .result
     .frame_tree;
-  let mut ordered = Vec::new();
-  collect_child_frames(&tree, true, &mut ordered);
-  ordered.truncate(MAX_FRAMES);
+  let main_frame_id = tree.frame.id.clone();
+  let mut main_frames = Vec::new();
+  collect_child_frames(&tree, true, &mut main_frames);
+  main_frames.truncate(MAX_FRAMES);
 
-  let mut marked: Vec<NodeId> = Vec::new();
+  let (oopifs, received) = attach_oopifs(page).await;
+  let mut cdp = FrameCdp {
+    page,
+    received,
+    next_id: 1,
+  };
+  let mut marked: Vec<(FrameSession, i64)> = Vec::new();
   let mut serialized: BTreeMap<String, String> = BTreeMap::new();
-  if !ordered.is_empty() {
-    for frame_id in &ordered {
-      let Ok(owner) = page
-        .execute(GetFrameOwnerParams::new(frame_id.clone()))
-        .await
-      else {
-        continue;
-      };
-      let node_id = match owner.result.node_id.clone() {
-        Some(node_id) => Some(node_id),
-        None => page
-          .execute(DescribeNodeParams {
-            node_id: None,
-            backend_node_id: Some(owner.result.backend_node_id.clone()),
-            object_id: None,
-            depth: None,
-            pierce: None,
-          })
-          .await
-          .ok()
-          .map(|described| described.result.node.node_id),
-      };
-      let Some(node_id) = node_id else { continue };
-      let frame_key: String = frame_id.clone().into();
-      if page
-        .execute(SetAttributeValueParams::new(
-          node_id.clone(),
-          FRAME_MARKER_ATTR,
-          frame_key,
-        ))
-        .await
-        .is_ok()
-      {
-        marked.push(node_id);
+
+  // Frames inside each OOPIF's own process: enable the DOM domain, mark their
+  // owner elements inside the OOPIF document, and serialize them bottom-up.
+  for target in &oopifs {
+    let session = FrameSession::Oopif(target.session_id.clone());
+    let _ = cdp
+      .call(
+        &session,
+        "DOM.getDocument",
+        serde_json::json!({ "depth": 0 }),
+      )
+      .await;
+    let mut children = Vec::new();
+    if let Ok(result) = cdp
+      .call(&session, "Page.getFrameTree", serde_json::json!({}))
+      .await
+      && let Some(tree) = result
+        .get("frameTree")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<FrameTree>(value).ok())
+    {
+      collect_child_frames(&tree, true, &mut children);
+    }
+    children.truncate(MAX_FRAMES);
+    for frame_id in &children {
+      let key: String = frame_id.clone().into();
+      mark_frame_owner(&mut cdp, &session, frame_id, &key, &mut marked).await;
+    }
+    for frame_id in children.iter().rev() {
+      if let Some(html) = serialize_frame(&mut cdp, &session, frame_id, &serialized).await {
+        serialized.insert(frame_id.clone().into(), html);
       }
     }
-    // Children before parents: reversing pre-order guarantees every
-    // descendant is serialized before the frame that can contain it.
-    for frame_id in ordered.iter().rev() {
-      if let Some(html) = serialize_frame(page, frame_id, &serialized).await {
-        let frame_key: String = frame_id.clone().into();
-        serialized.insert(frame_key, html);
-      }
+  }
+
+  // Mark each OOPIF's owner element in the document that contains its
+  // iframe: the main frame, or a same-process frame / another OOPIF session
+  // identified by the target's parent frame id.
+  for target in &oopifs {
+    let key: String = target.frame_id.clone().into();
+    let parent = match target.parent_frame_id.as_ref() {
+      Some(parent) if parent.inner() == main_frame_id.inner() => FrameSession::Main,
+      Some(parent) => oopifs
+        .iter()
+        .find(|candidate| candidate.frame_id.inner() == parent.inner())
+        .map(|candidate| FrameSession::Oopif(candidate.session_id.clone()))
+        .unwrap_or(FrameSession::Main),
+      None => FrameSession::Main,
+    };
+    mark_frame_owner(&mut cdp, &parent, &target.frame_id, &key, &mut marked).await;
+  }
+
+  // Serialize each OOPIF root in its own session, children before parents.
+  let mut oopif_order: Vec<usize> = (0..oopifs.len()).collect();
+  oopif_order.sort_by_key(|&index| std::cmp::Reverse(oopif_depth(&oopifs[index], &oopifs)));
+  for index in oopif_order {
+    let target = &oopifs[index];
+    let key: String = target.frame_id.clone().into();
+    if serialized.contains_key(&key) {
+      continue;
+    }
+    let session = FrameSession::Oopif(target.session_id.clone());
+    if let Some(html) = serialize_frame(&mut cdp, &session, &target.frame_id, &serialized).await {
+      serialized.insert(key, html);
+    }
+  }
+
+  // Same-process child frames of the main target.
+  for frame_id in &main_frames {
+    let key: String = frame_id.clone().into();
+    mark_frame_owner(&mut cdp, &FrameSession::Main, frame_id, &key, &mut marked).await;
+  }
+  // Children before parents: reversing pre-order guarantees every descendant
+  // is serialized before the frame that can contain it.
+  for frame_id in main_frames.iter().rev() {
+    let key: String = frame_id.clone().into();
+    if let Some(html) = serialize_frame(&mut cdp, &FrameSession::Main, frame_id, &serialized).await
+    {
+      serialized.insert(key, html);
     }
   }
 
@@ -1650,9 +2178,16 @@ async fn extract_with_frames(page: &chromiumoxide::Page) -> Option<String> {
     Ok(value) => value.into_value::<Option<String>>().ok().flatten(),
     Err(_) => None,
   };
-  for node_id in marked {
-    let _ = page
-      .execute(RemoveAttributeParams::new(node_id, FRAME_MARKER_ATTR))
+  clear_frame_markers(&mut cdp, &marked).await;
+  // Detach the auto-attached OOPIF sessions so a later extraction on the
+  // same page receives fresh `Target.attachedToTarget` events.
+  for target in &oopifs {
+    let _ = cdp
+      .call(
+        &FrameSession::Main,
+        "Target.detachFromTarget",
+        serde_json::json!({ "sessionId": target.session_id }),
+      )
       .await;
   }
   html
@@ -3015,6 +3550,11 @@ mod tests {
             "text/html",
             "<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string(),
           )
+        } else if path == "/cross-site.html" {
+          (
+            "text/html",
+            "<html><body><p>CROSS-SITE-OOPIF-FRAME</p></body></html>".to_string(),
+          )
         } else {
           ("text/html", body.clone())
         };
@@ -3078,8 +3618,14 @@ mod tests {
       let (cross_origin_base, cross_server) =
         html_server("<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string()).await;
       let cross_origin_url = format!("{cross_origin_base}/frame.html");
+      // `localhost` and `127.0.0.1` are different sites, so Chrome puts this
+      // iframe in its own out-of-process iframe target (true cross-site OOPIF).
+      let cross_site_url = format!(
+        "{}/cross-site.html",
+        cross_origin_base.replace("127.0.0.1", "localhost")
+      );
       let page = format!(
-        "<html><body><main><h1>Frames</h1><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe></main></body></html>"
+        "<html><body><main><h1>Frames</h1><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe><iframe src=\"{cross_site_url}\"></iframe></main></body></html>"
       );
       let (base, same_server) = html_server(page).await;
       let url = format!("{base}/page.html");
@@ -3126,6 +3672,11 @@ mod tests {
         "cross-origin frame content missing: {}",
         result.html
       );
+      assert!(
+        result.html.contains("CROSS-SITE-OOPIF-FRAME"),
+        "cross-site OOPIF frame content missing: {}",
+        result.html
+      );
       assert!(result.html.contains("Frames"));
       assert!(
         !result.html.contains("data-fc-frame"),
@@ -3143,6 +3694,11 @@ mod tests {
         "{}",
         frames_off.html
       );
+      assert!(
+        !frames_off.html.contains("CROSS-SITE-OOPIF-FRAME"),
+        "{}",
+        frames_off.html
+      );
       assert!(frames_off.html.contains("Frames"));
       let sidecar_page = sidecar_page.expect("sidecar frame scrape");
       assert!(
@@ -3155,6 +3711,225 @@ mod tests {
         "sidecar cross-origin frame content missing: {}",
         sidecar_page.content
       );
+      assert!(
+        sidecar_page.content.contains("CROSS-SITE-OOPIF-FRAME"),
+        "sidecar cross-site OOPIF frame content missing: {}",
+        sidecar_page.content
+      );
+      assert!(
+        !sidecar_page.content.contains("data-fc-frame"),
+        "sidecar temporary frame marker leaked: {}",
+        sidecar_page.content
+      );
+    });
+  }
+
+  /// A local HTTP fixture serving one fixed body at every path, with a
+  /// request counter so tests can assert whether a second fetch happened.
+  async fn pdf_server(
+    body: Vec<u8>,
+    content_type: &'static str,
+  ) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+  ) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind pdf fixture");
+    let addr = listener.local_addr().expect("pdf fixture address");
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+      loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+          break;
+        };
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !raw.ends_with(b"\r\n\r\n") {
+          let received = match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(received) => received,
+          };
+          raw.extend_from_slice(&buf[..received]);
+        }
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let header = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+          body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+        let _ = socket.shutdown().await;
+      }
+    });
+    (format!("http://{addr}"), requests, task)
+  }
+
+  #[test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  fn built_in_browser_pdf_handoff_captures_the_original_pdf_live() {
+    run_live(|| async {
+      let config = live_config();
+      let pdf = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/parity/fx/parse-text.pdf"
+      ))
+      .expect("read fixture PDF");
+      let (base, requests, server) = pdf_server(pdf.clone(), "application/pdf").await;
+      // No `.pdf` suffix: the URL alone does not select the PDF engine, so
+      // the built-in browser loads it first and hands the captured bytes off.
+      let url = format!("{base}/doc");
+      let result = crate::scrape(
+        "live-browser-pdf".to_string(),
+        url.clone(),
+        ScrapeOptions {
+          timeout: Some(15_000),
+          formats: vec![firecrawl_types::options::Format::markdown()],
+          ..ScrapeOptions::default()
+        },
+        InternalOptions {
+          force_engine: vec![crate::meta::Engine::Playwright, crate::meta::Engine::Pdf],
+          ..InternalOptions::default()
+        },
+        &config,
+      )
+      .await;
+      let after_pipeline = requests.load(std::sync::atomic::Ordering::SeqCst);
+
+      // The Rust sidecar (`BrowserService`) uses the same PDF capture path.
+      let service =
+        crate::browser_service::BrowserService::new(&config, 1, false).expect("browser service");
+      let sidecar_page = service
+        .scrape(&crate::browser_service::BrowserRequest {
+          url: Some(url),
+          ..Default::default()
+        })
+        .await;
+      let after_sidecar = requests.load(std::sync::atomic::Ordering::SeqCst);
+      service.shutdown().await;
+      shutdown_browser().await;
+      server.abort();
+
+      assert_eq!(
+        after_pipeline, 1,
+        "the browser handoff must serve the PDF from captured bytes without a direct refetch"
+      );
+      let document = result.expect("live browser PDF handoff scrape");
+      let markdown = document.markdown.expect("PDF markdown");
+      assert!(markdown.contains("Quarterly Field Notes"), "{markdown}");
+      assert_eq!(
+        document.metadata.content_type.as_deref(),
+        Some("application/pdf")
+      );
+
+      assert_eq!(
+        after_sidecar, 2,
+        "the sidecar scrape fetches the PDF once through the browser"
+      );
+      let sidecar_page = sidecar_page.expect("sidecar PDF capture");
+      assert_eq!(sidecar_page.page_status_code, 200);
+      assert_eq!(
+        sidecar_page.content_type.as_deref(),
+        Some("application/pdf")
+      );
+      assert!(sidecar_page.content.is_empty());
+      let file = sidecar_page.file.expect("sidecar PDF file handoff");
+      let bytes = base64::engine::general_purpose::STANDARD
+        .decode(file.content.expect("sidecar file content"))
+        .expect("base64 PDF");
+      assert_eq!(bytes, pdf, "sidecar captured the original PDF bytes");
+      assert!(
+        sidecar_page
+          .response_headers
+          .as_ref()
+          .is_some_and(|headers| {
+            headers.iter().any(|(key, value)| {
+              key.eq_ignore_ascii_case("content-length") && value == &pdf.len().to_string()
+            })
+          }),
+        "sidecar response headers missing Content-Length: {:?}",
+        sidecar_page.response_headers
+      );
+    });
+  }
+
+  #[test]
+  #[ignore = "requires a local Chrome or Chromium"]
+  fn built_in_browser_frame_markers_are_removed_from_the_live_dom() {
+    run_live(|| async {
+      let config = live_config();
+      let (cross_origin_base, cross_server) =
+        html_server("<html><body><p>CROSS-ORIGIN-FRAME</p></body></html>".to_string()).await;
+      let cross_origin_url = format!("{cross_origin_base}/frame.html");
+      let cross_site_url = format!(
+        "{}/cross-site.html",
+        cross_origin_base.replace("127.0.0.1", "localhost")
+      );
+      let page_html = format!(
+        "<html><body><iframe src=\"/inner.html\"></iframe><iframe src=\"{cross_origin_url}\"></iframe><iframe src=\"{cross_site_url}\"></iframe></body></html>"
+      );
+      let (base, same_server) = html_server(page_html).await;
+      let url = format!("{base}/page.html");
+      let rules = ProxyRules::from_config(&config, &[]).expect("proxy rules");
+      let pool = BrowserPool::new(1, 2, 5_000);
+      let opened = pool
+        .open(
+          &rules,
+          PageSettings {
+            blocked_files: vec!["favicon.ico".to_string()],
+            ..PageSettings::default()
+          },
+          Duration::from_secs(15),
+        )
+        .await
+        .expect("open page");
+      let page = &opened.page;
+      apply_request_headers(page, None, false, &Url::parse(&url).expect("url"))
+        .await
+        .expect("request headers");
+      page.goto(url.as_str()).await.expect("navigate");
+      tokio::time::sleep(Duration::from_millis(300)).await;
+
+      let first = extract_content(page, Some(true))
+        .await
+        .expect("first extraction");
+      assert!(first.contains("SAME-ORIGIN-FRAME"), "{first}");
+      assert!(first.contains("CROSS-ORIGIN-FRAME"), "{first}");
+      assert!(first.contains("CROSS-SITE-OOPIF-FRAME"), "{first}");
+      assert!(!first.contains("data-fc-frame"), "{first}");
+      let dom = page
+        .content()
+        .await
+        .expect("live DOM after first extraction");
+      assert!(
+        !dom.contains("data-fc-frame"),
+        "temporary frame marker left in the live DOM: {dom}"
+      );
+
+      // A second extraction on the same page re-attaches the OOPIF target and
+      // leaves the DOM clean again.
+      let second = extract_content(page, Some(true))
+        .await
+        .expect("second extraction");
+      assert!(second.contains("CROSS-SITE-OOPIF-FRAME"), "{second}");
+      let dom = page
+        .content()
+        .await
+        .expect("live DOM after second extraction");
+      assert!(
+        !dom.contains("data-fc-frame"),
+        "temporary frame marker left in the live DOM: {dom}"
+      );
+
+      drop(opened);
+      pool.shutdown().await;
+      same_server.abort();
+      cross_server.abort();
     });
   }
 
