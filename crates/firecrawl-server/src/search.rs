@@ -21,7 +21,7 @@ use crate::controllers::validate_scrape_options;
 use crate::country::{ClientIp, check_country};
 use crate::middleware::{ApiError, AppJson};
 use crate::request_context::current;
-use crate::service::{SearchDispatchOptions, Service, installed_service};
+use crate::service::{SearchDispatchOptions, Service};
 use crate::state::{AppState, TEAM_ID};
 
 /// Result pages scraped at once. The original starts them all together; a
@@ -38,7 +38,7 @@ pub async fn search_controller(
   AppJson(body): AppJson<Value>,
 ) -> Result<Response, ApiError> {
   check_country(&state, &ip, &body)?;
-  let service = installed_service();
+  let service = state.service();
   let state_for_scrape = Arc::clone(&state);
   let service_for_scrape = service.clone();
   let scrape: ScrapeResultFn = Arc::new(move |url, options, retention| {

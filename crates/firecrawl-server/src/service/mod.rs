@@ -40,6 +40,7 @@ pub mod request_context;
 pub mod routes;
 pub mod search_providers;
 pub mod service;
+pub mod webhooks;
 pub mod workers;
 
 pub use bridge::{
@@ -101,6 +102,7 @@ pub use service::{
   installed_service, process_role, replace_service, run, run_process_stop, service,
   shutdown_service,
 };
+pub use webhooks::{deliver_webhook_event, spawn_webhook_event};
 pub use workers::{
   CancelSignal, RoleRegistry, Worker, WorkerError, WorkerRunEnv, WorkerSource, worker,
 };

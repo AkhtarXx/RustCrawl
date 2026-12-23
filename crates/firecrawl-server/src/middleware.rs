@@ -499,6 +499,13 @@ pub enum ApiError {
     code: &'static str,
     message: String,
   },
+  /// The same `{success:false, code, error}` shape with a runtime-provided
+  /// code, used by replaceable service modules (upload drivers).
+  CodedDynamic {
+    status: StatusCode,
+    code: String,
+    message: String,
+  },
   /// 500 with `code: "UNKNOWN_ERROR"` and the self-host contact message.
   Internal { message: String },
 }
@@ -634,6 +641,19 @@ impl IntoResponse for ApiError {
         *status,
         Json(ErrorResponse {
           code: Some(code.to_string()),
+          error: message.clone(),
+          ..ErrorResponse::plain(String::new())
+        }),
+      )
+        .into_response(),
+      Self::CodedDynamic {
+        status,
+        code,
+        message,
+      } => (
+        *status,
+        Json(ErrorResponse {
+          code: Some(code.clone()),
           error: message.clone(),
           ..ErrorResponse::plain(String::new())
         }),
