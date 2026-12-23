@@ -6,13 +6,13 @@ The [38-commit review](UPSTREAM-REVIEW.md) explains the changes since the previo
 
 ## Claim supported by the inventory
 
-**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **223/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
+**Most in-scope server source files have Rust implementations or replacements.** In the `apps/api/src` tree, 226 entries remained after excluding supporting artifacts and seven upstream-specific integration entries. Of those, **226/226** have a reimplementation or replacement. The entries are file paths, so several upstream files can map to one Rust module.
 
 | `apps/api/src` disposition | Paths |
 | --- | ---: |
-| Rust reimplementation | 167 |
+| Rust reimplementation | 170 |
 | Replacement with a corresponding runtime role | 56 |
-| Partial implementation | 3 |
+| Partial implementation | 0 |
 | Identified gap | 0 |
 | **In-scope total** | **226** |
 
@@ -20,15 +20,15 @@ A replacement can change observable behavior. For example, BullMQ on Redis is th
 
 ## Remaining gaps
 
-[Implementation and verification plan for the remaining 3 partial files](REMAINING-GAPS.md)
+[Implementation and verification record](REMAINING-GAPS.md)
 
-The gap-closure pass revisited the 79 open files recorded at revision `fead3eb` (3 gaps and 76 partial files). Of those, 76 moved to `reimplemented` and 3 remain `partial`; the file ledger now records 223/226 in-scope files with a Rust implementation or replacement and no identified gap rows.
+The gap-closure passes revisited the 79 open files recorded at revision `fead3eb` (3 gaps and 76 partial files). All 79 are now `reimplemented`; the file ledger records 226/226 in-scope files with a Rust implementation or replacement and no identified gap or partial rows.
 
 | Earlier status | Current status | Paths | What changed |
 | --- | --- | ---: | --- |
 | Gap | Reimplemented | 3 | FoundationDB transactional admission/promotion, backend registration/worker runtime, and worker loop. |
 | Partial | Reimplemented | 73 | Scrape hooks/engines/transformers, structured extraction and images, PDF/browser/OCR, LLM extraction/metering, search providers/routing, validation/types, request context, uploads, metrics, NuQ/FDB operations, and the wired service registries/modules. |
-| Partial | Partial | 3 | `service/modules.ts` (remaining limits/uploads/job_store/idempotency/webhooks module wiring), `service/request.ts` (crawl/batch/map translation) and `service/workers.ts` (worker-role registration). See the [remaining work ledger](REMAINING-GAPS.md). |
+| Partial | Reimplemented | 3 | `service/modules.ts` (limits/uploads/job_store/idempotency/webhooks module wiring), `service/request.ts` (crawl/batch/map/search translation) and `service/workers.ts` (worker-role registration and lifecycle). See the [residual caveats](REMAINING-GAPS.md). |
 
 ### NuQ and FoundationDB
 
@@ -43,7 +43,7 @@ cargo test --locked -p firecrawl-queue --features nuq-wire
 | Upstream source | Rust counterpart | Material difference |
 | --- | --- | --- |
 | [v2 API](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/controllers/v2) | [Axum routes](../crates/firecrawl-server/src/routes.rs), [controllers](../crates/firecrawl-server/src/controllers.rs), [request types](../crates/firecrawl-types/src/options.rs) | Validation and some error envelopes differ. Local upload storage has a smaller extension surface. |
-| [Scrape engines and transformers](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/scraper/scrapeURL) | [Waterfall](../crates/firecrawl-scrape/src/lib.rs), [transforms](../crates/firecrawl-scrape/src/transformers.rs), [core DOM](../crates/firecrawl-core/src/html.rs) | Native HTTP, Chromium, and HTML transforms are present. Contributed engines, hooks and scrape/parse service wiring are implemented; crawl/batch/map translation and some service modules remain partial. |
+| [Scrape engines and transformers](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/scraper/scrapeURL) | [Waterfall](../crates/firecrawl-scrape/src/lib.rs), [transforms](../crates/firecrawl-scrape/src/transformers.rs), [core DOM](../crates/firecrawl-core/src/html.rs) | Native HTTP, Chromium, and HTML transforms are present. Contributed engines, hooks, service modules, request translation and request context are implemented across all v2 endpoints; residual caveats are listed in the remaining-work ledger. |
 | [Playwright sidecar](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/playwright-service-ts) and [Go converter](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/go-html-to-md-service) | [Rust Chromium service](../crates/firecrawl-scrape/src/browser_service.rs), [Rust Markdown converter](../crates/firecrawl-scrape/src/markdown.rs) | Chromium remains an external executable. The Rust converter has different punctuation, emphasis, and table formatting rules. |
 | [PDF engine](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/scraper/scrapeURL/engines/pdf) | [PDF engine](../crates/firecrawl-scrape/src/pdf.rs), [native parser](../crates/firecrawl-core/src/parsers/pdf.rs), [OCR](../crates/firecrawl-scrape/src/ocr.rs) | Native parsing has bounded lopdf and Poppler text fallbacks, scanned and mixed-page OCR, and a shared upload/download extraction path. Incomplete direct downloads get one prefix-checked retry and browser-prefetch handoff recovery is wired; the fallback is lopdf, not isolated PDF.js. |
 | [Crawler](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/scraper/WebScraper) and [crawl state](https://github.com/firecrawl/firecrawl/blob/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab/apps/api/src/lib/crawl-state-store.ts) | [Crawler](../crates/firecrawl-crawler/src/crawler.rs), [sitemap](../crates/firecrawl-crawler/src/sitemap.rs), [Redis crawl state](../crates/firecrawl-queue/src/crawl_store.rs) | Discovery and crawl state have native paths. Recovery and status behavior depend on the port’s queue model. |

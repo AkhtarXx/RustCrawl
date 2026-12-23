@@ -5,8 +5,8 @@ integrated `main` branch contains two parallel gap-closure passes, integration
 fixes and expert-review hardening. Source inventory remains pinned to Firecrawl
 `2d4c814`. The previous ledger had 3 missing and 76 partial rows in
 `apps/api/src`; the updated [file ledger](upstream-file-ledger.csv) records
-**167 reimplementations, 56 replacements, 3 partial files and 0 gap rows**
-(223/226 implemented or replaced). [Remaining work ledger](REMAINING-GAPS.md)
+**170 reimplementations, 56 replacements, 0 partial files and 0 gap rows**
+(226/226 implemented or replaced). [Remaining work ledger](REMAINING-GAPS.md)
 
 ## Workstreams and scope
 
@@ -21,12 +21,19 @@ Phase 2 (12 worktrees from `c600863`): `svc-scrape`, `svc-context`,
 `verify-docs`. Each worktree wrote a report under `worktrees/reports/` with
 per-row status, files, commands and caveats.
 
+Phase 3 (11 worktrees from `a496959`): `svc-modules`, `svc-request`,
+`svc-workers`, `contributed-layers`, `proxy-redirect`, `oopif-pdf-live`,
+`fdb-misc`, `misc-gaps`, `replay-verify` (verification only, no commits), plus
+`validation-replay` and `network-format` to fix regressions found by the final
+replay. Reports are under `worktrees/reports/`.
+
 ## Verification
 
-- `cargo test --workspace --locked --no-fail-fast -j2`: **1,192 passed, 0
-  failed, 13 ignored** (exit 0) on the final integrated tree. (Phase-1 run:
-  1,101 passed; phase-2 pre-stack-fix run: 1,188 passed with
-  `service_core_wiring` debug-test threads overflowing the default 2 MiB stack.)
+- `cargo test --workspace --locked --no-fail-fast -j2`: **1,242 passed, 0
+  failed, 17 ignored** (exit 0, 58 suites) on the final phase-3 integrated
+  tree. (Phase-1 run: 1,101 passed; phase-2 pre-stack-fix run: 1,188 passed
+  with `service_core_wiring` debug-test threads overflowing the default 2 MiB
+  stack.)
   `.cargo/config.toml` now sets `RUST_MIN_STACK=16777216` for cargo-run test
   binaries; `service_core_wiring` passes 4/4 without an explicit environment
   override.
@@ -52,19 +59,27 @@ per-row status, files, commands and caveats.
   enqueue contract, direct `/v2/scrape`, FDB scrape job → worker → status,
   `/v2/crawl` completion + group completion, `/v2/batch/scrape` completion,
   and drained `/admin/ops/nuq-fdb-metrics` with worker counters
-  (`claimed=6 completed=6 sweeps=19 finish_failures=0`).
-- Live Chrome tests (built-in Chromium): **3 passed** — same-site cross-origin
-  frames (built-in + sidecar), screenshots/actions/action failure, raw text
-  pipeline. Tests run with a 64 MB thread and test-only runtime leak to avoid a
-  debug chromiumoxide drop stack overflow.
+  (`claimed=6 completed=6 sweeps=19 finish_failures=0`). Rerun after phase-3 (`--skip-build` on the
+  image built from the final tree, including the `svc-workers` binary
+  relocation/role dispatch and FDB batch rollback): **7/7 steps passed**
+  (`claimed=6 completed=6 sweeps=16 finish_failures=0`; logs in
+  `worktrees/reports/fdb-e2e-logs3/`).
+- Live Chrome tests (built-in Chromium): **6 passed, 0 failed** on the final
+  tree: screenshots/actions/action failure, same-origin + cross-origin + true
+  cross-site OOPIF frames (built-in + sidecar), live-DOM marker cleanup,
+  built-in Chrome PDF handoff capturing original PDF bytes (one HTTP request),
+  raw text pipeline and `network` format capture (all five `extensions.py`
+  scenarios). Tests run with a 64 MB thread and test-only runtime leak to avoid
+  a debug chromiumoxide drop stack overflow; leaked headless Chrome processes
+  were cleaned up manually afterwards.
 - Redis-backed ignored integration checks run locally: `/admin/ops/metrics`
   and admin route mount (1 passed), hosted upload local/fixture/S3-mock flow
   (2 passed), reconciler Redis repair/idempotence, worker/server metrics
   endpoints.
 
-Ignored tests (13): local Chrome tests (3), Poppler fallback (1), live RustXNG
+Ignored tests (17): local Chrome tests (6), Poppler fallback (1), live RustXNG
 (3), Redis-backed lease/reconciler/upload/metrics tests (5), internal child
-helper (1).
+helpers (2).
 
 ## Integration and review fixes
 
@@ -136,24 +151,92 @@ ignored) and formatting. Findings addressed before finalizing:
   best-effort compensation; contributed routes bypass core admission/body-limit/
   timing layers.
 
-## Remaining open rows (3 partial)
+## Phase-3 closure and residual findings
 
-1. `service/modules.ts` — limits, uploads, job_store, idempotency and webhooks
-   modules are not yet called by core controllers (auth, policy, billing and
-   messages are wired).
-2. `service/request.ts` — crawl, batch and map request translation still
-   bypasses the service request registry (scrape, parse and search are wired).
-3. `service/workers.ts` — worker-role registration is not yet used by core
-   worker/API startup.
+All three remaining partial rows are closed:
 
-Residual caveats on implemented rows (live R2/S3, Poppler/Tesseract, tiktoken,
-hosted billing, true cross-site OOPIF frames, live built-in-Chrome PDF handoff,
-`/v2/parse` ZDR forwarding, unmatched `/v2` 404 timing, queue-full live path,
-Sitemap typed cause, etc.) are listed in [REMAINING-GAPS.md](REMAINING-GAPS.md).
+1. `service/modules.ts` ? limits, uploads, job_store, idempotency and webhooks
+   modules are called by core controllers/parse; public-entry tests replace each
+   module and observe behavior. Residual: worker-side webhook events and worker
+   job recording bypass custom modules (default direct/queue behavior
+   preserved); `limits.team_concurrency`/`queue_backend` have no self-host core
+   consumer; the webhooks shutdown hook is not invoked.
+2. `service/request.ts` ? crawl, batch, map and search bodies now route through
+   `open_request`, contributed-field stripping, `translate_request`,
+   request-context scope and `finalize_response`, with router tests for each.
+3. `service/workers.ts` ? API, worker and reconciler binaries select and run
+   roles through the service role registry/lifecycle, support disabled/overridden
+   roles, drain active work on shutdown and run `process.stop` hooks.
+
+Other phase-3 closures:
+
+- **Contributed `/v2` routes** now receive core admission (503 + Retry-After),
+  body limits (10 MiB JSON, parse/upload exceptions) and single-count
+  `request_timing` metrics; custom non-`/v2` routes are unaffected.
+- **`PROXY_SERVER` redirects** are followed manually with local DNS validation
+  and metadata/IP blocking of every redirect hop; `max_redirects`, method/body/
+  header/referer and total-timeout semantics are preserved. Residual risk:
+  DNS answer changing between local validation and the trusted proxy's own
+  resolution.
+- **Browser:** true cross-site OOPIF frames are attached via CDP `Target`
+  sessions with isolated-world extraction and marker cleanup; built-in Chrome
+  PDF handoff captures the original PDF bytes via `Fetch` interception and is
+  verified live (one HTTP request). Live Chrome tests now cover OOPIF frames,
+  marker cleanup, built-in Chrome PDF handoff and the five `network` format
+  capture scenarios.
+- **FDB multi-chunk batch enqueue** preflights duplicates/caps across all chunks
+  and rolls back committed chunks with retries; terminal worker race or retry
+  exhaustion returns `RollbackIncomplete`. Native Linux Docker compile and live
+  E2E were rerun after these changes (see below).
+- **Misc gaps:** Sitemap typed `cause` retained; unmatched `/v2` 404/405 timing
+  labeled `unmatched` once; `/v2/parse` ZDR forwarded; DuckDuckGo offline metric
+  test; service search-provider telemetry and mode flags wired; queue-full
+  documented as no live self-host per-team queue path.
+- **Replay regressions fixed:** scheme-less URLs normalize to `http://`;
+  invalid URL/webhook `.url()`/`.regex()` failures use `invalid_format` so the
+  envelope renders `"Bad Request"`; `/v2/search` parse errors return
+  `400 {error:"Invalid request body"}` without `code`; batch
+  `ignoreInvalidURLs` partitions invalid URLs before per-URL validation.
+- **Network format regression fixed:** built-in/extended browser features now
+  declare `FeatureFlag::Network`, so `network` format requests select the
+  browser engine instead of returning `SCRAPING_ALL_ENGINES_FAILED` with no
+  engines tried.
+
+### Final replay verification (run on `a496959`, before the validation/network fixes)
+
+`replay-verify` built Linux x86_64 debug binaries from `a496959` and ran the
+local paired stack (original pinned image `ebb46a3` + Playwright, disposable
+Postgres/nuQ cron loop, Redis, RabbitMQ, Rust API/worker):
+
+- 74-case replay normal profile: **58/74** (baseline 65/74); source PDF + shared
+  Playwright profile: **65/74** (baseline 72/74). Seven new validation/envelope
+  regressions were identified (fixed afterwards by `validation-replay` with
+  unit/middleware/public-router tests; the paired replay was not rerun after
+  the fix).
+- `upgrade.py` **21/21**; `provider_contracts.py` **11/11**; `extensions.py`
+  **17/22** due to the `network` format engine-selection regression (fixed
+  afterwards by `network-format`, verified by live Chrome test covering the five
+  scenarios; full HTTP `extensions.py` not rerun).
+- `hardening.py`: accuracy 28/29, browser-c6 24/24, workflows all true;
+  concurrency stages hit 408 timeouts on the debug build (mixed-c8 62/64,
+  burst-c24 107/120, burst-c48 134/144). `repeat.py` results were dominated by
+  debug-build/host saturation (Rust 132/132/127/124; Original
+  113/144/144/57).
+- **TCP-confirmed 100k burst was not run**: no `a496959`/`1e12d9c` Cloudflare
+  burst Worker or 10-host archive exists (deployed workers pin older commits),
+  R2 API returns HTTP 403 because the OAuth token lacks R2 scope, and no safe
+  documented harness was available. Local single-replica loopback sanity runs
+  (not 100k, debug build, `somaxconn=4096`): pilot 1000/1000 valid both;
+  held-rust 10,000 peak / 6,400 TCP-confirmed / 2,095 valid + 7,905 503;
+  held-original 4,403 written / 3,840 confirmed / 3 valid. Raw results are in
+  `worktrees/reports/replay-verify/`.
 
 ## Final workspace test result
 
-`cargo test --workspace --locked --no-fail-fast -j2`: **1,192 passed, 0 failed,
-13 ignored** (exit 0). The 13 ignored tests are the local-Chrome, Poppler,
-live-RustXNG, Redis-backed integration and internal-child-helper suites listed
-above.
+`cargo test --workspace --locked --no-fail-fast -j2`: **1,242 passed, 0 failed,
+17 ignored** (exit 0, 58 test-result suites) on the final phase-3 merged tree.
+The 17 ignored tests are the local-Chrome (6), Poppler (1), live-RustXNG (3),
+Redis-backed integration (5) and internal-child-helper (2) suites listed above.
+`cargo fmt --all -- --check` is clean; inventory check verifies 1,599 entries
+with ledger counts 170 reimplemented / 56 replaced / 0 partial / 0 gap
+(226/226 in-scope).

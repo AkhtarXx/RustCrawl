@@ -55,11 +55,11 @@ This publishes the API on `127.0.0.1:13092` and starts a Redis-backed worker, a 
 | Search and extraction | Built-in RustXNG metasearch service (SearXNG-compatible JSON), SearXNG/DDG fallback, and OpenAI-compatible or Ollama model backends |
 | Job processing | Rust workers with BullMQ on Redis (default) or the optional FoundationDB NuQ backend and reconciler |
 
-The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 167 have a Rust reimplementation, 56 have a replacement, and 3 remain partial. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
+The audit covers **1,599 tracked upstream entries** at [Firecrawl 2d4c814](https://github.com/firecrawl/firecrawl/tree/2d4c8144b78d92ff6f83bb2a25f2563a20a7c7ab). Of **226 in-scope files under `apps/api/src`**, 170 have a Rust reimplementation and 56 have a replacement. The port also retains or adapts 15 files from Firecrawl’s existing native Rust crate. [How the files were counted and where each maps](docs/PORTING.md)
 
 ### Deployment status
 
-Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. The optional FoundationDB NuQ backend, provider extension layer and an independent bounded PDF fallback are implemented; service modules/request/worker-role wiring, true cross-site OOPIF frames and hosted S3/R2 upload verification remain open. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests)
+Redis readiness returned HTTP 503 during primary loss and recovered to HTTP 200. Two controlled Sentinel failovers preserved all completed and in-flight test documents with two workers. The shared team limit of five held in a separate two-worker test. The optional FoundationDB NuQ backend, provider extension layer, independent bounded PDF fallback, service modules/request/worker-role wiring, true cross-site OOPIF frames and live built-in-Chrome PDF handoff are implemented; hosted S3/R2 upload verification and a fresh 100k burst remain open. [Recovery and replica tests](docs/BENCHMARKS.md#recovery-and-replica-tests)
 
 ## Contributing and licensing
 
