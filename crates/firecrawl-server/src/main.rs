@@ -23,8 +23,22 @@ fn init_tracing(config: &Config) {
   tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+  let runtime = match tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .thread_stack_size(16 * 1024 * 1024)
+    .build()
+  {
+    Ok(runtime) => runtime,
+    Err(error) => {
+      eprintln!("failed to start async runtime: {error}");
+      std::process::exit(1);
+    }
+  };
+  runtime.block_on(async_main());
+}
+
+async fn async_main() {
   let config = Config::from_env();
   let telemetry = firecrawl_telemetry::init_telemetry(&config);
   if !telemetry.otel_enabled() {

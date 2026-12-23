@@ -430,13 +430,12 @@ async fn scrape_result(
   retention: &SearchScrapeRetention,
 ) -> ScrapeOutcome {
   // Persist the child retention settings into the scrape's internal options:
-  // `lockdown` restricts engine selection to cache-backed engines and the team
-  // id flows into the pipeline. ZDR is enforced on the stored search-scrape
-  // log records by `scrape_results_with_retention`; the self-host
-  // `InternalOptions` has no zero-data-retention field yet.
+  // `lockdown` restricts engine selection to cache-backed engines, the team
+  // id flows into the pipeline, and ZDR propagates to enrichment/SSL behavior.
   let internal = InternalOptions {
     team_id: retention.team_id().to_string(),
     lockdown: retention.lockdown,
+    zero_data_retention: retention.zero_data_retention,
     ..InternalOptions::default()
   };
   let scraped = crate::service::llm_providers::scope_llm(

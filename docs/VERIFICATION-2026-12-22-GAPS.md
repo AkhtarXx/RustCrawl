@@ -43,11 +43,16 @@ per-row status, files, commands and caveats.
   directions.
 - Live native FoundationDB E2E (`scripts/audit/fdb_e2e.py`, Linux amd64
   `firecrawl-api` + `firecrawl-worker` built with `fdb-native` against
-  disposable FDB 7.3.69 + Redis): **7/7 steps passed** — health/readiness,
-  duplicate enqueue contract, direct `/v2/scrape`, FDB scrape job →
-  worker → status, `/v2/crawl` completion + group completion,
-  `/v2/batch/scrape` completion, and drained `/admin/ops/nuq-fdb-metrics` with
-  worker counters (`claimed=6 completed=6 sweeps>=19 finish_failures=0`).
+  disposable FDB 7.3.69 + Redis): **7/7 steps passed** on the final merged tree
+  after fixing native-feature merge drift (duplicate `enqueue_job_if_absent`
+  and `add_jobs_atomic` return/type), adding `WORKER_OPS_HOST=0.0.0.0` for the
+  containerized worker ops endpoint, and giving the API/worker/reconciler
+  binaries a 16 MiB Tokio thread stack (debug async futures overflowed the
+  default 2 MiB stack on `/v2/scrape`). Steps: health/readiness, duplicate
+  enqueue contract, direct `/v2/scrape`, FDB scrape job → worker → status,
+  `/v2/crawl` completion + group completion, `/v2/batch/scrape` completion,
+  and drained `/admin/ops/nuq-fdb-metrics` with worker counters
+  (`claimed=6 completed=6 sweeps=19 finish_failures=0`).
 - Live Chrome tests (built-in Chromium): **3 passed** — same-site cross-origin
   frames (built-in + sidecar), screenshots/actions/action failure, raw text
   pipeline. Tests run with a 64 MB thread and test-only runtime leak to avoid a
@@ -105,6 +110,31 @@ helper (1).
 - Wired the browser-prefetch PDF handoff producer and CDP cross-origin iframe
   extraction; added `fdb_e2e.py` and configuration documentation updates
   (`.env.example`, `docs/CONFIGURATION.md`).
+
+## Final independent phase-2 review
+
+A read-only reviewer audited `c600863..087a377` plus the working-tree fixes
+(`worktrees/reports/review-phase2-final.md`). Confirmed clean: ledger counts
+(167/56/3/0), inventory check, full workspace suite (1,192 passed, 0 failed, 13
+ignored) and formatting. Findings addressed before finalizing:
+
+- Native FDB feature compile blocker at `087a377` (duplicate
+  `enqueue_job_if_absent`, `add_jobs_atomic` type/return) — fixed and verified
+  by the Docker native build + live E2E above.
+- `fdb_e2e.py` worker ops bind after security hardening — fixed with
+  `WORKER_OPS_HOST=0.0.0.0`.
+- `/v2/search` child scrapes now propagate `zero_data_retention` into
+  `InternalOptions`; ledger/docs wording corrected.
+- Service wiring claims narrowed to the actual entry points (engines/hooks/
+  modules/translation in `/v2/scrape` and `/v2/parse`; providers/retention/
+  context in `/v2/search`; crawl/batch/map only share auth/context).
+- `docs/CONFIGURATION.md` and `.env.example` aligned with security-hardening
+  behavior (`WORKER_OPS_*`, S3 validation/`ALLOW_INSECURE`, trust-proxy base
+  URL, FDB E2E status).
+- Disclosed residual caveats: redirects followed through `PROXY_SERVER` are not
+  locally DNS-validated (sync redirect policy); multi-chunk FDB batches use
+  best-effort compensation; contributed routes bypass core admission/body-limit/
+  timing layers.
 
 ## Remaining open rows (3 partial)
 

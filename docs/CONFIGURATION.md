@@ -58,11 +58,11 @@ The `date` filter for search includes both calendar bounds and excludes hits wit
 | `API_QUEUE_TIMEOUT_MS` | `5000` | Maximum API admission wait |
 | `BROWSER_MAX_QUEUED_PAGES` | `64` | Waiting page opens per browser process (`0` disables waiting) |
 | `BROWSER_QUEUE_TIMEOUT_MS` | `5000` | Maximum wait for a browser page slot, within the scrape's remaining browser budget |
-| `WORKER_PORT` | `3005` | Worker HTTP port for `/health`, `/liveness` and `/metrics`, bound to `HOST` (not published) |
+| `WORKER_PORT` | `3005` | Fallback worker ops port for `/health`, `/liveness` and `/metrics` (not published). Ops endpoints bind `WORKER_OPS_HOST` (default `127.0.0.1`), with `WORKER_OPS_PORT` override and optional `WORKER_OPS_TOKEN` bearer protection for `/metrics`. |
 
 When the API or browser waiting queue fills or an admission deadline expires, the caller receives HTTP 503 with `Retry-After`. Health and job-status routes bypass the scrape and search admission queue. The API admission wait precedes the request's scrape or search timeout.
 
-The worker and reconciler HTTP endpoints are unauthenticated and bind to `HOST` (default `localhost`); keep them on loopback or a private network.
+Worker and reconciler ops endpoints bind to `WORKER_OPS_HOST` (default `127.0.0.1`), with `WORKER_OPS_PORT` overriding the role port (`WORKER_PORT`/`NUQ_RECONCILER_WORKER_PORT`). `/health` and `/liveness` are unauthenticated and cheap; `/metrics` (and the reconciler's `/ready`) require `Authorization: Bearer $WORKER_OPS_TOKEN` when `WORKER_OPS_TOKEN` is set, and probe results are cached for about one second. Binding a non-loopback host without a token logs a warning.
 
 ### Feature backends
 
@@ -81,7 +81,7 @@ The worker and reconciler HTTP endpoints are unauthenticated and bind to `HOST` 
 | `WIKIPEDIA_ENTERPRISE_USERNAME` / `WIKIPEDIA_ENTERPRISE_PASSWORD` | unset | Scrapes Wikimedia sites through their Enterprise API (free account) |
 | `RESTRICTED_COUNTRIES` | unset | ISO codes whose callers may not send `headers` or `actions` |
 | `GEOIP_COUNTRY_DB` | unset (set in the image) | Country MMDB file `RESTRICTED_COUNTRIES` needs |
-| `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for `X-Forwarded-For` when resolving the caller's country; it does not gate `Host`/`X-Forwarded-Proto` use in `PARSE_UPLOAD_PUBLIC_BASE_URL` fallback |
+| `EXPRESS_TRUST_PROXY` | `0` | Reverse proxies in front of the API to trust for `X-Forwarded-For` country lookup and for `X-Forwarded-Proto`/`X-Forwarded-Host` when building the local parse-upload base URL fallback (`0` trusts only `Host`/scheme) |
 | `RUSTCRAWL_PDF_OUTPUT` | `markdown` | `source` uses source-order text for eligible text PDFs, up to 1,000 pages or the requested lower limit. Markdown preserves inferred headings and tables. OCR and fallback parsing use their own output. |
 | `OCR_LANGUAGES` | `eng` | Tesseract languages for scanned PDFs and raster images, e.g. `eng+urd` |
 | `IMAGE_OCR_ENABLED` | `false` | Enable local OCR for supported raster-image scrape URLs and parse uploads. Requires Tesseract and the requested language packs. |
@@ -143,7 +143,7 @@ storage driver:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PARSE_UPLOAD_REF_SECRET` | unset | HMAC-SHA256 secret for signed `uploadRef` values. `/v2/parse/upload-url` returns HTTP 503 with code `PARSE_UPLOAD_REF_SECRET_MISSING` when unset; upload-ref parses and direct uploads fail without it. Use the same value on every API replica. |
-| `PARSE_UPLOAD_PUBLIC_BASE_URL` | unset | Base URL for the `uploadUrl` returned by `/v2/parse/upload-url` when the `local` driver is selected (a trailing `/` is trimmed). When unset, the URL is built from `X-Forwarded-Proto` and `Host`, which are trusted regardless of `EXPRESS_TRUST_PROXY`. The `s3` driver returns its presigned endpoint URL instead. |
+| `PARSE_UPLOAD_PUBLIC_BASE_URL` | unset | Base URL for the `uploadUrl` returned by `/v2/parse/upload-url` when the `local` driver is selected (a trailing `/` is trimmed). When unset, the URL is built from `Host`; `X-Forwarded-Proto`/`X-Forwarded-Host` are honored only when `EXPRESS_TRUST_PROXY` is greater than zero. The `s3` driver returns its presigned endpoint URL instead. |
 | `PARSE_UPLOAD_STORAGE_DRIVER` | `local` | `local`, `s3`, or a host-registered external driver name (see below). |
 
 Staged uploads are limited to 50 MiB and upload references expire after ten
@@ -163,8 +163,8 @@ applies a ten-second deadline to each driver operation and retries transient
 object-store failures. The standalone API provides the `local` driver by
 default. Server startup rejects an explicitly selected driver if it has not
 been registered or if its configuration is incomplete; for the built-in S3
-driver the startup error is the generic upload-storage error, and missing or
-invalid S3 variables are only logged at debug level.
+driver the startup error names the missing or invalid `PARSE_UPLOAD_S3_*`
+variable.
 
 ### Built-in S3-compatible driver
 
@@ -175,9 +175,10 @@ Version 4:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PARSE_UPLOAD_S3_BUCKET` | required | Bucket name (rejects `/` and whitespace; other S3 charset rules are not enforced) |
-| `PARSE_UPLOAD_S3_REGION` | `us-east-1` | SigV4 region (`auto` for Cloudflare R2) |
-| `PARSE_UPLOAD_S3_ENDPOINT` | unset | Custom `http(s)` endpoint; enables path-style URLs (R2, MinIO, local mock). Plain `http` is accepted for any host, so use `https` unless the endpoint is trusted. |
+| `PARSE_UPLOAD_S3_BUCKET` | required | Bucket name (validated: 3-63 lowercase letters, digits, dots or hyphens, starting/ending alphanumeric, no `..`) |
+| `PARSE_UPLOAD_S3_REGION` | `us-east-1` | SigV4 region (`auto` for Cloudflare R2); validated as 1-64 lowercase letters, digits or hyphens |
+| `PARSE_UPLOAD_S3_ENDPOINT` | unset | Custom `http(s)` endpoint; enables path-style URLs (R2, MinIO, local mock). Non-loopback hosts must use `https` unless `PARSE_UPLOAD_S3_ALLOW_INSECURE=true`. |
+| `PARSE_UPLOAD_S3_ALLOW_INSECURE` | `false` | Allows plaintext `http` to non-loopback S3 endpoints (sends SigV4 credentials in clear text; avoid outside trusted networks) |
 | `PARSE_UPLOAD_S3_ACCESS_KEY_ID` | required | Access key id |
 | `PARSE_UPLOAD_S3_SECRET_ACCESS_KEY` | required | Secret access key (redacted in `Debug`) |
 | `PARSE_UPLOAD_S3_SESSION_TOKEN` | unset | Optional session token (query or signed headers) |
@@ -209,7 +210,7 @@ selected.
 | `NUQ_FDB_TIME_BUCKETS` | `16` | Time-bucket count (positive integer); must match the deployed queues. |
 | `NUQ_FDB_TIMEOUT_MS` | `2000` | FoundationDB operation timeout in milliseconds (positive integer); read by the API, worker and reconciler when they open the FDB backend. |
 | `NUQ_RECONCILER_INTERVAL_MS` | `60000` | `firecrawl-reconciler` loop interval in milliseconds (positive integer). |
-| `NUQ_RECONCILER_WORKER_PORT` | `3012` | `firecrawl-reconciler` HTTP port on `HOST` for unauthenticated `/health`, `/ready` and `/metrics`. |
+| `NUQ_RECONCILER_WORKER_PORT` | `3012` | Fallback `firecrawl-reconciler` ops port (see `WORKER_OPS_HOST`/`WORKER_OPS_PORT`/`WORKER_OPS_TOKEN`; `/ready` requires the token when set). |
 | `NUQ_FDB_DIAGNOSTIC_TIMEOUT_MS` | `2000` | Deadline for the `firecrawl-nuq-fdb` diagnostic executable only; not read by the worker. |
 
 Invalid or non-positive values fall back to the default for `NUQ_FDB_*`
@@ -222,8 +223,9 @@ queue instances, cached read-version health checks (one-second timeout,
 five-second cache), `firecrawl_nuq_fdb_*` and `nuq_fdb_queue_*` metrics, a
 periodic sweeper, and the key-protected `/admin/ops/nuq-fdb-metrics` route;
 `/health/readiness` checks FDB before Redis. The FDB worker serves `/health`,
-`/liveness` and `/metrics` on `WORKER_PORT`, bound to `HOST`; its `/metrics`
-handler queries FDB on each request. Other FDB timings (90-second lease,
+`/liveness` and `/metrics` on `WORKER_OPS_HOST:WORKER_OPS_PORT` (falling back
+to `WORKER_PORT`, default loopback), with `WORKER_OPS_TOKEN` protecting
+`/metrics` and a short metrics cache to limit backend work. Other FDB timings (90-second lease,
 15-second renew, one-second sweep, polling backoff and the five-minute maximum
 delay) are fixed constants.
 
@@ -231,11 +233,11 @@ The separate `firecrawl-reconciler` binary (build it with
 `cargo build --release --locked --bin firecrawl-reconciler`) drains the durable
 `crawl-job-done-repair` hash, reconciles team leases and runs the FDB queue
 sweep. Its loop interval defaults to 60 seconds and its HTTP endpoints
-`/health`, `/ready` and `/metrics` listen on `HOST` and
-`NUQ_RECONCILER_WORKER_PORT` (default `3012`); `/ready` checks the Redis crawl
-store and, when FDB is selected, FDB health, with a one-second deadline. A
-failure to bind the reconciler HTTP port is logged and the reconciliation loop
-still runs.
+`/health`, `/ready` and `/metrics` listen on `WORKER_OPS_HOST` and
+`WORKER_OPS_PORT` (falling back to `NUQ_RECONCILER_WORKER_PORT`, default
+`3012`); `/ready` checks the Redis crawl store and, when FDB is selected, FDB
+health, with a one-second deadline and one-second cache. A failure to bind the
+reconciler HTTP port is logged and the reconciliation loop still runs.
 
 The native diagnostic executable in `firecrawl-nuq-fdb` can check readiness,
 inspect a NuQ job snapshot, and exercise standalone and grouped enqueue, claim,
@@ -253,4 +255,7 @@ python scripts/audit/probe_nuq_fdb.py
 The probe creates a disposable FoundationDB cluster and stops it when it exits.
 Add `--with-original` after pulling the pinned image in the probe to exercise
 original-to-Rust and Rust-to-original queue interoperability. A live native
-API-to-worker HTTP end-to-end run against FDB remains unverified.
+API-to-worker HTTP end-to-end check (`python scripts/audit/fdb_e2e.py`) runs
+the Linux `fdb-native` binaries against disposable FDB + Redis and passes all
+7 steps (health, duplicate enqueue, `/v2/scrape`, FDB scrape job, `/v2/crawl`,
+`/v2/batch/scrape`, admin FDB metrics).

@@ -1836,11 +1836,13 @@ mod native {
               .map_err(map_core)
           }
         });
-        return tokio::time::timeout(self.deadline, run)
-          .await
-          .map_err(|_| DbError::Deadline)??;
+        return Ok(
+          tokio::time::timeout(self.deadline, run)
+            .await
+            .map_err(|_| DbError::Deadline)??,
+        );
       }
-      let mut out = Vec::with_capacity(jobs.len());
+      let mut out: Vec<EnqueuedJob> = Vec::with_capacity(jobs.len());
       for batch in batches {
         let batch_config = config.clone();
         let owner = owner.clone();
@@ -1874,26 +1876,6 @@ mod native {
         out.append(&mut results);
       }
       Ok(out)
-    }
-
-    /// Enqueue one job only when its id is not already stored in the queue.
-    /// The duplicate check and the enqueue run in one transaction, so racing
-    /// producers cannot overwrite the stored job or double-count groups.
-    /// Returns `Ok(false)` when the id already exists.
-    pub async fn enqueue_job_if_absent(
-      &self,
-      config: &QueueConfig,
-      job: NewJob,
-      gate: &Gate,
-    ) -> Result<bool, DbError> {
-      match self
-        .add_jobs_atomic(config, std::slice::from_ref(&job), gate)
-        .await
-      {
-        Ok(jobs) => Ok(!jobs.is_empty()),
-        Err(error) if error.is_duplicate_job() => Ok(false),
-        Err(error) => Err(error),
-      }
     }
 
     pub async fn enqueue_job(

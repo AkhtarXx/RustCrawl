@@ -344,6 +344,7 @@ def run(args):
             {
                 **common_env,
                 "HOST": "0.0.0.0",
+                "WORKER_OPS_HOST": "0.0.0.0",
                 "WORKER_PORT": "3005",
                 "MAX_CONCURRENT_JOBS": "4",
                 "NUM_WORKERS_PER_QUEUE": "2",
