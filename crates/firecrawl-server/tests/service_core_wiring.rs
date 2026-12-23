@@ -874,3 +874,473 @@ async fn service_messages_module_formats_internal_response_failure()
   assert!(error.contains("CUSTOM_CONTACT:"), "{error}");
   Ok(())
 }
+
+fn metric_sample(text: &str, series: &str) -> f64 {
+  let prefix = format!("{series} ");
+  text
+    .lines()
+    .find_map(|line| line.strip_prefix(&prefix))
+    .and_then(|value| value.trim().parse::<f64>().ok())
+    .unwrap_or(0.0)
+}
+
+fn metric_counter(text: &str, name: &str, labels: &str) -> f64 {
+  metric_sample(text, &format!("{name}{{{labels}}}"))
+}
+
+#[tokio::test]
+async fn contributed_v2_routes_apply_core_admission_body_limit_and_timing()
+-> Result<(), Box<dyn std::error::Error>> {
+  use axum::extract::FromRequest as _;
+  use axum::response::{IntoResponse, Json};
+  use firecrawl_server::service::{RouteDefinition, Routes};
+  use tokio::sync::oneshot;
+
+  let entered = Arc::new(AtomicUsize::new(0));
+  let entered_slow = Arc::clone(&entered);
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let slow = RouteDefinition::post(
+    "/v2/contributed-layers/slow",
+    move |_request: axum::extract::Request| {
+      let entered = Arc::clone(&entered_slow);
+      let release_rx = Arc::clone(&release_rx);
+      async move {
+        entered.fetch_add(1, Ordering::SeqCst);
+        if let Some(release) = release_rx.lock().ok().and_then(|mut slot| slot.take()) {
+          let _ = release.await;
+        }
+        Json(json!({"ok": true})).into_response()
+      }
+    },
+  )
+  .named("contributed-slow");
+
+  let echo = RouteDefinition::post(
+    "/v2/contributed-layers/echo",
+    |request: axum::extract::Request| async move {
+      match axum::Json::<Value>::from_request(request, &()).await {
+        Ok(axum::Json(value)) => Json(json!({"echo": value})).into_response(),
+        Err(rejection) => rejection.into_response(),
+      }
+    },
+  )
+  .named("contributed-echo");
+
+  let raw_calls = Arc::new(AtomicUsize::new(0));
+  let raw_calls_handler = Arc::clone(&raw_calls);
+  let raw = RouteDefinition::post(
+    "/v2/contributed-layers/raw",
+    move |request: axum::extract::Request| {
+      let raw_calls = Arc::clone(&raw_calls_handler);
+      async move {
+        match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+          Ok(bytes) => {
+            raw_calls.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"len": bytes.len()})).into_response()
+          }
+          Err(_) => (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
+        }
+      }
+    },
+  )
+  .named("contributed-raw");
+
+  let fail = RouteDefinition::get(
+    "/v2/contributed-layers/fail",
+    |_request: axum::extract::Request| async move {
+      (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"success": false, "code": "BAD_REQUEST", "error": "bad"})),
+      )
+        .into_response()
+    },
+  )
+  .named("contributed-fail");
+
+  let ongoing =
+    RouteDefinition::get(
+      "/v2/crawl/ongoing",
+      |_request: axum::extract::Request| async move {
+        Json(json!({"status": "ongoing"})).into_response()
+      },
+    )
+    .named("contributed-ongoing");
+
+  let custom = RouteDefinition::post(
+    "/custom/contributed-layers/echo",
+    |request: axum::extract::Request| async move {
+      let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+      Json(json!({"len": bytes.len()})).into_response()
+    },
+  )
+  .named("custom-echo");
+
+  let admin = RouteDefinition::get(
+    "/admin/contributed-layers/ping",
+    |_request: axum::extract::Request| async move { Json(json!({"admin": true})).into_response() },
+  )
+  .named("admin-ping");
+
+  let service = create_service(
+    ServiceConfig::new().extension(
+      Extension::new("contributed-layers").routes(
+        Routes::new()
+          .route(slow)
+          .route(echo)
+          .route(raw)
+          .route(fail)
+          .route(ongoing)
+          .route(custom)
+          .route(admin),
+      ),
+    ),
+    core_parts(),
+  )?;
+  let mut state = test_state().await?;
+  state.config.test_api_key = None;
+  state.config.bull_auth_key = Some("admin-key".into());
+  state.config.bull_auth_key_previous = None;
+  state.config.api_max_active_requests = 1;
+  state.config.api_max_queued_requests = 0;
+  state.config.api_queue_timeout_ms = 0;
+  let app = build_router_with_service(state, &service);
+
+  // Timing: successful contributed /v2 route records the histogram with the
+  // matched route label.
+  let ok_labels =
+    "version=\"v2\",method=\"POST\",route=\"/v2/contributed-layers/echo\",status=\"200\"";
+  let before = firecrawl_telemetry::render_prometheus();
+  let before_ok = metric_sample(
+    &before,
+    &format!("http_request_duration_seconds_count{{{ok_labels}}}"),
+  );
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/echo")
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(r#"{"hello":"world"}"#))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::OK);
+  let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+  let body: Value = serde_json::from_slice(&bytes)?;
+  assert_eq!(body["echo"]["hello"], "world");
+  let after = firecrawl_telemetry::render_prometheus();
+  let after_ok = metric_sample(
+    &after,
+    &format!("http_request_duration_seconds_count{{{ok_labels}}}"),
+  );
+  assert_eq!(after_ok - before_ok, 1.0, "success histogram delta");
+
+  // Timing: error responses record both the histogram and the error counter
+  // with the bounded code label, preserving the response body.
+  let error_labels = "version=\"v2\",method=\"GET\",route=\"/v2/contributed-layers/fail\",status=\"400\",code=\"BAD_REQUEST\"";
+  let error_hist_labels =
+    "version=\"v2\",method=\"GET\",route=\"/v2/contributed-layers/fail\",status=\"400\"";
+  let before = firecrawl_telemetry::render_prometheus();
+  let before_errors = metric_counter(&before, "http_request_errors_total", error_labels);
+  let before_hist = metric_sample(
+    &before,
+    &format!("http_request_duration_seconds_count{{{error_hist_labels}}}"),
+  );
+  let request = Request::builder()
+    .method(Method::GET)
+    .uri("/v2/contributed-layers/fail")
+    .body(Body::empty())?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+  let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+  assert!(String::from_utf8_lossy(&bytes).contains("BAD_REQUEST"));
+  let after = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_counter(&after, "http_request_errors_total", error_labels) - before_errors,
+    1.0,
+    "error counter delta"
+  );
+  assert_eq!(
+    metric_sample(
+      &after,
+      &format!("http_request_duration_seconds_count{{{error_hist_labels}}}")
+    ) - before_hist,
+    1.0,
+    "error histogram delta"
+  );
+
+  // Admission saturation: a slow contributed /v2 request holds the only
+  // active slot; another contributed /v2 request gets the core 503 envelope
+  // (also timed with the route label).
+  let slow_app = app.clone();
+  let slow_task = tokio::spawn(async move {
+    let request = Request::builder()
+      .method(Method::POST)
+      .uri("/v2/contributed-layers/slow")
+      .body(Body::empty())
+      .expect("slow request");
+    let response = slow_app.oneshot(request).await.expect("slow response");
+    response.status()
+  });
+  assert!(
+    wait_for(|| entered.load(Ordering::SeqCst) == 1).await,
+    "slow contributed handler did not start"
+  );
+  let saturated_labels =
+    "version=\"v2\",method=\"POST\",route=\"/v2/contributed-layers/echo\",status=\"503\"";
+  let saturated_error_labels = "version=\"v2\",method=\"POST\",route=\"/v2/contributed-layers/echo\",status=\"503\",code=\"other\"";
+  let before = firecrawl_telemetry::render_prometheus();
+  let before_saturated = metric_sample(
+    &before,
+    &format!("http_request_duration_seconds_count{{{saturated_labels}}}"),
+  );
+  let before_saturated_errors =
+    metric_counter(&before, "http_request_errors_total", saturated_error_labels);
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/echo")
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from("{}"))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+  assert_eq!(
+    response
+      .headers()
+      .get(header::RETRY_AFTER)
+      .and_then(|value| value.to_str().ok()),
+    Some("1")
+  );
+  let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+  assert!(String::from_utf8_lossy(&bytes).contains("API_OVERLOADED"));
+  let after = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_sample(
+      &after,
+      &format!("http_request_duration_seconds_count{{{saturated_labels}}}")
+    ) - before_saturated,
+    1.0,
+    "503 histogram delta"
+  );
+  assert_eq!(
+    metric_counter(&after, "http_request_errors_total", saturated_error_labels)
+      - before_saturated_errors,
+    1.0,
+    "503 error counter delta"
+  );
+
+  // Health/job-status routes bypass admission like core: a contributed
+  // shadow of `/v2/crawl/ongoing` still answers while the slot is held.
+  let bypass_labels = "version=\"v2\",method=\"GET\",route=\"/v2/crawl/ongoing\",status=\"200\"";
+  let before = firecrawl_telemetry::render_prometheus();
+  let before_bypass = metric_sample(
+    &before,
+    &format!("http_request_duration_seconds_count{{{bypass_labels}}}"),
+  );
+  let request = Request::builder()
+    .method(Method::GET)
+    .uri("/v2/crawl/ongoing")
+    .body(Body::empty())?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::OK);
+  let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+  assert!(String::from_utf8_lossy(&bytes).contains("ongoing"));
+  let after = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_sample(
+      &after,
+      &format!("http_request_duration_seconds_count{{{bypass_labels}}}")
+    ) - before_bypass,
+    1.0,
+    "bypassed status route histogram delta"
+  );
+
+  // Custom non-/v2 routes are unaffected: no admission while saturated, no
+  // 10 MiB JSON cap, and no core v2 timing series.
+  let custom_marker = "route=\"/custom/contributed-layers/echo\"";
+  assert!(
+    !firecrawl_telemetry::render_prometheus().contains(custom_marker),
+    "custom route should not have a core timing series before the request"
+  );
+  let big_custom = vec![b'x'; 11 * 1024 * 1024];
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/custom/contributed-layers/echo")
+    .body(Body::from(big_custom))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::OK);
+  let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+  let body: Value = serde_json::from_slice(&bytes)?;
+  assert_eq!(body["len"], 11 * 1024 * 1024);
+  assert!(
+    !firecrawl_telemetry::render_prometheus().contains(custom_marker),
+    "custom route should not be timed by the core v2 timing layer"
+  );
+
+  // Contributed admin routes keep admin auth and are not admission-gated.
+  let request = Request::builder()
+    .method(Method::GET)
+    .uri("/admin/contributed-layers/ping")
+    .body(Body::empty())?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+  let request = Request::builder()
+    .method(Method::GET)
+    .uri("/admin/contributed-layers/ping")
+    .header(header::AUTHORIZATION, "Bearer admin-key")
+    .body(Body::empty())?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::OK);
+
+  // Release the held slot.
+  let _ = release_tx.send(());
+  let slow_status = slow_task.await?;
+  assert_eq!(slow_status, StatusCode::OK);
+
+  // Oversized JSON > 10 MiB is rejected by the core body limit (status 413
+  // from the JSON extractor) and the rejection is timed with the route label.
+  let oversized_json = format!("{{\"pad\":\"{}\"}}", "a".repeat(10 * 1024 * 1024));
+  assert!(oversized_json.len() > 10 * 1024 * 1024);
+  let too_large_labels =
+    "version=\"v2\",method=\"POST\",route=\"/v2/contributed-layers/echo\",status=\"413\"";
+  let before = firecrawl_telemetry::render_prometheus();
+  let before_too_large = metric_sample(
+    &before,
+    &format!("http_request_duration_seconds_count{{{too_large_labels}}}"),
+  );
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/echo")
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(oversized_json))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  let after = firecrawl_telemetry::render_prometheus();
+  assert_eq!(
+    metric_sample(
+      &after,
+      &format!("http_request_duration_seconds_count{{{too_large_labels}}}")
+    ) - before_too_large,
+    1.0,
+    "413 histogram delta"
+  );
+
+  // Raw-body contributed handlers are bounded too: declared content-length
+  // rejects before the handler, and the limited body wrapper stops a raw read
+  // when the header is absent.
+  let oversized_raw = vec![b'x'; 10 * 1024 * 1024 + 1];
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/raw")
+    .header(header::CONTENT_LENGTH, oversized_raw.len().to_string())
+    .body(Body::from(oversized_raw.clone()))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  assert_eq!(
+    raw_calls.load(Ordering::SeqCst),
+    0,
+    "raw handler must not run for an oversized declared body"
+  );
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/raw")
+    .body(Body::from(oversized_raw))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  assert_eq!(
+    raw_calls.load(Ordering::SeqCst),
+    0,
+    "raw handler must not receive an oversized body"
+  );
+  let request = Request::builder()
+    .method(Method::POST)
+    .uri("/v2/contributed-layers/raw")
+    .body(Body::from("ok"))?;
+  let response = app.clone().oneshot(request).await?;
+  assert_eq!(response.status(), StatusCode::OK);
+  assert_eq!(raw_calls.load(Ordering::SeqCst), 1);
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn contributed_v2_routes_wait_for_admission_slot_when_queued()
+-> Result<(), Box<dyn std::error::Error>> {
+  use axum::response::{IntoResponse, Json};
+  use firecrawl_server::service::{RouteDefinition, Routes};
+  use tokio::sync::oneshot;
+
+  let entered = Arc::new(AtomicUsize::new(0));
+  let entered_slow = Arc::clone(&entered);
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let slow = RouteDefinition::post(
+    "/v2/contributed-layers/slow",
+    move |_request: axum::extract::Request| {
+      let entered = Arc::clone(&entered_slow);
+      let release_rx = Arc::clone(&release_rx);
+      async move {
+        entered.fetch_add(1, Ordering::SeqCst);
+        if let Some(release) = release_rx.lock().ok().and_then(|mut slot| slot.take()) {
+          let _ = release.await;
+        }
+        Json(json!({"ok": true})).into_response()
+      }
+    },
+  )
+  .named("contributed-slow");
+  let echo = RouteDefinition::post(
+    "/v2/contributed-layers/echo",
+    |_request: axum::extract::Request| async move { Json(json!({"ok": true})).into_response() },
+  )
+  .named("contributed-echo");
+  let service = create_service(
+    ServiceConfig::new().extension(
+      Extension::new("contributed-layers-wait").routes(Routes::new().route(slow).route(echo)),
+    ),
+    core_parts(),
+  )?;
+  let mut state = test_state().await?;
+  state.config.test_api_key = None;
+  state.config.api_max_active_requests = 1;
+  state.config.api_max_queued_requests = 1;
+  state.config.api_queue_timeout_ms = 5_000;
+  let app = build_router_with_service(state, &service);
+
+  let slow_app = app.clone();
+  let slow_task = tokio::spawn(async move {
+    let request = Request::builder()
+      .method(Method::POST)
+      .uri("/v2/contributed-layers/slow")
+      .body(Body::empty())
+      .expect("slow request");
+    let response = slow_app.oneshot(request).await.expect("slow response");
+    response.status()
+  });
+  assert!(
+    wait_for(|| entered.load(Ordering::SeqCst) == 1).await,
+    "slow contributed handler did not start"
+  );
+
+  let queued_app = app.clone();
+  let queued = tokio::spawn(async move {
+    let request = Request::builder()
+      .method(Method::POST)
+      .uri("/v2/contributed-layers/echo")
+      .header(header::CONTENT_TYPE, "application/json")
+      .body(Body::from("{}"))
+      .expect("queued request");
+    let response = queued_app.oneshot(request).await.expect("queued response");
+    response.status()
+  });
+  tokio::time::sleep(Duration::from_millis(100)).await;
+  assert!(
+    !queued.is_finished(),
+    "second contributed /v2 request should wait for an admission slot"
+  );
+
+  let _ = release_tx.send(());
+  let slow_status = slow_task.await?;
+  assert_eq!(slow_status, StatusCode::OK);
+  let queued_status = tokio::time::timeout(Duration::from_secs(2), queued).await??;
+  assert_eq!(queued_status, StatusCode::OK);
+  Ok(())
+}

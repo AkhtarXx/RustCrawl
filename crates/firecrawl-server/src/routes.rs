@@ -14,17 +14,24 @@
 //! path and method as a core route shadows that core route (the equivalent
 //! of upstream mounting extension routes before core's), and contributed
 //! middleware and the request-context middleware wrap the complete router.
-//! [`build_router`] builds the default service and delegates to it.
+//! Contributed `/v2` routes also receive the core layers: request timing,
+//! API-key auth, shared admission control (except health/job-status paths),
+//! and the JSON body limit (with the parse multipart/upload exceptions).
+//! Contributed `/admin` routes keep admin-key auth; other contributed routes
+//! are left to their extensions. [`build_router`] builds the default service
+//! and delegates to it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::RequestExt;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{MethodFilter, MethodRouter, get};
+use firecrawl_types::Config;
 use firecrawl_types::admission::Admission;
 
 use crate::controllers as c;
@@ -72,8 +79,45 @@ pub fn build_router_with_service(mut state: AppState, service: &Service) -> Rout
   let shadow = service.routes().shadow_set();
   state.service = Some(Arc::new(service.clone()));
   let state = Arc::new(state);
-  let core = core_router(state.clone(), &shadow);
-  let contributed = Arc::new(
+  let (admission, wait) = core_admission(&state.config);
+  let core = core_router(state.clone(), &shadow, Arc::clone(&admission), wait);
+  let contributed = contributed_route_table(service);
+  let app = crate::service::http::install_service_http_with_config(
+    core,
+    Arc::new(service.clone()),
+    Some(state.config.clone()),
+  );
+  let app = apply_contributed_v2_limits(app, Arc::clone(&contributed), admission, wait);
+  let app = app.layer(from_fn_with_state(
+    (state.clone(), Arc::clone(&contributed)),
+    contributed_route_auth_mw,
+  ));
+  let app = apply_contributed_v2_timing(app, contributed);
+  app
+    .fallback(not_found)
+    .layer(from_fn(describe_wrong_method))
+    .layer(from_fn(cors))
+    .with_state(state)
+}
+
+/// The shared v2 admission gate and its wait deadline, configured from the
+/// same `API_MAX_ACTIVE_REQUESTS` / `API_MAX_QUEUED_REQUESTS` /
+/// `API_QUEUE_TIMEOUT_MS` limits the core `/v2/scrape` and `/v2/search`
+/// routes use. Contributed `/v2` routes share this gate with those core
+/// routes so they count against the same per-replica capacity.
+pub(crate) fn core_admission(config: &Config) -> (Arc<Admission>, Duration) {
+  let admission = Arc::new(Admission::new(
+    config.api_max_active_requests,
+    config.api_max_queued_requests,
+  ));
+  let wait = Duration::from_millis(config.api_queue_timeout_ms);
+  (admission, wait)
+}
+
+type ContributedRouteTable = Arc<Vec<(RouteMethod, String)>>;
+
+pub(crate) fn contributed_route_table(service: &Service) -> ContributedRouteTable {
+  Arc::new(
     service
       .routes()
       .by_path()
@@ -81,21 +125,168 @@ pub fn build_router_with_service(mut state: AppState, service: &Service) -> Rout
       .flatten()
       .map(|(_, definition)| (definition.method, definition.path))
       .collect::<Vec<_>>(),
-  );
-  let app = crate::service::http::install_service_http_with_config(
-    core,
-    Arc::new(service.clone()),
-    Some(state.config.clone()),
-  );
-  let app = app.layer(from_fn_with_state(
-    (state.clone(), contributed),
-    contributed_route_auth_mw,
-  ));
-  app
-    .fallback(not_found)
-    .layer(from_fn(describe_wrong_method))
-    .layer(from_fn(cors))
-    .with_state(state)
+  )
+}
+
+fn matches_contributed_route(
+  routes: &[(RouteMethod, String)],
+  method: &Method,
+  path: &str,
+) -> bool {
+  routes.iter().any(|(route_method, pattern)| {
+    method_matches(*route_method, method) && path_matches(pattern, path)
+  })
+}
+
+fn is_v2_path(path: &str) -> bool {
+  path == "/v2" || path.starts_with("/v2/")
+}
+
+/// Health and job-status routes bypass the scrape/search admission queue in
+/// core; contributed routes for the same paths/methods bypass it too.
+fn admission_bypass_path(path: &str) -> bool {
+  path == "/health"
+    || path.starts_with("/health/")
+    || path == "/v2/health"
+    || path.starts_with("/v2/health/")
+    || path == "/v2/crawl/ongoing"
+    || path == "/v2/crawl/active"
+    || path == "/v2/concurrency-check"
+    || path == "/v2/team/queue-status"
+    || path_matches("/v2/crawl/{jobId}", path)
+    || path_matches("/v2/crawl/{jobId}/errors", path)
+    || path_matches("/v2/batch/scrape/{jobId}", path)
+    || path_matches("/v2/batch/scrape/{jobId}/errors", path)
+    || path_matches("/v2/scrape/{jobId}", path)
+}
+
+/// The core body-parser limit for a contributed `/v2` route, matching the
+/// core route exceptions: `/v2/parse` carries the 50 MB multipart upload cap
+/// plus framing, `/v2/parse/upload/:uploadId` PUT carries the raw 50 MB cap,
+/// and every other `/v2` route uses the 10 MB JSON cap.
+fn contributed_v2_body_limit(path: &str, method: &Method) -> Option<usize> {
+  if !is_v2_path(path) {
+    return None;
+  }
+  if path_matches("/v2/parse/upload/{uploadId}", path) && *method == Method::PUT {
+    return Some(parse::PARSE_UPLOAD_MAX_BYTES as usize);
+  }
+  if path == "/v2/parse" && *method == Method::POST {
+    return Some(PARSE_BODY_LIMIT);
+  }
+  Some(JSON_BODY_LIMIT)
+}
+
+/// Applies the core `/v2` body limit to a contributed route request. The
+/// `DefaultBodyLimit` extension covers axum extractors (`Json`, `Bytes`,
+/// `Multipart`, ...); the content-length check and limited body wrapper also
+/// cover extension handlers that read the raw request body directly.
+fn prepare_contributed_body_limit(
+  mut request: Request,
+  path: &str,
+  method: &Method,
+) -> Result<Request, Response> {
+  let Some(limit) = contributed_v2_body_limit(path, method) else {
+    return Ok(request);
+  };
+  let declared = request
+    .headers()
+    .get(header::CONTENT_LENGTH)
+    .and_then(|value| value.to_str().ok())
+    .and_then(|value| value.trim().parse::<u64>().ok());
+  if declared.is_some_and(|size| size > limit as u64) {
+    return Err(
+      crate::middleware::ApiError::Plain {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        message: "Request body is too large".to_string(),
+      }
+      .into_response(),
+    );
+  }
+  DefaultBodyLimit::max(limit).apply(&mut request);
+  Ok(request.with_limited_body())
+}
+
+#[derive(Clone)]
+struct ContributedLimitsState {
+  routes: ContributedRouteTable,
+  admission: Arc<Admission>,
+  wait: Duration,
+}
+
+/// Wraps the router with the contributed-route body limit and admission
+/// layers. Only matched contributed `/v2` routes are affected; core routes
+/// keep their own v2-router layers and non-`/v2` contributed routes are
+/// untouched.
+pub(crate) fn apply_contributed_v2_limits<S>(
+  app: Router<S>,
+  routes: ContributedRouteTable,
+  admission: Arc<Admission>,
+  wait: Duration,
+) -> Router<S>
+where
+  S: Clone + Send + Sync + 'static,
+{
+  app.layer(from_fn_with_state(
+    ContributedLimitsState {
+      routes,
+      admission,
+      wait,
+    },
+    contributed_v2_limits_mw,
+  ))
+}
+
+/// Wraps the router with the core request-timing middleware for matched
+/// contributed `/v2` routes. Core routes keep their own `v2_router` timing
+/// layer, so no route is timed twice.
+pub(crate) fn apply_contributed_v2_timing<S>(
+  app: Router<S>,
+  routes: ContributedRouteTable,
+) -> Router<S>
+where
+  S: Clone + Send + Sync + 'static,
+{
+  app.layer(from_fn_with_state(routes, contributed_v2_timing_mw))
+}
+
+async fn contributed_v2_timing_mw(
+  State(routes): State<ContributedRouteTable>,
+  req: Request,
+  next: Next,
+) -> Response {
+  let path = req.uri().path().to_string();
+  let method = req.method().clone();
+  if is_v2_path(&path) && matches_contributed_route(&routes, &method, &path) {
+    request_timing(req, next).await
+  } else {
+    next.run(req).await
+  }
+}
+
+async fn contributed_v2_limits_mw(
+  State(state): State<ContributedLimitsState>,
+  req: Request,
+  next: Next,
+) -> Response {
+  let path = req.uri().path().to_string();
+  let method = req.method().clone();
+  if !is_v2_path(&path) || !matches_contributed_route(&state.routes, &method, &path) {
+    return next.run(req).await;
+  }
+  let _slot = if admission_bypass_path(&path) {
+    None
+  } else {
+    let Some(slot) = state.admission.acquire(state.wait).await else {
+      return overloaded_response();
+    };
+    Some(slot)
+  };
+  let req = match prepare_contributed_body_limit(req, &path, &method) {
+    Ok(req) => req,
+    Err(response) => return response,
+  };
+  next.run(req).await
 }
 
 /// Core v2 auth middleware: the configured API-key check followed by the
@@ -180,15 +371,13 @@ async fn v2_auth_mw(State(state): State<Arc<AppState>>, mut req: Request, next: 
 /// under `/v2` or `/admin`, even when they shadow a core route. The service
 /// auth module still runs afterwards for `RouteAuth::Protected` routes.
 async fn contributed_route_auth_mw(
-  State((state, routes)): State<(Arc<AppState>, Arc<Vec<(RouteMethod, String)>>)>,
+  State((state, routes)): State<(Arc<AppState>, ContributedRouteTable)>,
   req: Request,
   next: Next,
 ) -> Response {
   let path = req.uri().path().to_string();
   let method = req.method();
-  let is_contributed = routes.iter().any(|(route_method, pattern)| {
-    method_matches(*route_method, method) && path_matches(pattern, &path)
-  });
+  let is_contributed = matches_contributed_route(&routes, method, &path);
   if is_contributed {
     if path == "/admin" || path.starts_with("/admin/") {
       let provided = crate::middleware::bearer_token(req.headers());
@@ -205,7 +394,7 @@ async fn contributed_route_auth_mw(
         }
         .into_response();
       }
-    } else if path.starts_with("/v2/")
+    } else if is_v2_path(&path)
       && !(method == Method::PUT && path.starts_with("/v2/parse/upload/"))
       && let Err(error) = crate::middleware::check_auth(&state.config, req.headers())
     {
@@ -216,17 +405,7 @@ async fn contributed_route_auth_mw(
 }
 
 fn method_matches(route_method: RouteMethod, method: &Method) -> bool {
-  route_method == RouteMethod::Any
-    || matches!(
-      (route_method, method.as_str()),
-      (RouteMethod::Get, "GET")
-        | (RouteMethod::Post, "POST")
-        | (RouteMethod::Put, "PUT")
-        | (RouteMethod::Delete, "DELETE")
-        | (RouteMethod::Patch, "PATCH")
-        | (RouteMethod::Head, "HEAD")
-        | (RouteMethod::Options, "OPTIONS")
-    )
+  route_method.matches(method)
 }
 
 fn path_matches(pattern: &str, actual: &str) -> bool {
@@ -244,7 +423,8 @@ fn path_matches(pattern: &str, actual: &str) -> bool {
 
 fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
   let state = Arc::new(state);
-  let core = core_router(state.clone(), shadow);
+  let (admission, wait) = core_admission(&state.config);
+  let core = core_router(state.clone(), shadow, admission, wait);
   core
     .fallback(not_found)
     .layer(from_fn(describe_wrong_method))
@@ -252,7 +432,12 @@ fn build_router_core(state: AppState, shadow: &ShadowSet) -> Router {
     .with_state(state)
 }
 
-fn core_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> {
+fn core_router(
+  state: Arc<AppState>,
+  shadow: &ShadowSet,
+  admission: Arc<Admission>,
+  wait: Duration,
+) -> Router<Arc<AppState>> {
   let mut router = Router::new();
   if !shadow.contains("/", RouteMethod::Get) {
     router = router.route("/", get(c::root_controller));
@@ -275,7 +460,7 @@ fn core_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>
     router = router.route("/health/readiness", get(c::readiness_controller));
   }
   router
-    .merge(v2_router(state.clone(), shadow))
+    .merge(v2_router(state.clone(), shadow, admission, wait))
     .merge(admin_router(state, shadow))
 }
 
@@ -302,14 +487,12 @@ where
 /// the parse upload routes carry their own (`multer`'s 50 MB file cap, the
 /// raw 50 MB PUT cap), which the original gets from those routes' dedicated
 /// body parsers instead of the global JSON one.
-fn v2_router(state: Arc<AppState>, shadow: &ShadowSet) -> Router<Arc<AppState>> {
-  let limits = &state.config;
-  let admission = Arc::new(Admission::new(
-    limits.api_max_active_requests,
-    limits.api_max_queued_requests,
-  ));
-  let wait = Duration::from_millis(limits.api_queue_timeout_ms);
-
+fn v2_router(
+  state: Arc<AppState>,
+  shadow: &ShadowSet,
+  admission: Arc<Admission>,
+  wait: Duration,
+) -> Router<Arc<AppState>> {
   let expensive = Router::new();
   let expensive = add_route(expensive, "/v2/scrape", |m| {
     if shadow.contains("/v2/scrape", RouteMethod::Post) {
@@ -541,18 +724,22 @@ async fn admitted(
   next: Next,
 ) -> Response {
   let Some(_slot) = admission.acquire(wait).await else {
-    return (
-      StatusCode::SERVICE_UNAVAILABLE,
-      [(header::RETRY_AFTER, "1")],
-      Json(serde_json::json!({
-        "success": false,
-        "code": "API_OVERLOADED",
-        "error": "This replica is at capacity. Retry after a short delay."
-      })),
-    )
-      .into_response();
+    return overloaded_response();
   };
   next.run(request).await
+}
+
+fn overloaded_response() -> Response {
+  (
+    StatusCode::SERVICE_UNAVAILABLE,
+    [(header::RETRY_AFTER, "1")],
+    Json(serde_json::json!({
+      "success": false,
+      "code": "API_OVERLOADED",
+      "error": "This replica is at capacity. Retry after a short delay."
+    })),
+  )
+    .into_response()
 }
 
 /// The `/admin/ops` routes, ported from `routes/admin.ts`: mounted only when
@@ -903,6 +1090,53 @@ mod tests {
         .and_then(|v| v.to_str().ok()),
       Some("*")
     );
+  }
+
+  #[test]
+  fn contributed_v2_policy_matches_core_exceptions() {
+    assert_eq!(
+      contributed_v2_body_limit("/v2/contributed/echo", &Method::POST),
+      Some(JSON_BODY_LIMIT)
+    );
+    assert_eq!(
+      contributed_v2_body_limit("/v2/parse", &Method::POST),
+      Some(PARSE_BODY_LIMIT)
+    );
+    assert_eq!(
+      contributed_v2_body_limit("/v2/parse/upload/abc", &Method::PUT),
+      Some(parse::PARSE_UPLOAD_MAX_BYTES as usize)
+    );
+    assert_eq!(
+      contributed_v2_body_limit("/v2/parse/upload/abc", &Method::GET),
+      Some(JSON_BODY_LIMIT)
+    );
+    assert_eq!(
+      contributed_v2_body_limit("/admin/contributed/ping", &Method::GET),
+      None
+    );
+    assert_eq!(
+      contributed_v2_body_limit("/custom/echo", &Method::POST),
+      None
+    );
+
+    assert!(admission_bypass_path("/health"));
+    assert!(admission_bypass_path("/health/readiness"));
+    assert!(admission_bypass_path("/v2/crawl/ongoing"));
+    assert!(admission_bypass_path(
+      "/v2/crawl/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3"
+    ));
+    assert!(admission_bypass_path(
+      "/v2/crawl/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3/errors"
+    ));
+    assert!(admission_bypass_path(
+      "/v2/batch/scrape/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3"
+    ));
+    assert!(admission_bypass_path(
+      "/v2/scrape/0193a2b0-8f6c-7cc7-8c47-b5e7f4a1d2b3"
+    ));
+    assert!(admission_bypass_path("/v2/team/queue-status"));
+    assert!(!admission_bypass_path("/v2/scrape"));
+    assert!(!admission_bypass_path("/v2/contributed/echo"));
   }
 
   #[test]
