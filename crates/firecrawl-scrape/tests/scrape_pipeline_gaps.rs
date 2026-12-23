@@ -2064,3 +2064,110 @@ async fn model_timeout_before_after_primary_and_engine_deadline() {
   ));
   clear_globals();
 }
+
+#[tokio::test]
+async fn network_format_selects_network_capable_engine_and_preserves_capture() {
+  use firecrawl_types::document::NetworkResponse;
+  use firecrawl_types::options::NetworkOptions;
+
+  let _guard = TEST_LOCK.lock().await;
+  clear_globals();
+  let config = base_config();
+  let non_network_calls = Arc::new(AtomicUsize::new(0));
+  let network_calls = Arc::new(AtomicUsize::new(0));
+
+  // A higher-quality engine without network support must be dropped by the
+  // network candidate filter; otherwise it would win the waterfall and the
+  // request would fail with no network output.
+  engine_registry::register(ok_html_engine(
+    "custom;fast",
+    100,
+    &[FeatureFlag::UseFastMode],
+    "<html><body>wrong engine</body></html>",
+    Arc::clone(&non_network_calls),
+  ));
+
+  let calls = Arc::clone(&network_calls);
+  engine_registry::register(ContributedEngine::new(
+    "custom;network",
+    10,
+    [FeatureFlag::Network],
+    scrape_fn(move |meta, _attempt| {
+      calls.fetch_add(1, Ordering::SeqCst);
+      let captured = if meta.options.has_format("markdown") {
+        vec![NetworkResponse {
+          url: "https://example.com/data/stock".to_string(),
+          status: 200,
+          content_type: Some("application/json".to_string()),
+          body: "{\"n\":137}".to_string(),
+          encoding: "utf8".to_string(),
+        }]
+      } else {
+        Vec::new()
+      };
+      let url = meta.url.clone();
+      Box::pin(async move {
+        Ok(EngineScrapeResult {
+          url,
+          html: "<html><body><main><h1>Fixture</h1><p>Count 137</p></main></body></html>"
+            .to_string(),
+          status_code: 200,
+          network: Some(captured),
+          ..EngineScrapeResult::default()
+        })
+      })
+    }),
+  ));
+
+  let network_format = Format::Network(NetworkOptions {
+    urls: vec!["https://example.com/data/*".to_string()],
+  });
+  let document = scrape(
+    "network-combined".to_string(),
+    "https://example.com/".to_string(),
+    ScrapeOptions {
+      formats: vec![Format::markdown(), network_format.clone()],
+      timeout: Some(5_000),
+      ..ScrapeOptions::default()
+    },
+    InternalOptions::default(),
+    &config,
+  )
+  .await
+  .expect("combined network scrape must not fail with empty engines");
+  assert_eq!(non_network_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(network_calls.load(Ordering::SeqCst), 1);
+  let network = document.network.expect("captured network responses");
+  assert_eq!(network.len(), 1);
+  assert_eq!(network[0].url, "https://example.com/data/stock");
+  assert_eq!(network[0].status, 200);
+  assert_eq!(network[0].encoding, "utf8");
+  assert_eq!(network[0].body, "{\"n\":137}");
+  assert!(
+    document
+      .markdown
+      .as_deref()
+      .is_some_and(|markdown| markdown.contains("Count 137"))
+  );
+
+  // Network-only requests succeed with an empty capture array and no
+  // Markdown, matching the capture-empty scenario.
+  let document = scrape(
+    "network-empty".to_string(),
+    "https://example.com/".to_string(),
+    ScrapeOptions {
+      formats: vec![network_format],
+      timeout: Some(5_000),
+      ..ScrapeOptions::default()
+    },
+    InternalOptions::default(),
+    &config,
+  )
+  .await
+  .expect("network-only scrape with no matches must succeed");
+  assert_eq!(non_network_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(network_calls.load(Ordering::SeqCst), 2);
+  assert_eq!(document.network, Some(Vec::new()));
+  assert!(document.markdown.is_none());
+  clear_globals();
+}

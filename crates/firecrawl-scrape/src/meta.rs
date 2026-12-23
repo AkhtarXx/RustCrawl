@@ -268,8 +268,8 @@ impl Engine {
   }
 
   /// Builds the descriptor used by selection and metadata reporting. The
-  /// built-in Playwright browser additionally serves actions, screenshots
-  /// and rendering controls.
+  /// built-in Playwright browser (and the extended Rust sidecar) additionally
+  /// serves actions, screenshots, rendering controls and network capture.
   pub fn descriptor(self, built_in_browser: bool) -> EngineDescriptor {
     let spec = self.spec();
     let features: BTreeSet<FeatureFlag> = if self == Engine::Playwright && built_in_browser {
@@ -299,7 +299,8 @@ impl Engine {
   /// Whether the engine supports `flag` per its **static** spec. The
   /// fallback-list selection uses [`select_fallback_list`]'s deployment
   /// view instead, which additionally credits the built-in browser's
-  /// actions/screenshots to the Playwright engine.
+  /// actions, screenshots, rendering controls and network capture to the
+  /// Playwright engine.
   pub fn supports(self, flag: FeatureFlag) -> bool {
     self.spec().features.contains(&flag)
   }
@@ -378,10 +379,11 @@ pub struct EngineMetadata {
   pub contributed: bool,
 }
 
-/// The Playwright engine's feature set when the built-in CDP engine serves
-/// it: the upstream spec plus the actions, screenshots and rendering controls
-/// the built-in implementation runs itself. The microservice client keeps
-/// the upstream spec exactly.
+/// The Playwright engine's feature set when the built-in CDP engine or the
+/// extended Rust browser sidecar serves it: the upstream spec plus the
+/// actions, screenshots, rendering controls and network capture the extended
+/// implementation runs itself. The base microservice client keeps the
+/// upstream spec exactly.
 const PLAYWRIGHT_BUILT_IN_FEATURES: &[FeatureFlag] = &[
   FeatureFlag::WaitFor,
   FeatureFlag::WaitForSelector,
@@ -390,6 +392,7 @@ const PLAYWRIGHT_BUILT_IN_FEATURES: &[FeatureFlag] = &[
   FeatureFlag::DismissOverlays,
   FeatureFlag::IncludeFrames,
   FeatureFlag::SkipTlsVerification,
+  FeatureFlag::Network,
   FeatureFlag::Actions,
   FeatureFlag::Screenshot,
   FeatureFlag::ScreenshotFullScreen,
@@ -1582,6 +1585,41 @@ mod tests {
   }
 
   #[test]
+  fn network_format_selects_only_network_capable_browser_engines() {
+    // The built-in/extended Playwright engine captures browser network
+    // responses; Fetch does not, so the network flag must drop it.
+    let built_in = select_fallback_list(
+      &flags(&[FeatureFlag::Network, FeatureFlag::WaitFor]),
+      &[],
+      &[Engine::Playwright, Engine::Fetch],
+      true,
+    );
+    assert_eq!(built_in.len(), 1);
+    assert_eq!(built_in[0].engine, Engine::Playwright);
+    assert!(
+      !built_in[0]
+        .unsupported_features
+        .contains(&FeatureFlag::Network)
+    );
+
+    // The base microservice spec does not declare network capture (the
+    // sidecar negotiates it at runtime); without an extended browser or a
+    // contributed network engine, selection fails closed instead of routing
+    // the request to an engine that cannot capture responses.
+    let base = select_fallback_list(
+      &flags(&[FeatureFlag::Network, FeatureFlag::WaitFor]),
+      &[],
+      &[Engine::Playwright, Engine::Fetch],
+      false,
+    );
+    assert!(base.is_empty());
+
+    let fetch_only =
+      select_fallback_list(&flags(&[FeatureFlag::Network]), &[], &[Engine::Fetch], true);
+    assert!(fetch_only.is_empty());
+  }
+
+  #[test]
   fn feature_flags_built_from_options() {
     let options = ScrapeOptions {
       wait_for: firecrawl_types::options::WaitFor::Milliseconds(5_000),
@@ -1798,14 +1836,98 @@ mod tests {
 
     let microservice = Engine::Playwright.descriptor(false);
     assert!(!microservice.features.contains(&FeatureFlag::Actions));
+    assert!(!microservice.features.contains(&FeatureFlag::Network));
     let built_in = Engine::Playwright.descriptor(true);
     assert!(built_in.features.contains(&FeatureFlag::Actions));
+    assert!(built_in.features.contains(&FeatureFlag::Network));
     assert!(
       built_in
         .features
         .contains(&FeatureFlag::ScreenshotFullScreen)
     );
     assert!(built_in.features.contains(&FeatureFlag::WaitForSelector));
+    assert!(!fetch.features.contains(&FeatureFlag::Network));
+  }
+
+  #[test]
+  fn fallback_list_selects_playwright_for_network_format_in_extended_deployments() {
+    use firecrawl_types::options::{NetworkOptions, WaitFor};
+
+    let network = Format::Network(NetworkOptions {
+      urls: vec!["https://example.com/api/*".to_string()],
+    });
+    let mut config = firecrawl_types::Config::from_env();
+    config.image_ocr_enabled = false;
+    config.wikipedia_enterprise_username = None;
+    config.wikipedia_enterprise_password = None;
+    config.forced_engine_domains = None;
+
+    // The bundled Compose sidecar endpoint is the extended Rust browser
+    // service, so it is credited with network capture like the local browser.
+    config.playwright_microservice_url = Some("http://playwright-service:3000/scrape".to_string());
+    for formats in [
+      vec![Format::markdown(), network.clone()],
+      vec![network.clone()],
+    ] {
+      let options = ScrapeOptions {
+        formats,
+        wait_for: WaitFor::Selector("#loaded".to_string()),
+        ..ScrapeOptions::default()
+      };
+      let meta = ScrapeMeta::new_with_config(
+        "network-job".to_string(),
+        "https://example.com".to_string(),
+        options,
+        InternalOptions::default(),
+        &config,
+      );
+      let list = meta.fallback_list(&config).expect("fallback list");
+      let names: Vec<&str> = list.iter().map(|entry| entry.engine.as_str()).collect();
+      assert_eq!(names, vec!["playwright"]);
+      assert!(!list[0].unsupported_features.contains(&FeatureFlag::Network));
+    }
+
+    // The built-in local CDP browser is the normal self-hosted browser
+    // deployment and captures network responses itself.
+    config.playwright_microservice_url = None;
+    let mut local_meta = ScrapeMeta::new(
+      "network-local-job".to_string(),
+      "https://example.com".to_string(),
+      ScrapeOptions {
+        formats: vec![Format::markdown(), network.clone()],
+        wait_for: WaitFor::Selector("#loaded".to_string()),
+        ..ScrapeOptions::default()
+      },
+      InternalOptions::default(),
+    );
+    local_meta.local_browser = true;
+    let list = local_meta.fallback_list(&config).expect("fallback list");
+    let names: Vec<&str> = list.iter().map(|entry| entry.engine.as_str()).collect();
+    assert_eq!(names, vec!["playwright"]);
+    assert!(!list[0].unsupported_features.contains(&FeatureFlag::Network));
+
+    // An upstream/base Playwright sidecar keeps the upstream spec without
+    // network capture, and Fetch cannot capture subresources: selection
+    // fails closed with no candidates rather than silently degrading.
+    config.playwright_microservice_url = Some("http://localhost:3003/scrape".to_string());
+    let options = ScrapeOptions {
+      formats: vec![Format::markdown(), network],
+      wait_for: WaitFor::Selector("#loaded".to_string()),
+      ..ScrapeOptions::default()
+    };
+    let base_meta = ScrapeMeta::new_with_config(
+      "network-base-job".to_string(),
+      "https://example.com".to_string(),
+      options,
+      InternalOptions::default(),
+      &config,
+    );
+    assert!(
+      base_meta
+        .fallback_list(&config)
+        .expect("fallback list")
+        .is_empty()
+    );
   }
 
   fn test_descriptor(
