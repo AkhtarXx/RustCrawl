@@ -8,9 +8,11 @@ use crate::ops::{
   terminal_accounting, try_complete_group,
 };
 use crate::queue::{
-  Gate, JobOptions, KeyGate, NewJob, OutcomeKind, QueueConfig, TakeOutcome, add_jobs_batch_core,
-  finish_or_fail_core, group_any_job_core, group_jobs_core, group_numeric_stats_core, prepare_jobs,
-  read_job_core, remove_job_core, split_batches, take_from_shard_core,
+  AtomicEnqueueError, AtomicEnqueueRunner, EnqueuedJob, Gate, JobOptions, KeyGate, NewJob,
+  OutcomeKind, PreparedJob, QueueConfig, RollbackOutcome, TakeOutcome, add_jobs_atomic_core,
+  add_jobs_batch_core, finish_or_fail_core, group_any_job_core, group_jobs_core,
+  group_numeric_stats_core, preflight_enqueue_core, prepare_jobs, read_job_core, remove_job_core,
+  rollback_enqueued_core, split_batches, take_from_shard_core,
 };
 use crate::sweeper::{
   SWEEP_LOCK_TTL_MS, finish_group_cancel_task_core, process_backlog_timeout_core,
@@ -18,7 +20,7 @@ use crate::sweeper::{
   process_group_finish_task_core, process_job_expiry_batch_core, process_key_raise_task_core,
   process_team_raise_task_core, try_acquire_lock_core,
 };
-use crate::tx::{Error, MockTx, TxContext};
+use crate::tx::{Error, MockTx, Tx, TxContext};
 use firecrawl_queue::nuq_wire::{
   COUNTABLE, CRAWL_GATED, Entry, GATED, GROUP_ACCOUNTED, GroupMeta, GroupStatus, JobMeta,
   JobStatus, KEY_GATED, Keyspace, Location, Status, decode_i64, normalize_owner_id, time_bucket,
@@ -141,6 +143,184 @@ async fn claim(
   match take_from_shard_core(tx, config, shard, lock, now).await? {
     TakeOutcome::Job(job) => Ok(Some(job)),
     TakeOutcome::Empty | TakeOutcome::Dropped => Ok(None),
+  }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("injected FoundationDB transaction failure")]
+struct InjectedError;
+
+fn never(error: std::convert::Infallible) -> InjectedError {
+  match error {}
+}
+
+/// Transaction view over a `MockTx` whose error type can carry an injected
+/// transaction failure (unlike `Infallible`).
+struct FaultyTx<'a> {
+  inner: &'a MockTx,
+}
+
+impl Tx for FaultyTx<'_> {
+  type Error = InjectedError;
+  async fn get(&self, key: &[u8], snapshot: bool) -> Result<Option<Vec<u8>>, Self::Error> {
+    self.inner.get(key, snapshot).await.map_err(never)
+  }
+  async fn get_range(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    limit: Option<usize>,
+    snapshot: bool,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error> {
+    self
+      .inner
+      .get_range(begin, end, limit, snapshot)
+      .await
+      .map_err(never)
+  }
+  async fn get_read_version(&self) -> Result<i64, Self::Error> {
+    self.inner.get_read_version().await.map_err(never)
+  }
+  fn set(&self, key: &[u8], value: &[u8]) {
+    self.inner.set(key, value);
+  }
+  fn clear(&self, key: &[u8]) {
+    self.inner.clear(key);
+  }
+  fn clear_range(&self, begin: &[u8], end: &[u8]) {
+    self.inner.clear_range(begin, end);
+  }
+  fn add(&self, key: &[u8], delta: i64) {
+    self.inner.add(key, delta);
+  }
+  fn set_versionstamped_key(&self, prefix: &[u8], value: &[u8], suffix: &[u8]) {
+    self.inner.set_versionstamped_key(prefix, value, suffix);
+  }
+}
+
+/// Portable in-memory atomic enqueue runner. Each chunk runs against the
+/// shared `MockTx`; failures restore the pre-chunk snapshot to emulate an
+/// aborted FoundationDB transaction, and rollback failures can be injected.
+struct MockAtomicRunner<'a> {
+  tx: &'a MockTx,
+  fail_chunk: Option<usize>,
+  fail_rollbacks: usize,
+  complete_after_chunk: Option<usize>,
+  preflight_calls: usize,
+  enqueue_calls: usize,
+  rollback_calls: usize,
+}
+
+impl<'a> MockAtomicRunner<'a> {
+  fn new(tx: &'a MockTx) -> Self {
+    Self {
+      tx,
+      fail_chunk: None,
+      fail_rollbacks: 0,
+      complete_after_chunk: None,
+      preflight_calls: 0,
+      enqueue_calls: 0,
+      rollback_calls: 0,
+    }
+  }
+  fn failing_on_chunk(tx: &'a MockTx, chunk: usize) -> Self {
+    Self {
+      fail_chunk: Some(chunk),
+      ..Self::new(tx)
+    }
+  }
+}
+
+impl AtomicEnqueueRunner for MockAtomicRunner<'_> {
+  type Error = Error<InjectedError>;
+
+  async fn preflight(
+    &mut self,
+    config: &QueueConfig,
+    batches: &[Vec<PreparedJob>],
+    owner: Option<&str>,
+    gate: &Gate,
+  ) -> Result<(), Self::Error> {
+    self.preflight_calls += 1;
+    preflight_enqueue_core(&FaultyTx { inner: self.tx }, config, batches, owner, gate).await
+  }
+
+  async fn enqueue_chunk(
+    &mut self,
+    config: &QueueConfig,
+    batch: &[PreparedJob],
+    owner: Option<&str>,
+    gate: &Gate,
+    now: i64,
+  ) -> Result<Vec<EnqueuedJob>, Self::Error> {
+    let index = self.enqueue_calls;
+    self.enqueue_calls += 1;
+    let snapshot = self.tx.snapshot();
+    let result = add_jobs_batch_core(
+      &FaultyTx { inner: self.tx },
+      config,
+      batch,
+      owner,
+      gate,
+      now,
+    )
+    .await;
+    if self.fail_chunk == Some(index) {
+      // Simulate a commit-time transaction failure: discard every write.
+      self.tx.restore(snapshot);
+      return Err(Error::Tx(InjectedError));
+    }
+    let results = match result {
+      Ok(results) => results,
+      Err(error) => {
+        self.tx.restore(snapshot);
+        return Err(error);
+      }
+    };
+    if self.complete_after_chunk == Some(index)
+      && let Some(first) = results.first()
+    {
+      // Simulate a worker claiming and finalizing a job in the gap before the
+      // next chunk fails.
+      let id = first.id.clone();
+      let claimed = claim(self.tx, config, &id, "worker", now + 1)
+        .await
+        .expect("claim enqueued job");
+      assert_eq!(claimed.map(|job| job.id), Some(id.clone()));
+      let finished = finish_or_fail_core(
+        self.tx,
+        config,
+        &id,
+        "worker",
+        OutcomeKind::Completed,
+        Some(&json!({"ok": true})),
+        None,
+        now + 2,
+      )
+      .await
+      .expect("finish enqueued job");
+      assert!(finished);
+    }
+    Ok(results)
+  }
+
+  async fn rollback_chunk(
+    &mut self,
+    config: &QueueConfig,
+    ids: &[String],
+    now: i64,
+  ) -> Result<RollbackOutcome, Self::Error> {
+    self.rollback_calls += 1;
+    if self.fail_rollbacks > 0 {
+      self.fail_rollbacks -= 1;
+      return Err(Error::Tx(InjectedError));
+    }
+    let snapshot = self.tx.snapshot();
+    let result = rollback_enqueued_core(&FaultyTx { inner: self.tx }, config, ids, now).await;
+    if result.is_err() {
+      self.tx.restore(snapshot);
+    }
+    result
   }
 }
 
@@ -1412,5 +1592,399 @@ async fn unlimited_gate_keeps_group_accounting_and_completion()
   assert_eq!(group_counter(&tx, "q-unlimited", "ug", "failed"), 1);
   assert_eq!(team_active(&tx, "q-unlimited", "team"), 0);
   assert_eq!(ready_count(&tx, "finished-unlimited"), 1);
+  Ok(())
+}
+
+#[tokio::test]
+async fn unlimited_gate_bypasses_caps_and_timeouts_while_counting_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+  let unlimited = Gate::unlimited();
+  assert_eq!(unlimited.team_limit, None);
+  assert_eq!(unlimited.queue_cap, i64::MAX);
+  assert!(unlimited.key.is_none());
+
+  let mut config = cfg("q-unlimited-caps");
+  config.has_groups = true;
+  let tx = MockTx::new();
+  let ks = Keyspace("q-unlimited-caps");
+  create_group_core(
+    &tx,
+    ks,
+    "ug",
+    "team",
+    GroupOptions {
+      ttl_ms: Some(10_000),
+      max_concurrency: Some(1.0),
+      delay_seconds: None,
+    },
+    1000,
+  )
+  .await?;
+  let data = json!({"mode": "single_urls"});
+  let mut jobs = vec![
+    job("u1", Some("team"), Some("ug"), data.clone()),
+    job("u2", Some("team"), Some("ug"), data.clone()),
+  ];
+  for job in &mut jobs {
+    job.options.times_out_at_ms = Some(1500);
+    job.options.bypass_gate = Some(false);
+  }
+  let added = enqueue(&tx, &config, &jobs, &unlimited, 1000).await?;
+  assert_eq!(
+    added
+      .iter()
+      .map(|job| job.status.as_str())
+      .collect::<Vec<_>>(),
+    vec!["queued", "queued"]
+  );
+  // Self-host unlimited admission ignores the group's concurrency limit and
+  // the per-job backlog timeout, and never writes team/key/crawl gate state.
+  for id in ["u1", "u2"] {
+    let meta = meta(&tx, "q-unlimited-caps", id).ok_or("job meta")?;
+    assert_eq!(meta.f & GATED, 0);
+    assert_eq!(meta.f & CRAWL_GATED, 0);
+    assert_eq!(meta.f & KEY_GATED, 0);
+    assert_eq!(meta.to, None);
+    assert_eq!(meta.f & GROUP_ACCOUNTED, GROUP_ACCOUNTED);
+    assert_eq!(meta.f & COUNTABLE, COUNTABLE);
+  }
+  let owner = normalize_owner_id("team");
+  assert!(tx.get_raw(&ks.team_limit(&owner)).is_none());
+  assert!(tx.get_raw(&ks.team_active(&owner)).is_none());
+  assert!(tx.get_raw(&ks.team_pending_count(&owner)).is_none());
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "rem"), 2);
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "queued"), 2);
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "pending"), 0);
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "cact"), 0);
+  let bto = ks.backlog_timeout_scan_range(0, 10_000);
+  assert!(tx.range(&bto.start, &bto.end).is_empty());
+  // Even a `Gate` with `team_limit: None` and restrictive fields bypasses all
+  // gates because `team_limit == None` is the self-host unlimited signal.
+  let bypass = Gate {
+    team_limit: None,
+    queue_cap: 0,
+    key: Some(KeyGate {
+      id: "ignored".to_owned(),
+      limit: 0,
+    }),
+  };
+  let added = enqueue(
+    &tx,
+    &config,
+    &[job("u3", Some("team"), Some("ug"), data)],
+    &bypass,
+    2000,
+  )
+  .await?;
+  assert_eq!(added[0].status, "queued");
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "rem"), 3);
+  assert_eq!(group_counter(&tx, "q-unlimited-caps", "ug", "queued"), 3);
+  Ok(())
+}
+
+#[tokio::test]
+async fn atomic_multi_chunk_preflight_rejects_duplicates_and_queue_cap_before_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-atomic-pre");
+  config.has_groups = true;
+  let tx = MockTx::new();
+  let ks = Keyspace("q-atomic-pre");
+  let big = json!({"blob": "x".repeat(800_000)});
+
+  // Duplicate id split across two chunks is rejected by preflight before any
+  // chunk transaction runs.
+  let jobs = vec![
+    job("dup", Some("team"), None, big.clone()),
+    job("dup", Some("team"), None, big.clone()),
+  ];
+  let mut runner = MockAtomicRunner::new(&tx);
+  let error = add_jobs_atomic_core(&mut runner, &config, &jobs, &Gate::unlimited(), 1000)
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    error,
+    AtomicEnqueueError::Enqueue(Error::DuplicateJob(id)) if id == "dup"
+  ));
+  assert_eq!(runner.preflight_calls, 1);
+  assert_eq!(runner.enqueue_calls, 0);
+  assert!(tx.is_empty());
+
+  // An id already stored in the queue, appearing in a later chunk, is also
+  // rejected before the first chunk writes.
+  let existing = job("existing", Some("team"), None, json!({}));
+  let added = enqueue(
+    &tx,
+    &config,
+    std::slice::from_ref(&existing),
+    &Gate::unlimited(),
+    1000,
+  )
+  .await?;
+  assert_eq!(added.len(), 1);
+  let before = tx.entries();
+  let jobs = vec![job("fresh-big", Some("team"), None, big.clone()), existing];
+  let mut runner = MockAtomicRunner::new(&tx);
+  let error = add_jobs_atomic_core(&mut runner, &config, &jobs, &Gate::unlimited(), 2000)
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    error,
+    AtomicEnqueueError::Enqueue(Error::DuplicateJob(id)) if id == "existing"
+  ));
+  assert_eq!(runner.preflight_calls, 1);
+  assert_eq!(runner.enqueue_calls, 0);
+  assert_eq!(tx.entries(), before);
+  assert!(tx.get_raw(&ks.job_meta("fresh-big")).is_none());
+
+  // The team queue cap is checked against the whole multi-chunk batch before
+  // any write, so the cap rejection leaves no jobs or limit configuration.
+  let cap_config = cfg("q-atomic-cap");
+  let cap_tx = MockTx::new();
+  let cap_jobs = vec![
+    job("cap1", Some("team"), None, big.clone()),
+    job("cap2", Some("team"), None, big),
+  ];
+  let mut runner = MockAtomicRunner::new(&cap_tx);
+  let error = add_jobs_atomic_core(
+    &mut runner,
+    &cap_config,
+    &cap_jobs,
+    &gate(Some(5), 1, None),
+    1000,
+  )
+  .await
+  .unwrap_err();
+  assert!(matches!(
+    error,
+    AtomicEnqueueError::Enqueue(Error::QueueFull { pending: 0, cap: 1 })
+  ));
+  assert_eq!(runner.preflight_calls, 1);
+  assert_eq!(runner.enqueue_calls, 0);
+  assert!(cap_tx.is_empty());
+  Ok(())
+}
+
+#[tokio::test]
+async fn atomic_multi_chunk_failure_rolls_back_queued_group_jobs_with_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-atomic-rb");
+  config.has_groups = true;
+  config.finished_queue = Some("finished-rb".to_owned());
+  let tx = MockTx::new();
+  let ks = Keyspace("q-atomic-rb");
+  create_group_core(
+    &tx,
+    ks,
+    "rg",
+    "team",
+    GroupOptions {
+      ttl_ms: Some(10_000),
+      max_concurrency: Some(1.0),
+      delay_seconds: None,
+    },
+    1000,
+  )
+  .await?;
+  let jobs: Vec<NewJob> = (1..=2)
+    .map(|n| {
+      job(
+        &format!("r{n}"),
+        Some("team"),
+        Some("rg"),
+        json!({"mode": "single_urls", "blob": "x".repeat(800_000), "n": n}),
+      )
+    })
+    .collect();
+  let mut runner = MockAtomicRunner::failing_on_chunk(&tx, 1);
+  // First rollback attempt fails transiently; the retry must converge to zero.
+  runner.fail_rollbacks = 1;
+  let error = add_jobs_atomic_core(&mut runner, &config, &jobs, &Gate::unlimited(), 1000)
+    .await
+    .unwrap_err();
+  assert!(matches!(error, AtomicEnqueueError::Enqueue(Error::Tx(_))));
+  assert_eq!(runner.preflight_calls, 1);
+  assert_eq!(runner.enqueue_calls, 2);
+  assert_eq!(runner.rollback_calls, 2);
+
+  for id in ["r1", "r2"] {
+    assert!(tx.get_raw(&ks.job_meta(id)).is_none(), "{id} meta");
+    assert!(tx.get_raw(&ks.job_status(id)).is_none(), "{id} status");
+    assert!(tx.get_raw(&ks.job_data(id, 0)).is_none(), "{id} data");
+  }
+  assert_eq!(ready_count(&tx, "q-atomic-rb"), 0);
+  let ready_range = ks.ready_shard_range(0);
+  assert!(tx.range(&ready_range.start, &ready_range.end).is_empty());
+  for suffix in [
+    "rem",
+    "qn",
+    "pending",
+    "queued",
+    "active",
+    "completed",
+    "failed",
+    "cact",
+  ] {
+    assert_eq!(
+      group_counter(&tx, "q-atomic-rb", "rg", suffix),
+      0,
+      "group counter {suffix}"
+    );
+  }
+  let group_jobs = ks.group_job_range("rg");
+  assert!(tx.range(&group_jobs.start, &group_jobs.end).is_empty());
+  assert_eq!(team_active(&tx, "q-atomic-rb", "team"), 0);
+  assert_eq!(team_pending(&tx, "q-atomic-rb", "team"), 0);
+  assert_eq!(ready_count(&tx, "finished-rb"), 0);
+  assert!(tx.get_raw(&ks.task_group_finish("rg")).is_none());
+  let group_meta = crate::groups::read_group_core(&tx, ks, "rg")
+    .await?
+    .ok_or("rg meta")?;
+  assert_eq!(group_meta.s, GroupStatus::Active);
+
+  // The same ids can be retried immediately: rollback hard-deleted the job
+  // records instead of leaving cancelled tombstones.
+  let mut retry = MockAtomicRunner::new(&tx);
+  let added = add_jobs_atomic_core(&mut retry, &config, &jobs, &Gate::unlimited(), 2000)
+    .await
+    .map_err(|error| error.to_string())?;
+  assert_eq!(added.len(), 2);
+  assert_eq!(ready_count(&tx, "q-atomic-rb"), 2);
+  assert_eq!(group_counter(&tx, "q-atomic-rb", "rg", "rem"), 2);
+  assert_eq!(group_counter(&tx, "q-atomic-rb", "rg", "queued"), 2);
+  Ok(())
+}
+
+#[tokio::test]
+async fn atomic_multi_chunk_failure_rolls_back_gated_queued_and_pending_jobs()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-atomic-gated");
+  config.has_groups = true;
+  config.finished_queue = Some("finished-gated".to_owned());
+  let tx = MockTx::new();
+  let ks = Keyspace("q-atomic-gated");
+  create_group_core(
+    &tx,
+    ks,
+    "gg",
+    "team",
+    GroupOptions {
+      ttl_ms: Some(10_000),
+      max_concurrency: Some(1.0),
+      delay_seconds: None,
+    },
+    1000,
+  )
+  .await?;
+  let jobs: Vec<NewJob> = (1..=3)
+    .map(|n| {
+      job(
+        &format!("g{n}"),
+        Some("team"),
+        Some("gg"),
+        json!({"mode": "single_urls", "blob": "x".repeat(800_000), "n": n}),
+      )
+    })
+    .collect();
+  let g = gate(Some(1), 10, Some(("key-g", 1)));
+  let mut runner = MockAtomicRunner::failing_on_chunk(&tx, 2);
+  let error = add_jobs_atomic_core(&mut runner, &config, &jobs, &g, 1000)
+    .await
+    .unwrap_err();
+  assert!(matches!(error, AtomicEnqueueError::Enqueue(Error::Tx(_))));
+  assert_eq!(runner.preflight_calls, 1);
+  assert_eq!(runner.enqueue_calls, 3);
+  // Chunk 1 queued one job and chunk 2 backlogged one; both are rolled back.
+  assert_eq!(runner.rollback_calls, 2);
+
+  for id in ["g1", "g2", "g3"] {
+    assert!(tx.get_raw(&ks.job_meta(id)).is_none(), "{id} meta");
+    assert!(tx.get_raw(&ks.job_status(id)).is_none(), "{id} status");
+    assert!(tx.get_raw(&ks.job_data(id, 0)).is_none(), "{id} data");
+  }
+  assert_eq!(ready_count(&tx, "q-atomic-gated"), 0);
+  let ready_range = ks.ready_shard_range(0);
+  assert!(tx.range(&ready_range.start, &ready_range.end).is_empty());
+  assert_eq!(team_active(&tx, "q-atomic-gated", "team"), 0);
+  assert_eq!(team_pending(&tx, "q-atomic-gated", "team"), 0);
+  assert_eq!(key_active(&tx, "q-atomic-gated", "key-g"), 0);
+  assert_eq!(counter(&tx, &ks.key_pending_count("key-g")), 0);
+  for suffix in [
+    "rem",
+    "qn",
+    "pending",
+    "queued",
+    "active",
+    "completed",
+    "failed",
+    "cact",
+  ] {
+    assert_eq!(
+      group_counter(&tx, "q-atomic-gated", "gg", suffix),
+      0,
+      "group counter {suffix}"
+    );
+  }
+  let group_jobs = ks.group_job_range("gg");
+  assert!(tx.range(&group_jobs.start, &group_jobs.end).is_empty());
+  let group_pending = ks.group_pending_range("gg");
+  assert!(
+    tx.range(&group_pending.start, &group_pending.end)
+      .is_empty()
+  );
+  let team_shards = ks.team_shard_count_range(&normalize_owner_id("team"));
+  assert!(tx.range(&team_shards.start, &team_shards.end).is_empty());
+  assert_eq!(ready_count(&tx, "finished-gated"), 0);
+  assert!(tx.get_raw(&ks.task_group_finish("gg")).is_none());
+  Ok(())
+}
+
+#[tokio::test]
+async fn atomic_multi_chunk_rollback_reports_jobs_finalized_by_worker()
+-> Result<(), Box<dyn std::error::Error>> {
+  let mut config = cfg("q-atomic-terminal");
+  config.has_groups = true;
+  config.finished_queue = Some("finished-terminal".to_owned());
+  let tx = MockTx::new();
+  let ks = Keyspace("q-atomic-terminal");
+  create_group_core(
+    &tx,
+    ks,
+    "tg",
+    "team",
+    GroupOptions {
+      ttl_ms: Some(10_000),
+      max_concurrency: None,
+      delay_seconds: None,
+    },
+    1000,
+  )
+  .await?;
+  let jobs: Vec<NewJob> = (1..=2)
+    .map(|n| {
+      job(
+        &format!("t{n}"),
+        Some("team"),
+        Some("tg"),
+        json!({"mode": "single_urls", "blob": "x".repeat(800_000), "n": n}),
+      )
+    })
+    .collect();
+  let mut runner = MockAtomicRunner::failing_on_chunk(&tx, 1);
+  runner.complete_after_chunk = Some(0);
+  let error = add_jobs_atomic_core(&mut runner, &config, &jobs, &Gate::unlimited(), 1000)
+    .await
+    .unwrap_err();
+  match error {
+    AtomicEnqueueError::RollbackIncomplete { remaining, .. } => {
+      assert_eq!(remaining, vec!["t1".to_owned()]);
+    }
+    other => panic!("expected RollbackIncomplete, got {other:?}"),
+  }
+  assert_eq!(runner.rollback_calls, 1);
+  // The finalized job and its group completion side effect remain; the failed
+  // second chunk left nothing.
+  assert!(read_job_core(&tx, &config, "t1").await?.is_some());
+  assert!(read_job_core(&tx, &config, "t2").await?.is_none());
+  assert_eq!(ready_count(&tx, "finished-terminal"), 1);
   Ok(())
 }

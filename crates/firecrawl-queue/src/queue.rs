@@ -285,7 +285,11 @@ pub trait FdbQueueClient: fmt::Debug + Send + Sync {
   /// batch) and nothing in the batch was published. The default keeps simple
   /// test doubles working by delegating to [`FdbQueueClient::enqueue`]; the
   /// native adapter and transactional doubles override it with an atomic
-  /// batch.
+  /// batch. The native adapter commits batches that fit one transaction chunk
+  /// in a single transaction; oversized batches preflight every chunk before
+  /// writing and hard-delete/retry-rollback earlier chunks if a later chunk
+  /// fails, surfacing any job a worker already finalized (or a rollback whose
+  /// retry budget was exhausted) as an error rather than a partial success.
   fn enqueue_batch(&self, queue: &str, jobs: Vec<FdbEnqueueJob>) -> FdbFuture<'_, Vec<bool>> {
     let queue = queue.to_string();
     Box::pin(async move {
@@ -947,11 +951,14 @@ impl QueueService {
 
   /// Publishes a batch of jobs through FoundationDB. All jobs for one owner
   /// are published in one atomic client batch; a duplicate id or failure
-  /// publishes none of that owner's jobs. Mixed-owner batches are grouped per
+  /// publishes none of that owner's jobs (oversized batches use the native
+  /// client's preflight + compensating rollback described on
+  /// [`FdbQueueClient::enqueue_batch`]). Mixed-owner batches are grouped per
   /// owner like upstream `addScrapeJobs` (the FDB core requires one owner per
-  /// transaction). Every Firecrawl job (scrape, kickoff and sitemap) uses the
-  /// single `scrape` NuQ queue; the payload's `mode` selects the processor,
-  /// like the upstream FDB worker.
+  /// transaction), so atomicity is per owner: a failure in a later owner group
+  /// does not roll back an earlier owner's committed group. Every Firecrawl
+  /// job (scrape, kickoff and sitemap) uses the single `scrape` NuQ queue; the
+  /// payload's `mode` selects the processor, like the upstream FDB worker.
   async fn enqueue_fdb_batch(&self, jobs: Vec<ScrapeJob>) -> Result<Vec<String>, QueueError> {
     if jobs.is_empty() {
       return Ok(Vec::new());

@@ -394,6 +394,54 @@ fn bump_map(map: &mut Vec<(String, i64)>, key: &str, delta: i64) {
   }
 }
 
+/// Validate every chunk of a multi-chunk atomic enqueue before any chunk is
+/// written: duplicate/incomplete ids across the whole batch (not just within
+/// one chunk) and the team queue cap for the whole batch. Deterministic
+/// rejections therefore leave no jobs or counters behind.
+pub async fn preflight_enqueue_core<T: Tx>(
+  tx: &T,
+  config: &QueueConfig,
+  batches: &[Vec<PreparedJob>],
+  owner_id: Option<&str>,
+  gate: &Gate,
+) -> Result<(), Error<T::Error>> {
+  let ks = Keyspace(&config.name);
+  let mut seen = std::collections::BTreeSet::new();
+  let mut total: i64 = 0;
+  for batch in batches {
+    for job in batch {
+      let id = job.input.id.as_str();
+      if !seen.insert(id) {
+        return Err(Error::DuplicateJob(id.to_owned()));
+      }
+      let meta = tx.get(&ks.job_meta(id), false).await.map_err(Error::Tx)?;
+      let status = tx.get(&ks.job_status(id), false).await.map_err(Error::Tx)?;
+      match (meta, status) {
+        (None, None) => {}
+        (Some(_), Some(_)) => return Err(Error::DuplicateJob(id.to_owned())),
+        _ => return Err(Error::IncompleteJob),
+      }
+      total = total.saturating_add(1);
+    }
+  }
+  if gate.team_limit.is_some()
+    && let Some(owner) = owner_id
+  {
+    let pend_buf = tx
+      .get(&ks.team_pending_count(owner), true)
+      .await
+      .map_err(Error::Tx)?;
+    let pend = decode_i64(pend_buf.as_deref().unwrap_or_default());
+    if pend.saturating_add(total) > gate.queue_cap {
+      return Err(Error::QueueFull {
+        pending: pend,
+        cap: gate.queue_cap,
+      });
+    }
+  }
+  Ok(())
+}
+
 /// Enqueue one transaction-sized batch with owner, key and crawl gates.
 pub async fn add_jobs_batch_core<T: Tx>(
   tx: &T,
@@ -708,6 +756,311 @@ pub async fn add_jobs_batch_core<T: Tx>(
   }
   for (gid, n) in crawl_acquired {
     tx.add(&ks.group_crawl_active(&gid), n);
+  }
+  Ok(out)
+}
+
+/// Outcome of rolling back the jobs written by committed chunks of a failed
+/// atomic enqueue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackOutcome {
+  /// Every listed job was absent or fully removed.
+  Complete,
+  /// These jobs had already reached a terminal state (or were already
+  /// cancelled) before rollback reached them, so their terminal accounting and
+  /// any `crawl_finished` side effects were left untouched.
+  Terminal(Vec<String>),
+}
+
+/// Hard-delete freshly enqueued jobs and reverse every counter, slot and group
+/// accounting entry their enqueue added. Unlike `remove_job_core` (which
+/// leaves a cancelled tombstone and a ready-shard entry for queued jobs), this
+/// is the compensating transaction for a failed multi-chunk enqueue: after it
+/// commits, the listed ids are absent from job records, ready shards, pending
+/// queues and group counters, so they can be retried immediately.
+///
+/// Jobs that already reached a terminal state are reported in
+/// [`RollbackOutcome::Terminal`] instead of being mutated: their completion or
+/// failure may already have completed a group or emitted a `crawl_finished`
+/// job, which cannot be undone safely. Team/key limit configuration keys and
+/// raise tasks written by the committed chunks are left as configuration
+/// state, not job state.
+pub async fn rollback_enqueued_core<T: Tx>(
+  tx: &T,
+  config: &QueueConfig,
+  ids: &[String],
+  now: i64,
+) -> Result<RollbackOutcome, Error<T::Error>> {
+  let ctx = config.ctx();
+  let ks = ctx.ks;
+  let mut txc = TxContext::new();
+  let mut terminal = Vec::new();
+  for id in ids {
+    let status_buf = tx.get(&ks.job_status(id), false).await.map_err(Error::Tx)?;
+    let meta_buf = tx.get(&ks.job_meta(id), false).await.map_err(Error::Tx)?;
+    let (Some(status_buf), Some(meta_buf)) = (status_buf, meta_buf) else {
+      delete_job_records(tx, ks, id);
+      continue;
+    };
+    let (Ok(st), Ok(meta)) = (
+      serde_json::from_slice::<JobStatus>(&status_buf),
+      serde_json::from_slice::<JobMeta>(&meta_buf),
+    ) else {
+      delete_job_records(tx, ks, id);
+      continue;
+    };
+    let entry = entry_from_meta(id, &meta);
+    let countable = meta.f & COUNTABLE != 0;
+    let accounted_gid = if meta.f & GROUP_ACCOUNTED != 0 && config.has_groups {
+      meta.g.as_deref()
+    } else {
+      None
+    };
+    match st.s {
+      Status::Pending => {
+        if let Some(loc) = st.loc.as_ref() {
+          clear_pending_placement(tx, ctx, id, &meta, loc)?;
+          // Key-pending and delayed jobs hold a crawl slot; team-pending jobs
+          // hold a key slot on top. Group-pending jobs hold no slot yet.
+          if !matches!(loc, Location::Group { .. }) {
+            release_slots_and_promote(
+              tx,
+              ctx,
+              &entry,
+              Held {
+                team: false,
+                key: matches!(loc, Location::Team { .. }),
+                crawl: true,
+              },
+              now,
+              &mut txc,
+            )
+            .await?;
+          }
+        }
+        if let Some(gid) = accounted_gid {
+          tx.clear(&ks.group_job(gid, id));
+          tx.add(&ks.group_remaining(gid), -1);
+          if countable {
+            bump_group_status_count(tx, ks, gid, "pending", -1);
+          }
+        }
+        delete_job_records(tx, ks, id);
+      }
+      Status::Queued | Status::Active => {
+        let status_name = st.s.as_str();
+        if st.s == Status::Queued {
+          // The ready entry uses a versionstamped key, so locate it by id in
+          // the job's shard/priority range.
+          let shard = i64::from(time_bucket(id, config.ready_shards));
+          let range = ks.ready_priority_range(shard, meta.p);
+          let rows = tx
+            .get_range(&range.start, &range.end, None, false)
+            .await
+            .map_err(Error::Tx)?;
+          let mut removed: i64 = 0;
+          for (key, value) in rows {
+            let matches =
+              serde_json::from_slice::<Entry>(&value).is_ok_and(|ready_entry| ready_entry.i == *id);
+            if matches {
+              tx.clear(&key);
+              removed += 1;
+            }
+          }
+          if removed > 0 {
+            tx.add(&ks.ready_shard_count(shard), -removed);
+          }
+        } else if let Some(exp) = st.e {
+          let bucket = i64::from(time_bucket(id, config.buckets));
+          tx.clear(&ks.lease(bucket, exp, id));
+        }
+        release_slots_and_promote(
+          tx,
+          ctx,
+          &entry,
+          Held {
+            team: true,
+            key: true,
+            crawl: true,
+          },
+          now,
+          &mut txc,
+        )
+        .await?;
+        if let Some(gid) = accounted_gid {
+          tx.clear(&ks.group_job(gid, id));
+          tx.add(&ks.group_remaining(gid), -1);
+          if countable {
+            bump_group_status_count(tx, ks, gid, status_name, -1);
+          }
+        }
+        delete_job_records(tx, ks, id);
+      }
+      Status::Completed | Status::Failed | Status::Cancelled => {
+        terminal.push(id.clone());
+      }
+    }
+  }
+  if terminal.is_empty() {
+    Ok(RollbackOutcome::Complete)
+  } else {
+    Ok(RollbackOutcome::Terminal(terminal))
+  }
+}
+
+/// Number of times a failed multi-chunk enqueue retries each rollback
+/// transaction before reporting the ids as remaining.
+pub const ENQUEUE_ROLLBACK_ATTEMPTS: usize = 5;
+
+/// Failure of an atomic batch enqueue.
+#[derive(Debug)]
+pub enum AtomicEnqueueError<E> {
+  /// Deterministic preparation/validation error before any transaction ran.
+  Prepare(Error<std::convert::Infallible>),
+  /// A chunk transaction failed; all earlier chunks were rolled back.
+  Enqueue(E),
+  /// A chunk transaction failed and rollback could not remove every earlier
+  /// job (terminal race or exhausted rollback attempts). `remaining` lists the
+  /// ids that may still be published.
+  RollbackIncomplete { cause: E, remaining: Vec<String> },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for AtomicEnqueueError<E> {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Prepare(error) => write!(formatter, "{error}"),
+      Self::Enqueue(error) => write!(formatter, "{error}"),
+      Self::RollbackIncomplete { cause, remaining } => write!(
+        formatter,
+        "NuQ batch enqueue failed ({cause}) and rollback did not complete for {} job(s)",
+        remaining.len()
+      ),
+    }
+  }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for AtomicEnqueueError<E> {}
+
+/// Transaction driver used by [`add_jobs_atomic_core`]. Each method must run
+/// its core operation in one FoundationDB transaction (all-or-nothing, with
+/// the adapter's normal conflict retries); `rollback_chunk` must be idempotent
+/// because the orchestrator retries it.
+pub trait AtomicEnqueueRunner {
+  type Error;
+  async fn preflight(
+    &mut self,
+    config: &QueueConfig,
+    batches: &[Vec<PreparedJob>],
+    owner: Option<&str>,
+    gate: &Gate,
+  ) -> Result<(), Self::Error>;
+  async fn enqueue_chunk(
+    &mut self,
+    config: &QueueConfig,
+    batch: &[PreparedJob],
+    owner: Option<&str>,
+    gate: &Gate,
+    now: i64,
+  ) -> Result<Vec<EnqueuedJob>, Self::Error>;
+  async fn rollback_chunk(
+    &mut self,
+    config: &QueueConfig,
+    ids: &[String],
+    now: i64,
+  ) -> Result<RollbackOutcome, Self::Error>;
+}
+
+async fn rollback_committed_chunks<R: AtomicEnqueueRunner>(
+  runner: &mut R,
+  config: &QueueConfig,
+  committed: &[Vec<String>],
+  now: i64,
+) -> Vec<String> {
+  let mut remaining = Vec::new();
+  for ids in committed.iter().rev() {
+    if ids.is_empty() {
+      continue;
+    }
+    let mut pending = ids.clone();
+    for _ in 0..ENQUEUE_ROLLBACK_ATTEMPTS {
+      match runner.rollback_chunk(config, &pending, now).await {
+        Ok(RollbackOutcome::Complete) => {
+          pending.clear();
+          break;
+        }
+        Ok(RollbackOutcome::Terminal(terminal)) => {
+          remaining.extend(terminal);
+          pending.clear();
+          break;
+        }
+        Err(_) => {}
+      }
+    }
+    if !pending.is_empty() {
+      remaining.extend(pending);
+    }
+  }
+  remaining
+}
+
+/// Prepare, preflight and enqueue jobs with all-or-nothing semantics per
+/// transaction-sized batch and converging rollback across oversized batches:
+///
+/// - One `split_batches` chunk runs in a single transaction (duplicate, queue
+///   cap or transaction failure publishes nothing).
+/// - Larger batches first run [`preflight_enqueue_core`] in one read-only
+///   transaction over every chunk, so duplicate/incomplete ids and queue-cap
+///   rejections write nothing at all.
+/// - Each chunk then commits in its own transaction. If a later chunk fails
+///   (transient transaction error, deadline, or a race with another producer),
+///   every committed chunk is rolled back in reverse order with
+///   [`rollback_enqueued_core`], retried up to [`ENQUEUE_ROLLBACK_ATTEMPTS`]
+///   times per chunk. Jobs a worker already finalized in the gap are reported
+///   as `RollbackIncomplete` instead of being silently mutated.
+pub async fn add_jobs_atomic_core<R: AtomicEnqueueRunner>(
+  runner: &mut R,
+  config: &QueueConfig,
+  jobs: &[NewJob],
+  gate: &Gate,
+  now: i64,
+) -> Result<Vec<EnqueuedJob>, AtomicEnqueueError<R::Error>> {
+  let key_id = if gate.team_limit.is_some() {
+    gate.key.as_ref().map(|k| k.id.as_str())
+  } else {
+    None
+  };
+  let (owner, prepared) =
+    prepare_jobs(config, jobs, key_id, now).map_err(AtomicEnqueueError::Prepare)?;
+  let batches = split_batches(prepared).map_err(AtomicEnqueueError::Prepare)?;
+  if batches.is_empty() {
+    return Ok(Vec::new());
+  }
+  if batches.len() > 1 {
+    runner
+      .preflight(config, &batches, owner.as_deref(), gate)
+      .await
+      .map_err(AtomicEnqueueError::Enqueue)?;
+  }
+  let mut out = Vec::with_capacity(jobs.len());
+  let mut committed: Vec<Vec<String>> = Vec::new();
+  for batch in &batches {
+    match runner
+      .enqueue_chunk(config, batch, owner.as_deref(), gate, now)
+      .await
+    {
+      Ok(results) => {
+        committed.push(results.iter().map(|job| job.id.clone()).collect());
+        out.extend(results);
+      }
+      Err(cause) => {
+        let remaining = rollback_committed_chunks(runner, config, &committed, now).await;
+        return if remaining.is_empty() {
+          Err(AtomicEnqueueError::Enqueue(cause))
+        } else {
+          Err(AtomicEnqueueError::RollbackIncomplete { cause, remaining })
+        };
+      }
+    }
   }
   Ok(out)
 }
@@ -1747,6 +2100,97 @@ mod native {
     }
   }
 
+  struct NativeAtomicRunner<'a> {
+    client: &'a Client,
+  }
+
+  impl AtomicEnqueueRunner for NativeAtomicRunner<'_> {
+    type Error = DbError;
+
+    async fn preflight(
+      &mut self,
+      config: &QueueConfig,
+      batches: &[Vec<PreparedJob>],
+      owner: Option<&str>,
+      gate: &Gate,
+    ) -> Result<(), Self::Error> {
+      let config = config.clone();
+      let batches = batches.to_vec();
+      let owner = owner.map(str::to_owned);
+      let gate = gate.clone();
+      let run = self.client.database.run(|tx, _| {
+        let config = config.clone();
+        let batches = batches.clone();
+        let owner = owner.clone();
+        let gate = gate.clone();
+        async move {
+          preflight_enqueue_core(&*tx, &config, &batches, owner.as_deref(), &gate)
+            .await
+            .map_err(map_core)
+        }
+      });
+      Ok(
+        tokio::time::timeout(self.client.deadline, run)
+          .await
+          .map_err(|_| DbError::Deadline)??,
+      )
+    }
+
+    async fn enqueue_chunk(
+      &mut self,
+      config: &QueueConfig,
+      batch: &[PreparedJob],
+      owner: Option<&str>,
+      gate: &Gate,
+      now: i64,
+    ) -> Result<Vec<EnqueuedJob>, Self::Error> {
+      let config = config.clone();
+      let batch = batch.to_vec();
+      let owner = owner.map(str::to_owned);
+      let gate = gate.clone();
+      let run = self.client.database.run(|tx, _| {
+        let config = config.clone();
+        let batch = batch.clone();
+        let owner = owner.clone();
+        let gate = gate.clone();
+        async move {
+          add_jobs_batch_core(&*tx, &config, &batch, owner.as_deref(), &gate, now)
+            .await
+            .map_err(map_core)
+        }
+      });
+      Ok(
+        tokio::time::timeout(self.client.deadline, run)
+          .await
+          .map_err(|_| DbError::Deadline)??,
+      )
+    }
+
+    async fn rollback_chunk(
+      &mut self,
+      config: &QueueConfig,
+      ids: &[String],
+      now: i64,
+    ) -> Result<RollbackOutcome, Self::Error> {
+      let config = config.clone();
+      let ids = ids.to_vec();
+      let run = self.client.database.run(|tx, _| {
+        let config = config.clone();
+        let ids = ids.clone();
+        async move {
+          rollback_enqueued_core(&*tx, &config, &ids, now)
+            .await
+            .map_err(map_core)
+        }
+      });
+      Ok(
+        tokio::time::timeout(self.client.deadline, run)
+          .await
+          .map_err(|_| DbError::Deadline)??,
+      )
+    }
+  }
+
   impl Client {
     /// Enqueue one or more jobs with owner, key and crawl gates. Jobs are
     /// normalized to one owner, prepared, split into transaction-sized batches
@@ -1795,11 +2239,17 @@ mod native {
       Ok(out)
     }
 
-    /// Enqueue a batch atomically for transaction-sized batches: every job is
-    /// written in one FDB transaction, so a duplicate, gate rejection or
-    /// transaction failure publishes none of them. Oversized batches split at
-    /// the same byte/job budgets as upstream; a later chunk failure compensates
-    /// already-published jobs through `remove_job` (best effort).
+    /// Enqueue a batch atomically. A batch that fits one transaction-sized
+    /// chunk (`split_batches`) is one FDB transaction, so a duplicate, gate
+    /// rejection or transaction failure publishes none of it. Oversized
+    /// batches split at the same byte/job budgets as upstream; all chunks are
+    /// preflighted in one read-only transaction (duplicate/incomplete ids and
+    /// team queue cap) before any write, then each chunk commits in its own
+    /// transaction. If a later chunk fails, committed chunks are hard-deleted
+    /// and their counters reversed with retried compensating transactions
+    /// (`rollback_enqueued_core`). Only jobs a worker finalized in the gap
+    /// between chunks, or an exhausted rollback retry budget, can remain; both
+    /// are surfaced as `Error::RollbackIncomplete`.
     pub async fn add_jobs_atomic(
       &self,
       config: &QueueConfig,
@@ -1812,70 +2262,20 @@ mod native {
       if jobs.is_empty() {
         return Ok(Vec::new());
       }
-      let key_id = if gate.team_limit.is_some() {
-        gate.key.as_ref().map(|k| k.id.as_str())
-      } else {
-        None
-      };
       let now = unix_ms()?;
-      let (owner, prepared) = prepare_jobs(config, jobs, key_id, now).map_err(prep_error)?;
-      let batches = split_batches(prepared).map_err(prep_error)?;
-      if batches.len() <= 1 {
-        let batch = batches.into_iter().next().unwrap_or_default();
-        let config = config.clone();
-        let owner = owner.clone();
-        let gate = gate.clone();
-        let run = self.database.run(|tx, _| {
-          let config = config.clone();
-          let owner = owner.clone();
-          let gate = gate.clone();
-          let batch = batch.clone();
-          async move {
-            add_jobs_batch_core(&*tx, &config, &batch, owner.as_deref(), &gate, now)
-              .await
-              .map_err(map_core)
-          }
-        });
-        return Ok(
-          tokio::time::timeout(self.deadline, run)
-            .await
-            .map_err(|_| DbError::Deadline)??,
-        );
-      }
-      let mut out: Vec<EnqueuedJob> = Vec::with_capacity(jobs.len());
-      for batch in batches {
-        let batch_config = config.clone();
-        let owner = owner.clone();
-        let gate = gate.clone();
-        let run = self.database.run(|tx, _| {
-          let batch_config = batch_config.clone();
-          let owner = owner.clone();
-          let gate = gate.clone();
-          let batch = batch.clone();
-          async move {
-            add_jobs_batch_core(&*tx, &batch_config, &batch, owner.as_deref(), &gate, now)
-              .await
-              .map_err(map_core)
-          }
-        });
-        let mut results = match tokio::time::timeout(self.deadline, run).await {
-          Ok(Ok(results)) => results,
-          Ok(Err(error)) => {
-            for enqueued in out.iter().rev() {
-              let _ = self.remove_job(config, &enqueued.id).await;
+      let mut runner = NativeAtomicRunner { client: self };
+      add_jobs_atomic_core(&mut runner, config, jobs, gate, now)
+        .await
+        .map_err(|error| match error {
+          AtomicEnqueueError::Prepare(error) => prep_error(error),
+          AtomicEnqueueError::Enqueue(error) => error,
+          AtomicEnqueueError::RollbackIncomplete { cause, remaining } => {
+            DbError::RollbackIncomplete {
+              remaining: remaining.len(),
+              cause: Box::new(cause),
             }
-            return Err(error.into());
           }
-          Err(_) => {
-            for enqueued in out.iter().rev() {
-              let _ = self.remove_job(config, &enqueued.id).await;
-            }
-            return Err(DbError::Deadline);
-          }
-        };
-        out.append(&mut results);
-      }
-      Ok(out)
+        })
     }
 
     pub async fn enqueue_job(
