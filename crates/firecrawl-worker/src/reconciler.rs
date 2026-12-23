@@ -599,6 +599,15 @@ pub fn reconciler_interval_from_env() -> Duration {
 
 /// Runs the standalone reconciler role until Ctrl-C/SIGTERM.
 pub async fn run_reconciler(config: Config) -> Result<(), WorkerError> {
+  run_reconciler_until(config, crate::shutdown_signal()).await
+}
+
+/// Runs the standalone reconciler role until `shutdown` resolves. A pass
+/// already in flight finishes before the loop exits.
+pub async fn run_reconciler_until<F>(config: Config, shutdown: F) -> Result<(), WorkerError>
+where
+  F: Future<Output = ()> + Send,
+{
   let queue = match QueueBackendKind::from_env() {
     QueueBackendKind::Fdb => {
       let runtime = crate::fdb_runtime::FdbRuntimeConfig::from_env();
@@ -637,7 +646,7 @@ pub async fn run_reconciler(config: Config) -> Result<(), WorkerError> {
     }
   };
   let interval = reconciler_interval_from_env();
-  run_reconciler_loop(backend, interval, counters, crate::shutdown_signal()).await;
+  run_reconciler_loop(backend, interval, counters, shutdown).await;
   if let Some(server) = server {
     server.abort();
   }
@@ -804,6 +813,36 @@ mod tests {
     }
   }
 
+  #[derive(Debug)]
+  struct GatedReconcilerBackend {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    completed: AtomicU64,
+  }
+
+  impl ReconcilerBackend for GatedReconcilerBackend {
+    fn repair_crawl_markers(&self) -> ReconcileFuture<'_, CrawlRepairSummary> {
+      Box::pin(async move {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        Ok(CrawlRepairSummary::default())
+      })
+    }
+
+    fn reconcile_concurrency(&self) -> ReconcileFuture<'_, ReconcileSummary> {
+      Box::pin(async { Ok(ReconcileSummary::default()) })
+    }
+
+    fn repair_queue_state(&self) -> ReconcileFuture<'_, QueueRepairSummary> {
+      Box::pin(async { Ok(QueueRepairSummary::default()) })
+    }
+
+    fn health(&self) -> ReconcileFuture<'_, ()> {
+      Box::pin(async { Ok(()) })
+    }
+  }
+
   async fn wait_until(mut condition: impl FnMut() -> bool) {
     for _ in 0..500 {
       if condition() {
@@ -811,6 +850,38 @@ mod tests {
       }
       tokio::time::sleep(Duration::from_millis(2)).await;
     }
+  }
+
+  #[tokio::test]
+  async fn reconciler_loop_finishes_inflight_pass_before_exiting_on_shutdown() {
+    let backend = Arc::new(GatedReconcilerBackend {
+      started: tokio::sync::Notify::new(),
+      release: tokio::sync::Notify::new(),
+      completed: AtomicU64::new(0),
+    });
+    let counters = Arc::new(ReconcilerCounters::default());
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(run_reconciler_loop(
+      backend.clone(),
+      Duration::from_secs(60),
+      counters.clone(),
+      async move {
+        let mut rx = rx;
+        let _ = rx.wait_for(|stop| *stop).await;
+      },
+    ));
+    backend.started.notified().await;
+    let _ = tx.send(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(backend.completed.load(Ordering::Relaxed), 0);
+    assert!(!task.is_finished(), "loop exited with a pass in flight");
+    backend.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), task)
+      .await
+      .expect("reconciler loop exits after in-flight pass")
+      .expect("join reconciler loop");
+    assert_eq!(backend.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.runs_total.load(Ordering::Relaxed), 1);
   }
 
   #[tokio::test]

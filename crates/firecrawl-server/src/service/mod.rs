@@ -98,8 +98,8 @@ pub use search_providers::{
 pub use service::{
   CoreParts, Extension, Logger, RunOptions, Service, ServiceConfig, ServiceDescription,
   ServiceError, ServiceLogMeta, create_service, default_service, install_service,
-  installed_service, process_role, replace_service, run, run_process_stop, service,
-  shutdown_service,
+  installed_service, process_role, replace_service, run, run_and_shutdown, run_installed_role,
+  run_process_stop, service, shutdown_service,
 };
 pub use workers::{
   CancelSignal, RoleRegistry, Worker, WorkerError, WorkerRunEnv, WorkerSource, worker,

@@ -31,18 +31,45 @@ pub const CORE_ROLE_NAMES: [&str; 7] = [
 ];
 
 fn api_role() -> Arc<dyn Worker> {
-  worker(|_env: WorkerRunEnv| async move {
-    crate::serve(Config::from_env())
+  worker(|env: WorkerRunEnv| async move {
+    let WorkerRunEnv { config, signal, .. } = env;
+    let config = config.unwrap_or_else(Config::from_env);
+    let service =
+      crate::service::service().map_err(|error| WorkerError::Failed(error.to_string()))?;
+    crate::serve_api(config, service, signal)
       .await
       .map_err(|error| WorkerError::Failed(error.to_string()))
   })
 }
 
 fn queue_worker_role() -> Arc<dyn Worker> {
-  worker(|_env: WorkerRunEnv| async move {
-    firecrawl_worker::run_worker(Config::from_env())
-      .await
-      .map_err(|error| WorkerError::Failed(error.to_string()))
+  worker(|env: WorkerRunEnv| async move {
+    let WorkerRunEnv { config, signal, .. } = env;
+    let config = config.unwrap_or_else(Config::from_env);
+    match signal {
+      Some(signal) => {
+        firecrawl_worker::run_worker_until(config, async move { signal.cancelled().await }).await
+      }
+      None => firecrawl_worker::run_worker(config).await,
+    }
+    .map_err(|error| WorkerError::Failed(error.to_string()))
+  })
+}
+
+fn reconciler_role() -> Arc<dyn Worker> {
+  worker(|env: WorkerRunEnv| async move {
+    let WorkerRunEnv { config, signal, .. } = env;
+    let config = config.unwrap_or_else(Config::from_env);
+    match signal {
+      Some(signal) => {
+        firecrawl_worker::reconciler::run_reconciler_until(config, async move {
+          signal.cancelled().await
+        })
+        .await
+      }
+      None => firecrawl_worker::reconciler::run_reconciler(config).await,
+    }
+    .map_err(|error| WorkerError::Failed(error.to_string()))
   })
 }
 
@@ -55,15 +82,15 @@ fn harness_role() -> Arc<dyn Worker> {
 }
 
 /// The process roles registered by the core extension. The BullMQ worker
-/// replaces the original's nuq workers, so the nuq role names resolve to the
-/// same worker runner.
+/// replaces the original's nuq workers, so the nuq queue role names resolve to
+/// the same worker runner; the reconciler role runs the reconciliation loop.
 pub fn core_workers() -> BTreeMap<String, Arc<dyn Worker>> {
   BTreeMap::from([
     ("api".to_string(), api_role()),
     ("harness".to_string(), harness_role()),
     ("nuq-fdb-worker".to_string(), queue_worker_role()),
     ("nuq-prefetch-worker".to_string(), queue_worker_role()),
-    ("nuq-reconciler-worker".to_string(), queue_worker_role()),
+    ("nuq-reconciler-worker".to_string(), reconciler_role()),
     ("nuq-worker".to_string(), queue_worker_role()),
     ("queue-worker".to_string(), queue_worker_role()),
   ])

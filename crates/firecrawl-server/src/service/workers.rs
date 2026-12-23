@@ -6,11 +6,13 @@
 //! role receives a [`WorkerRunEnv`] with the entry name and an optional
 //! cooperative [`CancelSignal`] used to drain in-flight work during shutdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+
+use firecrawl_types::Config;
 
 /// Boxed future returned by a worker role's `run`.
 pub type WorkerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), WorkerError>> + Send + 'a>>;
@@ -100,6 +102,8 @@ pub struct WorkerRunEnv {
   pub entry: String,
   /// Optional cooperative shutdown signal supplied by the caller.
   pub signal: Option<CancelSignal>,
+  /// The process configuration loaded by the entry point, when it has one.
+  pub config: Option<Config>,
 }
 
 impl WorkerRunEnv {
@@ -107,11 +111,17 @@ impl WorkerRunEnv {
     Self {
       entry: entry.into(),
       signal: None,
+      config: None,
     }
   }
 
   pub fn with_signal(mut self, signal: CancelSignal) -> Self {
     self.signal = Some(signal);
+    self
+  }
+
+  pub fn with_config(mut self, config: Config) -> Self {
+    self.config = Some(config);
     self
   }
 }
@@ -142,11 +152,12 @@ where
   Arc::new(WorkerRole(function))
 }
 
-/// One extension's contributed roles.
+/// One extension's contributed roles and the roles it removes.
 #[derive(Clone, Default)]
 pub struct WorkerSource {
   pub owner: String,
   pub workers: BTreeMap<String, Arc<dyn Worker>>,
+  pub disabled: BTreeSet<String>,
 }
 
 impl fmt::Debug for WorkerSource {
@@ -154,6 +165,7 @@ impl fmt::Debug for WorkerSource {
     f.debug_struct("WorkerSource")
       .field("owner", &self.owner)
       .field("workers", &self.workers.keys().collect::<Vec<_>>())
+      .field("disabled", &self.disabled)
       .finish()
   }
 }
@@ -197,21 +209,33 @@ impl fmt::Debug for BuiltWorkerRegistry {
 impl RoleRegistry {
   /// Builds the role registry from extension sources in registration order.
   /// A later extension registering the same role name replaces an earlier
-  /// one.
+  /// one, and an extension's disabled roles remove earlier registrations (a
+  /// later extension may register the role again).
   pub fn build(sources: Vec<WorkerSource>) -> Result<BuiltWorkerRegistry, WorkerError> {
     let mut by_name: BTreeMap<String, RoleEntry> = BTreeMap::new();
     for source in sources {
-      for (role, candidate) in source.workers {
+      let WorkerSource {
+        owner,
+        workers,
+        disabled,
+      } = source;
+      for (role, candidate) in workers {
         if role.trim().is_empty() {
-          return Err(WorkerError::BlankRole(source.owner));
+          return Err(WorkerError::BlankRole(owner));
         }
         by_name.insert(
           role,
           RoleEntry {
-            owner: source.owner.clone(),
+            owner: owner.clone(),
             worker: candidate,
           },
         );
+      }
+      for role in disabled {
+        if role.trim().is_empty() {
+          return Err(WorkerError::BlankRole(owner));
+        }
+        by_name.remove(&role);
       }
     }
     let described_roles = by_name
@@ -290,10 +314,12 @@ mod tests {
             role("core-worker", Arc::clone(&calls)),
           ),
         ]),
+        ..WorkerSource::default()
       },
       WorkerSource {
         owner: "mine".into(),
         workers: BTreeMap::from([("api".to_string(), role("mine-api", Arc::clone(&calls)))]),
+        ..WorkerSource::default()
       },
     ])
     .ok();
@@ -335,8 +361,70 @@ mod tests {
         "  ".to_string(),
         role("x", Arc::new(Mutex::new(Vec::new()))),
       )]),
+      ..WorkerSource::default()
     }]);
     assert!(matches!(result, Err(WorkerError::BlankRole(_))));
+    let blank_disabled = RoleRegistry::build(vec![WorkerSource {
+      owner: "bad".into(),
+      disabled: BTreeSet::from([" ".to_string()]),
+      ..WorkerSource::default()
+    }]);
+    assert!(matches!(blank_disabled, Err(WorkerError::BlankRole(_))));
+  }
+
+  #[test]
+  fn disables_roles_and_later_extension_can_register_them_again() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let built = RoleRegistry::build(vec![
+      WorkerSource {
+        owner: "core".into(),
+        workers: BTreeMap::from([
+          ("api".to_string(), role("core-api", Arc::clone(&calls))),
+          (
+            "worker".to_string(),
+            role("core-worker", Arc::clone(&calls)),
+          ),
+        ]),
+        ..WorkerSource::default()
+      },
+      WorkerSource {
+        owner: "disable".into(),
+        disabled: BTreeSet::from(["api".to_string()]),
+        ..WorkerSource::default()
+      },
+    ])
+    .ok();
+    let Some(built) = built else {
+      return;
+    };
+    assert!(!built.roles.has("api"));
+    assert_eq!(built.roles.owner("api"), None);
+    assert_eq!(built.roles.names(), vec!["worker".to_string()]);
+    assert!(!built.described_roles.contains_key("api"));
+
+    let reenabled = RoleRegistry::build(vec![
+      WorkerSource {
+        owner: "core".into(),
+        workers: BTreeMap::from([("api".to_string(), role("core-api", Arc::clone(&calls)))]),
+        ..WorkerSource::default()
+      },
+      WorkerSource {
+        owner: "disable".into(),
+        disabled: BTreeSet::from(["api".to_string()]),
+        ..WorkerSource::default()
+      },
+      WorkerSource {
+        owner: "late".into(),
+        workers: BTreeMap::from([("api".to_string(), role("late-api", Arc::clone(&calls)))]),
+        ..WorkerSource::default()
+      },
+    ])
+    .ok();
+    let Some(reenabled) = reenabled else {
+      return;
+    };
+    assert!(reenabled.roles.has("api"));
+    assert_eq!(reenabled.roles.owner("api"), Some("late"));
   }
 
   #[tokio::test]

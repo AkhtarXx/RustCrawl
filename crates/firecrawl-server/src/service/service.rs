@@ -104,6 +104,9 @@ pub struct Extension {
   pub routes: Routes,
   pub http: Vec<HttpComponent>,
   pub workers: BTreeMap<String, Arc<dyn Worker>>,
+  /// Process roles removed by this extension; a later extension may register
+  /// the role again.
+  pub disabled_workers: BTreeSet<String>,
 }
 
 impl fmt::Debug for Extension {
@@ -140,6 +143,7 @@ impl fmt::Debug for Extension {
           .collect::<Vec<_>>(),
       )
       .field("workers", &self.workers.keys().collect::<Vec<_>>())
+      .field("disabled_workers", &self.disabled_workers)
       .finish()
   }
 }
@@ -196,6 +200,13 @@ impl Extension {
 
   pub fn worker(mut self, role: impl Into<String>, worker: Arc<dyn Worker>) -> Self {
     self.workers.insert(role.into(), worker);
+    self
+  }
+
+  /// Removes an earlier registration of `role` (including a core role). A
+  /// later extension can register the role again.
+  pub fn disable_worker(mut self, role: impl Into<String>) -> Self {
+    self.disabled_workers.insert(role.into());
     self
   }
 }
@@ -476,6 +487,7 @@ pub fn create_service(config: ServiceConfig, parts: CoreParts) -> Result<Service
       routes,
       http,
       workers,
+      disabled_workers,
     } = extension;
     names.push(name.clone());
     hook_sources.push(HookSource {
@@ -485,6 +497,7 @@ pub fn create_service(config: ServiceConfig, parts: CoreParts) -> Result<Service
     worker_sources.push(WorkerSource {
       owner: name.clone(),
       workers,
+      disabled: disabled_workers,
     });
     let mut definitions = routes.into_definitions();
     for component in http {
@@ -656,6 +669,8 @@ pub struct RunOptions {
   /// Cooperative shutdown signal forwarded to the worker's `run`
   /// environment.
   pub signal: Option<CancelSignal>,
+  /// Process configuration forwarded to the worker's `run` environment.
+  pub config: Option<Config>,
 }
 
 impl RunOptions {
@@ -667,6 +682,32 @@ impl RunOptions {
     self.signal = Some(signal);
     self
   }
+
+  pub fn with_config(mut self, config: Config) -> Self {
+    self.config = Some(config);
+    self
+  }
+}
+
+async fn run_started_role(
+  current: &Service,
+  worker: Arc<dyn Worker>,
+  role: &str,
+  entry: &str,
+  options: RunOptions,
+) -> Result<(), ServiceError> {
+  if current.hooks.has(HookPoint::ProcessStart) {
+    current
+      .hooks
+      .run(HookPoint::ProcessStart, json!({ "role": role }))
+      .await?;
+  }
+  let env = WorkerRunEnv {
+    entry: entry.to_string(),
+    signal: options.signal,
+    config: options.config,
+  };
+  worker.run(env).await.map_err(ServiceError::Workers)
 }
 
 /// Starts one process role: checks the environment of every owner defined so
@@ -696,17 +737,56 @@ pub async fn run(
   }
   *lock(started_role_slot()) = Some(role.to_string());
   *lock(stop_run_slot()) = None;
-  if next.hooks.has(HookPoint::ProcessStart) {
-    next
-      .hooks
-      .run(HookPoint::ProcessStart, json!({ "role": role }))
-      .await?;
-  }
-  let env = WorkerRunEnv {
-    entry: entry.to_string(),
-    signal: options.signal,
+  run_started_role(&next, worker, role, entry, options).await
+}
+
+/// Runs one process role on the service already installed in this process
+/// (for example by [`install_service`] or [`replace_service`]). The role is
+/// selected from the installed service's registry and `process.start` hooks
+/// run before the role, like [`run`]. The caller owns shutdown and
+/// `process.stop` hooks.
+pub async fn run_installed_role(
+  role: &str,
+  entry: &str,
+  options: RunOptions,
+) -> Result<(), ServiceError> {
+  let current = service()?;
+  let Some(worker) = current.roles.get(role) else {
+    return Err(ServiceError::UnknownRole {
+      role: role.to_string(),
+      known: current.roles.names().join(", "),
+    });
   };
-  worker.run(env).await.map_err(ServiceError::Workers)
+  env::assert_env()?;
+  *lock(started_role_slot()) = Some(role.to_string());
+  *lock(stop_run_slot()) = None;
+  run_started_role(&current, worker, role, entry, options).await
+}
+
+/// Runs one process role through [`run`] and then cancels its signal and runs
+/// the `process.stop` hooks once the role exits (whether it succeeded or
+/// failed after installation). If the caller supplied no signal, a fresh
+/// [`CancelSignal`] is created and handed to the role.
+pub async fn run_and_shutdown(
+  next: Arc<Service>,
+  role: &str,
+  entry: &str,
+  options: RunOptions,
+) -> Result<(), ServiceError> {
+  let signal = options.signal.clone().unwrap_or_default();
+  let options = if options.signal.is_some() {
+    options
+  } else {
+    options.with_signal(signal.clone())
+  };
+  let was_installed = installed_service().is_some();
+  let result = run(Arc::clone(&next), role, entry, options).await;
+  if !was_installed && installed_service().is_some() {
+    if let Err(error) = shutdown_service(Some(role), Some(&signal)).await {
+      tracing::error!(%error, role, "process.stop hook failed during shutdown");
+    }
+  }
+  result
 }
 
 /// Runs the `process.stop` hooks at most once for the active process role.

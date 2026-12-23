@@ -12,6 +12,11 @@ use firecrawl_server::service::{
   installed_service, process_role, replace_service, run, run_process_stop, service,
   shutdown_service, worker,
 };
+use firecrawl_server::{
+  ServerError, run_process_role, run_process_role_with_service, serve, serve_with_service,
+  serve_with_service_and_options,
+};
+use firecrawl_types::Config;
 use serde_json::{Value, json};
 
 static GLOBAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -505,6 +510,351 @@ async fn workers_run_enabled_and_disabled_roles_and_drain_during_active_job()
     order.lock().map(|v| v.clone()).unwrap_or_default(),
     vec!["process.stop".to_string()]
   );
+
+  replace_service(None);
+  Ok(())
+}
+
+#[tokio::test]
+async fn serve_with_service_runs_overridden_api_role_with_hooks_and_config()
+-> Result<(), Box<dyn std::error::Error>> {
+  let _guard = GLOBAL.lock().await;
+  replace_service(None);
+
+  let order = Arc::new(Mutex::new(Vec::<String>::new()));
+  let start_order = Arc::clone(&order);
+  let worker_order = Arc::clone(&order);
+  let stop_order = Arc::clone(&order);
+  let seen_port = Arc::new(AtomicUsize::new(0));
+  let port_sink = Arc::clone(&seen_port);
+
+  let service = Arc::new(create_service(
+    ServiceConfig::new().extension(
+      Extension::new("custom-api")
+        .hooks(
+          HookHandlers::new()
+            .on_await(HookPoint::ProcessStart, move |payload| {
+              let order = Arc::clone(&start_order);
+              async move {
+                let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                let installed = installed_service().is_some();
+                order
+                  .lock()
+                  .map(|mut entries| entries.push(format!("start:{role}:{installed}")))
+                  .ok();
+                Ok(())
+              }
+            })
+            .on_await(HookPoint::ProcessStop, move |payload| {
+              let order = Arc::clone(&stop_order);
+              async move {
+                let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                order
+                  .lock()
+                  .map(|mut entries| entries.push(format!("stop:{role}")))
+                  .ok();
+                Ok(())
+              }
+            }),
+        )
+        .worker(
+          "api",
+          worker(move |env: WorkerRunEnv| {
+            let order = Arc::clone(&worker_order);
+            let seen_port = Arc::clone(&port_sink);
+            async move {
+              let port = env.config.as_ref().map(|config| config.worker_port);
+              seen_port.store(usize::from(port.unwrap_or(0)), Ordering::SeqCst);
+              let role = process_role().unwrap_or_default();
+              let installed = installed_service().is_some();
+              order
+                .lock()
+                .map(|mut entries| {
+                  entries.push(format!("worker:{}:{role}:{installed}", env.entry));
+                })
+                .ok();
+              Ok(())
+            }
+          }),
+        ),
+    ),
+    CoreParts::new(Extension::new("core")),
+  )?);
+
+  let mut config = Config::from_env();
+  config.worker_port = 41_234;
+  config.redis_url = Some("redis://127.0.0.1:1/".to_string());
+  // The overridden api role replaces the core HTTP role, so startup succeeds
+  // without connecting to Redis and receives the entry point's config.
+  serve_with_service(config, Arc::clone(&service)).await?;
+  assert_eq!(seen_port.load(Ordering::SeqCst), 41_234);
+  assert_eq!(process_role().as_deref(), Some("api"));
+  assert!(installed_service().is_some());
+  assert_eq!(
+    order
+      .lock()
+      .map(|entries| entries.clone())
+      .unwrap_or_default(),
+    vec![
+      "start:api:true".to_string(),
+      "worker:serve:api:true".to_string(),
+      "stop:api".to_string(),
+    ]
+  );
+
+  replace_service(None);
+  Ok(())
+}
+
+#[tokio::test]
+async fn serve_uses_preinstalled_service_and_refuses_disabled_api_role()
+-> Result<(), Box<dyn std::error::Error>> {
+  let _guard = GLOBAL.lock().await;
+  replace_service(None);
+
+  // A service installed before `serve` supplies the api role.
+  let called = Arc::new(AtomicUsize::new(0));
+  let stopped = Arc::new(AtomicUsize::new(0));
+  let called_flag = Arc::clone(&called);
+  let stopped_flag = Arc::clone(&stopped);
+  let service = Arc::new(create_service(
+    ServiceConfig::new().extension(
+      Extension::new("preinstalled-api")
+        .hooks(
+          HookHandlers::new().on_await(HookPoint::ProcessStop, move |_| {
+            let stopped = Arc::clone(&stopped_flag);
+            async move {
+              stopped.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }
+          }),
+        )
+        .worker(
+          "api",
+          worker(move |_env| {
+            let called = Arc::clone(&called_flag);
+            async move {
+              called.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }
+          }),
+        ),
+    ),
+    CoreParts::new(Extension::new("core")),
+  )?);
+  replace_service(Some(Arc::clone(&service)));
+  serve(Config::from_env()).await?;
+  assert_eq!(called.load(Ordering::SeqCst), 1);
+  assert_eq!(stopped.load(Ordering::SeqCst), 1);
+  assert_eq!(process_role().as_deref(), Some("api"));
+  replace_service(None);
+
+  // Disabling the api role removes it from the registry, so startup fails
+  // before installing the service or binding a listener.
+  let disabled = Arc::new(create_service(
+    ServiceConfig::new().extension(Extension::new("disable-api").disable_worker("api")),
+    CoreParts::new(Extension::new("core")),
+  )?);
+  assert!(!disabled.roles.has("api"));
+  assert!(!disabled.describe().roles.contains_key("api"));
+  let error = serve_with_service(Config::from_env(), Arc::clone(&disabled)).await;
+  match error {
+    Err(ServerError::Role(message)) => {
+      assert!(message.contains("Unknown role \"api\""), "{message}");
+    }
+    other => panic!("expected role error, got {other:?}"),
+  }
+  assert!(installed_service().is_none());
+  assert_eq!(process_role(), None);
+
+  let worker_disabled = Arc::new(create_service(
+    ServiceConfig::new().extension(Extension::new("disable-worker").disable_worker("queue-worker")),
+    CoreParts::new(Extension::new("core")),
+  )?);
+  let error = run_process_role_with_service(
+    Arc::clone(&worker_disabled),
+    "queue-worker",
+    Config::from_env(),
+  )
+  .await;
+  assert!(matches!(error, Err(ServerError::Role(_))));
+  assert!(installed_service().is_none());
+  Ok(())
+}
+
+#[tokio::test]
+async fn serve_with_service_drains_active_job_on_shutdown_signal()
+-> Result<(), Box<dyn std::error::Error>> {
+  let _guard = GLOBAL.lock().await;
+  replace_service(None);
+
+  let started = Arc::new(tokio::sync::Notify::new());
+  let completed = Arc::new(AtomicUsize::new(0));
+  let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let stop_calls = Arc::new(AtomicUsize::new(0));
+
+  let started_flag = Arc::clone(&started);
+  let completed_flag = Arc::clone(&completed);
+  let drained_flag = Arc::clone(&drained);
+  let stop_counter = Arc::clone(&stop_calls);
+
+  let service = Arc::new(create_service(
+    ServiceConfig::new().extension(
+      Extension::new("draining-api")
+        .hooks(
+          HookHandlers::new().on_await(HookPoint::ProcessStop, move |_| {
+            let stop_counter = Arc::clone(&stop_counter);
+            async move {
+              stop_counter.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }
+          }),
+        )
+        .worker(
+          "api",
+          worker(move |env: WorkerRunEnv| {
+            let started = Arc::clone(&started_flag);
+            let completed = Arc::clone(&completed_flag);
+            let drained = Arc::clone(&drained_flag);
+            async move {
+              let signal = env.signal.unwrap_or_default();
+              started.notify_one();
+              // The active job finishes after shutdown is requested.
+              tokio::time::sleep(Duration::from_millis(40)).await;
+              completed.fetch_add(1, Ordering::SeqCst);
+              signal.cancelled().await;
+              drained.store(signal.is_cancelled(), Ordering::SeqCst);
+              Ok(())
+            }
+          }),
+        ),
+    ),
+    CoreParts::new(Extension::new("core")),
+  )?);
+
+  let signal = firecrawl_server::service::CancelSignal::new();
+  let handle = {
+    let service = Arc::clone(&service);
+    let signal = signal.clone();
+    tokio::spawn(async move {
+      serve_with_service_and_options(
+        Config::from_env(),
+        service,
+        RunOptions::default().with_signal(signal),
+      )
+      .await
+    })
+  };
+  started.notified().await;
+  assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+  signal.cancel();
+  let outcome = handle.await?;
+  assert!(outcome.is_ok(), "serve failed: {outcome:?}");
+  assert_eq!(completed.load(Ordering::SeqCst), 1);
+  assert!(drained.load(Ordering::SeqCst));
+  assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(process_role().as_deref(), Some("api"));
+
+  replace_service(None);
+  Ok(())
+}
+
+#[tokio::test]
+async fn worker_and_reconciler_roles_run_through_service_registry()
+-> Result<(), Box<dyn std::error::Error>> {
+  let _guard = GLOBAL.lock().await;
+
+  for (role, port) in [
+    ("queue-worker", 41_001_u16),
+    ("nuq-reconciler-worker", 41_002_u16),
+  ] {
+    replace_service(None);
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let start_order = Arc::clone(&order);
+    let worker_order = Arc::clone(&order);
+    let stop_order = Arc::clone(&order);
+    let seen_port = Arc::new(AtomicUsize::new(0));
+    let port_sink = Arc::clone(&seen_port);
+
+    let service = Arc::new(create_service(
+      ServiceConfig::new().extension(
+        Extension::new("custom-role")
+          .hooks(
+            HookHandlers::new()
+              .on_await(HookPoint::ProcessStart, move |payload| {
+                let order = Arc::clone(&start_order);
+                async move {
+                  let started = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                  order
+                    .lock()
+                    .map(|mut entries| entries.push(format!("start:{started}")))
+                    .ok();
+                  Ok(())
+                }
+              })
+              .on_await(HookPoint::ProcessStop, move |payload| {
+                let order = Arc::clone(&stop_order);
+                async move {
+                  let stopped = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                  order
+                    .lock()
+                    .map(|mut entries| entries.push(format!("stop:{stopped}")))
+                    .ok();
+                  Ok(())
+                }
+              }),
+          )
+          .worker(
+            role,
+            worker(move |env: WorkerRunEnv| {
+              let order = Arc::clone(&worker_order);
+              let seen_port = Arc::clone(&port_sink);
+              async move {
+                let port = env.config.as_ref().map(|config| config.worker_port);
+                seen_port.store(usize::from(port.unwrap_or(0)), Ordering::SeqCst);
+                let active = process_role().unwrap_or_default();
+                let service_ok = service().is_ok();
+                order
+                  .lock()
+                  .map(|mut entries| {
+                    entries.push(format!("worker:{active}:{service_ok}:{}", env.entry));
+                  })
+                  .ok();
+                Ok(())
+              }
+            }),
+          ),
+      ),
+      CoreParts::new(Extension::new("core")),
+    )?);
+
+    assert!(service.roles.has(role));
+    assert_eq!(service.roles.owner(role), Some("custom-role"));
+    let mut config = Config::from_env();
+    config.worker_port = port;
+    config.redis_url = Some("redis://127.0.0.1:1/".to_string());
+    if role == "queue-worker" {
+      // The firecrawl-worker binary path: use the service installed before
+      // startup, falling back to the default service when none is installed.
+      replace_service(Some(Arc::clone(&service)));
+      run_process_role(role, config).await?;
+    } else {
+      run_process_role_with_service(Arc::clone(&service), role, config).await?;
+    }
+    assert_eq!(seen_port.load(Ordering::SeqCst), usize::from(port));
+    assert_eq!(process_role().as_deref(), Some(role));
+    let entries = order
+      .lock()
+      .map(|entries| entries.clone())
+      .unwrap_or_default();
+    assert_eq!(entries.len(), 3, "{role}: {entries:?}");
+    assert_eq!(entries[0], format!("start:{role}"));
+    assert!(
+      entries[1].starts_with(&format!("worker:{role}:true:")),
+      "{entries:?}"
+    );
+    assert_eq!(entries[2], format!("stop:{role}"));
+  }
 
   replace_service(None);
   Ok(())

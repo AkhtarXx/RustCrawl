@@ -1100,6 +1100,15 @@ async fn run_crawl_finished_loop(
 /// to the job processors is FDB-backed, so kickoffs and discovered links
 /// enqueue onto the same FDB queue.
 pub async fn run_fdb_worker(config: Config) -> Result<(), WorkerError> {
+  run_fdb_worker_until(config, crate::shutdown_signal()).await
+}
+
+/// Runs the NuQ FoundationDB worker until `shutdown` resolves. An in-flight
+/// job is finished and its terminal outcome written before the loop exits.
+pub async fn run_fdb_worker_until<F>(config: Config, shutdown: F) -> Result<(), WorkerError>
+where
+  F: Future<Output = ()> + Send,
+{
   let runtime_config = FdbRuntimeConfig::from_env();
   let client = open_native_backend(&config, &runtime_config).await?;
   let queue = QueueService::connect_fdb(Arc::clone(&client), runtime_config.queue);
@@ -1156,9 +1165,7 @@ pub async fn run_fdb_worker(config: Config) -> Result<(), WorkerError> {
   ));
   let handler = production_handler(Arc::clone(&state));
   let observer = production_observer(Arc::clone(&state));
-  worker
-    .run(handler, Some(observer), crate::shutdown_signal())
-    .await;
+  worker.run(handler, Some(observer), shutdown).await;
 
   let _ = shutdown_tx.send(true);
   let _ = crawl_finished_task.await;

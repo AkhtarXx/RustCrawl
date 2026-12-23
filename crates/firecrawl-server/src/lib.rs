@@ -50,6 +50,9 @@ pub enum ServerError {
   /// The default service could not be composed.
   #[error("service setup failed: {0}")]
   Service(String),
+  /// The selected process role was missing, disabled or failed.
+  #[error("process role failed: {0}")]
+  Role(String),
   /// The configured address could not be bound.
   #[error("failed to bind on {host}:{port}: {source}")]
   Bind {
@@ -66,25 +69,148 @@ pub enum ServerError {
 /// `config.host`/`config.port` until the process is asked to stop, as pinned
 /// in `CONVENTIONS.md`: `pub async fn serve(config: Config) ->
 /// Result<(), ServerError>`.
+///
+/// The API runs as the service role `"api"`. When a service was installed
+/// before startup (for example by an embedding binary or a test), its role
+/// registry is used; otherwise the default service is built and installed by
+/// the service lifecycle.
 pub async fn serve(config: Config) -> Result<(), ServerError> {
   if let Some(error) = parse::upload_storage_error(&config) {
     return Err(ServerError::UploadStorage(error));
   }
+  let service = match service::installed_service() {
+    Some(installed) => installed,
+    None => service::default_service().map_err(|error| ServerError::Service(error.to_string()))?,
+  };
+  serve_with_service(config, service).await
+}
+
+/// Serves the API using an explicit service, selecting the `"api"` role from
+/// its registry and running the service lifecycle (`process.start` hooks,
+/// cooperative shutdown signal and `process.stop` hooks).
+pub async fn serve_with_service(
+  config: Config,
+  service: Arc<service::Service>,
+) -> Result<(), ServerError> {
+  serve_with_service_and_options(config, service, service::RunOptions::new()).await
+}
+
+/// Like [`serve_with_service`], with caller-supplied [`service::RunOptions`]
+/// (an external cancellation signal and/or process configuration).
+pub async fn serve_with_service_and_options(
+  config: Config,
+  service: Arc<service::Service>,
+  options: service::RunOptions,
+) -> Result<(), ServerError> {
+  if let Some(error) = parse::upload_storage_error(&config) {
+    return Err(ServerError::UploadStorage(error));
+  }
+  run_role_in_service(service, "api", "serve", options.with_config(config)).await
+}
+
+/// Runs a named process role of the default service (or of a service already
+/// installed in this process) until the role exits or the process receives
+/// Ctrl-C/SIGTERM. Used by the `firecrawl-worker` and `firecrawl-reconciler`
+/// binaries.
+pub async fn run_process_role(role: &str, config: Config) -> Result<(), ServerError> {
+  let service = match service::installed_service() {
+    Some(installed) => installed,
+    None => service::default_service().map_err(|error| ServerError::Service(error.to_string()))?,
+  };
+  run_process_role_with_service(service, role, config).await
+}
+
+/// Runs a named process role of an explicit service through the registry and
+/// lifecycle, wiring Ctrl-C/SIGTERM to the role's cancellation signal and
+/// running `process.stop` hooks when the role exits.
+pub async fn run_process_role_with_service(
+  service: Arc<service::Service>,
+  role: &str,
+  config: Config,
+) -> Result<(), ServerError> {
+  let entry = std::env::current_exe()
+    .ok()
+    .and_then(|path| path.to_str().map(str::to_string))
+    .unwrap_or_else(|| "firecrawl-server".to_string());
+  run_role_in_service(
+    service,
+    role,
+    &entry,
+    service::RunOptions::new().with_config(config),
+  )
+  .await
+}
+
+async fn run_role_in_service(
+  service: Arc<service::Service>,
+  role: &str,
+  entry: &str,
+  options: service::RunOptions,
+) -> Result<(), ServerError> {
+  let signal = options.signal.clone().unwrap_or_default();
+  let options = if options.signal.is_some() {
+    options
+  } else {
+    options.with_signal(signal.clone())
+  };
+  let os_signal = signal.clone();
+  let signal_task = tokio::spawn(async move {
+    let cancel = os_signal.clone();
+    tokio::select! {
+      _ = shutdown_signal() => cancel.cancel(),
+      _ = os_signal.cancelled() => {}
+    }
+  });
+  let result = match service::installed_service() {
+    Some(installed) if Arc::ptr_eq(&installed, &service) => {
+      let result = service::run_installed_role(role, entry, options).await;
+      let should_stop = !matches!(
+        &result,
+        Err(service::ServiceError::UnknownRole { .. })
+          | Err(service::ServiceError::Env(_))
+          | Err(service::ServiceError::NoServiceInstalled)
+      );
+      if should_stop {
+        if let Err(error) = service::shutdown_service(Some(role), Some(&signal)).await {
+          tracing::error!(%error, role, "process.stop hook failed during shutdown");
+        }
+      }
+      result
+    }
+    Some(_) => Err(service::ServiceError::AlreadyInstalled),
+    None => service::run_and_shutdown(service, role, entry, options).await,
+  };
+  signal_task.abort();
+  result.map_err(service_error_to_server)
+}
+
+fn service_error_to_server(error: service::ServiceError) -> ServerError {
+  match &error {
+    service::ServiceError::Env(env_error) => ServerError::Environment(env_error.to_string()),
+    service::ServiceError::UnknownRole { .. } | service::ServiceError::Workers(_) => {
+      ServerError::Role(error.to_string())
+    }
+    _ => ServerError::Service(error.to_string()),
+  }
+}
+
+/// Serves the API as the core `"api"` role: connects the queue/store, builds
+/// the router with the installed service and serves until the role's
+/// cancellation signal (or Ctrl-C/SIGTERM when called without one).
+pub(crate) async fn serve_api(
+  config: Config,
+  service: Arc<service::Service>,
+  signal: Option<service::CancelSignal>,
+) -> Result<(), ServerError> {
   let queue = connect_queue(&config).await?;
   let store = CrawlStore::connect(&config)
     .await
     .map_err(|error| ServerError::Store(error.to_string()))?;
 
   let country_db = country::load_country_db(&config).map_err(ServerError::CountryDb)?;
-
-  let service =
-    service::default_service().map_err(|error| ServerError::Service(error.to_string()))?;
   // Same contract as `service::run`: extensions/modules that declare env
   // schemas get validation before the standalone server accepts traffic.
   validate_service_env()?;
-  if service::installed_service().is_none() {
-    let _ = service::install_service(Arc::clone(&service));
-  }
 
   let app = build_router_with_service(
     AppState {
@@ -113,8 +239,14 @@ pub async fn serve(config: Config) -> Result<(), ServerError> {
   );
 
   let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+  let shutdown = async move {
+    match signal {
+      Some(signal) => signal.cancelled().await,
+      None => shutdown_signal().await,
+    }
+  };
   let served = axum::serve(listener, app)
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await;
   let _ = finish_api_shutdown().await;
   served.map_err(|error| ServerError::Serve(error.to_string()))
