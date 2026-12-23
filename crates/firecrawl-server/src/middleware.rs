@@ -489,6 +489,10 @@ pub enum ApiError {
   /// 400 `BAD_REQUEST` with the aggregated zod-style issues in `details`,
   /// rendered by `validationErrorHandler` (`lib/validation-error-handler.ts`).
   Validation { issues: Vec<ValidationIssue> },
+  /// 400 with no `code`, `error: "Invalid request body"` and the zod issues in
+  /// `details`: the `/v2/search` route's `onParseError` and controller
+  /// `ZodError` catch (`routes/v2.ts`, `controllers/v2/search.ts`).
+  InvalidRequestBody { issues: Vec<ValidationIssue> },
   /// 429 `{success:false, error}` for `QueueFullError` (`lib/queue-full-error.ts`).
   QueueFull { message: String },
   /// 400 with `code: "BAD_REQUEST_INVALID_JSON"` (the body-parser
@@ -612,6 +616,15 @@ impl IntoResponse for ApiError {
         )
           .into_response()
       }
+      Self::InvalidRequestBody { issues } => (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse {
+          error: "Invalid request body".to_string(),
+          details: serde_json::to_value(issues).ok(),
+          ..ErrorResponse::plain(String::new())
+        }),
+      )
+        .into_response(),
       Self::QueueFull { message } => (
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorResponse::plain(message.clone())),
@@ -1020,25 +1033,33 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn validation_uses_first_custom_issue_message_and_logs_unsupported_protocol() {
+  async fn validation_uses_format_issue_for_unsupported_protocol_and_custom_issue_message() {
     let issues = firecrawl_types::options::validate_scrape_request_wire(
       &serde_json::json!({ "url": "ftp://secret.example/private", "timeout": 1000 }),
     );
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].code, "custom");
+    assert_eq!(issues[0].code, "invalid_format");
     assert_eq!(issues[0].message, "URL uses unsupported protocol");
     assert_eq!(issues[0].path, vec![serde_json::json!("url")]);
     let response = ApiError::Validation { issues }.into_response();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let json = response_json(response).await;
-    assert_eq!(
-      json["error"],
-      serde_json::json!("URL uses unsupported protocol")
-    );
+    assert_eq!(json["code"], serde_json::json!("BAD_REQUEST"));
+    assert_eq!(json["error"], serde_json::json!("Bad Request"));
     assert_eq!(
       json["details"],
-      serde_json::json!([{ "code": "custom", "path": ["url"], "message": "URL uses unsupported protocol" }])
+      serde_json::json!([{ "code": "invalid_format", "path": ["url"], "message": "URL uses unsupported protocol" }])
     );
+
+    let response = ApiError::Validation {
+      issues: vec![ValidationIssue::custom(
+        vec![serde_json::json!("url")],
+        "Custom URL error",
+      )],
+    }
+    .into_response();
+    let json = response_json(response).await;
+    assert_eq!(json["error"], serde_json::json!("Custom URL error"));
   }
 
   #[tokio::test]
@@ -1942,6 +1963,7 @@ mod tests {
         serde_json::json!({
           "urls": ["ftp://bad.example", 5],
           "appendToId": "nope",
+          "ignoreInvalidURLs": false,
           "formats": [{ "type": "screenshot", "quality": 0 }],
           "timeout": 10,
           "mystery": true
@@ -1968,32 +1990,6 @@ mod tests {
           serde_json::json!(["limit"]),
           serde_json::json!(["location", "country"]),
           serde_json::json!(["headers", "X-Test"]),
-          serde_json::json!([]),
-        ],
-      ),
-      (
-        "/v2/search",
-        serde_json::json!({
-          "query": 5,
-          "limit": 101,
-          "objective": "agent metadata is stripped",
-          "clientModel": "agent metadata is stripped",
-          "sources": ["web", { "type": "news", "tbs": "x" }, "bogus"],
-          "scrapeOptions": {
-            "formats": [{ "type": "screenshot", "quality": 0 }],
-            "timeout": 10,
-            "mystery": true
-          },
-          "mystery": true
-        }),
-        vec![
-          serde_json::json!(["query"]),
-          serde_json::json!(["limit"]),
-          serde_json::json!(["sources", 1]),
-          serde_json::json!(["sources", 2]),
-          serde_json::json!(["scrapeOptions", "formats", 0, "quality"]),
-          serde_json::json!(["scrapeOptions", "timeout"]),
-          serde_json::json!(["scrapeOptions"]),
           serde_json::json!([]),
         ],
       ),
@@ -2025,6 +2021,44 @@ mod tests {
       assert_eq!(second_status, StatusCode::BAD_REQUEST);
       assert_eq!(first, second, "{uri}: ordering must be deterministic");
     }
+
+    // `/v2/search` uses its route-level `onParseError` envelope: no `code`
+    // and `error: "Invalid request body"`, even when an unrecognized key is
+    // present alongside other issues.
+    let search_body = serde_json::json!({
+      "query": 5,
+      "limit": 101,
+      "objective": "agent metadata is stripped",
+      "clientModel": "agent metadata is stripped",
+      "sources": ["web", { "type": "news", "tbs": "x" }, "bogus"],
+      "scrapeOptions": {
+        "formats": [{ "type": "screenshot", "quality": 0 }],
+        "timeout": 10,
+        "mystery": true
+      },
+      "mystery": true
+    });
+    let (status, first) = post_json(&app, "/v2/search", search_body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{first}");
+    assert_eq!(first["success"], serde_json::json!(false));
+    assert!(first.get("code").is_none(), "{first}");
+    assert_eq!(first["error"], serde_json::json!("Invalid request body"));
+    assert_eq!(
+      detail_paths(&first),
+      vec![
+        serde_json::json!(["query"]),
+        serde_json::json!(["limit"]),
+        serde_json::json!(["sources", 1]),
+        serde_json::json!(["sources", 2]),
+        serde_json::json!(["scrapeOptions", "formats", 0, "quality"]),
+        serde_json::json!(["scrapeOptions", "timeout"]),
+        serde_json::json!(["scrapeOptions"]),
+        serde_json::json!([]),
+      ]
+    );
+    let (second_status, second) = post_json(&app, "/v2/search", search_body).await;
+    assert_eq!(second_status, StatusCode::BAD_REQUEST);
+    assert_eq!(first, second, "search ordering must be deterministic");
 
     // No unrecognized key: the generic "Bad Request" message is used.
     let (status, body) = post_json(
@@ -2088,6 +2122,101 @@ mod tests {
       let (status, response) = post_json(&app, uri, body).await;
       assert_eq!(status, StatusCode::OK, "{uri}: {response}");
     }
+  }
+
+  #[tokio::test]
+  async fn replay_validation_regressions_match_original_envelopes() {
+    let app = validation_entry_app();
+
+    // Scheme-less host:port/path is normalized instead of rejected as an
+    // unsupported protocol.
+    let (status, body) = post_json(
+      &app,
+      "/v2/scrape",
+      serde_json::json!({ "url": "127.0.0.1:8099/a" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Invalid URL / unsupported protocol / bad webhook URL are `invalid_format`
+    // issues, so validationErrorHandler renders the generic "Bad Request".
+    for (uri, payload, expected_message) in [
+      (
+        "/v2/scrape",
+        serde_json::json!({ "url": "not a url" }),
+        "Invalid URL",
+      ),
+      (
+        "/v2/scrape",
+        serde_json::json!({ "url": "ftp://example.com/x" }),
+        "URL uses unsupported protocol",
+      ),
+      (
+        "/v2/crawl",
+        serde_json::json!({ "url": "https://example.com", "webhook": "nope" }),
+        "Invalid URL",
+      ),
+    ] {
+      let (status, body) = post_json(&app, uri, payload).await;
+      assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+      assert_eq!(body["success"], serde_json::json!(false), "{uri}");
+      assert_eq!(body["code"], serde_json::json!("BAD_REQUEST"), "{uri}");
+      assert_eq!(body["error"], serde_json::json!("Bad Request"), "{uri}");
+      assert_eq!(
+        body["details"][0]["code"],
+        serde_json::json!("invalid_format"),
+        "{uri}: {body}"
+      );
+      assert_eq!(
+        body["details"][0]["message"],
+        serde_json::json!(expected_message),
+        "{uri}: {body}"
+      );
+    }
+
+    // `/v2/search` route parse errors have no `code` and use
+    // `error: "Invalid request body"`.
+    for payload in [
+      serde_json::json!({ "query": "x", "limitt": 1 }),
+      serde_json::json!({}),
+    ] {
+      let (status, body) = post_json(&app, "/v2/search", payload).await;
+      assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+      assert_eq!(body["success"], serde_json::json!(false));
+      assert!(body.get("code").is_none(), "{body}");
+      assert_eq!(body["error"], serde_json::json!("Invalid request body"));
+      assert!(
+        body["details"]
+          .as_array()
+          .is_some_and(|issues| !issues.is_empty()),
+        "{body}"
+      );
+    }
+
+    // `ignoreInvalidURLs: true` selects the no-URL-validation schema so the
+    // controller can partition invalid URLs; explicit `false` validates them.
+    let (status, body) = post_json(
+      &app,
+      "/v2/batch/scrape",
+      serde_json::json!({
+        "urls": ["https://example.com/a", "nope nope"],
+        "ignoreInvalidURLs": true
+      }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_json(
+      &app,
+      "/v2/batch/scrape",
+      serde_json::json!({
+        "urls": ["https://example.com/a", "nope nope"],
+        "ignoreInvalidURLs": false
+      }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], serde_json::json!("BAD_REQUEST"));
+    assert_eq!(body["error"], serde_json::json!("Bad Request"));
   }
 
   #[tokio::test]
