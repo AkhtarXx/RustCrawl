@@ -388,14 +388,25 @@ async fn record_scrape_terminal(
 /// the scrape queue carries member scrapes and sitemap fetches, and the crawl
 /// queue carries kickoffs. One background sweep finishes crawls.
 ///
-/// The binary in `src/bin/firecrawl-worker.rs` is a thin wrapper around
-/// this; the server can also embed it for single-process deployments.
+/// The `firecrawl-worker` binary in `firecrawl-server` is a thin wrapper
+/// around this; the server can also embed it for single-process deployments.
 pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
+  run_worker_until(config, shutdown_signal()).await
+}
+
+/// Runs the worker like [`run_worker`], but exits when `shutdown` resolves
+/// instead of installing its own Ctrl-C/SIGTERM listener. In-flight BullMQ
+/// jobs finish within the shutdown grace period and an active FoundationDB
+/// job finishes before the loop exits.
+pub async fn run_worker_until<F>(config: Config, shutdown: F) -> Result<(), WorkerError>
+where
+  F: Future<Output = ()> + Send,
+{
   if firecrawl_queue::queue::QueueBackendKind::from_env()
     == firecrawl_queue::queue::QueueBackendKind::Fdb
   {
     tracing::info!("NUQ_BACKEND selects FoundationDB; starting NuQ FDB worker");
-    return fdb_runtime::run_fdb_worker(config).await;
+    return fdb_runtime::run_fdb_worker_until(config, shutdown).await;
   }
   let queue = QueueService::connect(&config).await.map_err(queue_error)?;
   let store = CrawlStore::connect(&config).await.map_err(queue_error)?;
@@ -470,7 +481,7 @@ pub async fn run_worker(config: Config) -> Result<(), WorkerError> {
   let sweeper = tokio::spawn(crawl_logic::run_crawl_sweeper(Arc::clone(&state)));
   let health = tokio::spawn(health::serve(Arc::clone(&state)));
 
-  shutdown_signal().await;
+  shutdown.await;
   tracing::info!("Shutdown signal received, closing workers");
   sweeper.abort();
   health.abort();
