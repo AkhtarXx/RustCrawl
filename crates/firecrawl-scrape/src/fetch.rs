@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::meta::ScrapeMeta;
 use firecrawl_types::ScrapeFailure;
+use firecrawl_types::net::GuardedSendError;
 
 pub const META_CHARSET_PRESCAN_BYTES: usize = 1024;
 
@@ -478,7 +479,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
     while let Some(chunk) = response
       .chunk()
       .await
-      .map_err(|e| classify_fetch_error(&e, meta))?
+      .map_err(|e| classify_fetch_error(&GuardedSendError::from(e), meta))?
     {
       if bytes.len().saturating_add(chunk.len()) as u64 > limit {
         return Err(too_large());
@@ -490,7 +491,7 @@ pub async fn scrape_url_with_fetch(meta: &ScrapeMeta) -> Result<FetchedPage, Scr
     response
       .bytes()
       .await
-      .map_err(|error| classify_fetch_error(&error, meta))?
+      .map_err(|error| classify_fetch_error(&GuardedSendError::from(error), meta))?
   };
   if meta.options.only_raw_base64() {
     return Ok(FetchedPage {
@@ -553,12 +554,18 @@ fn save_fetch_recording(
 /// Map transport failures onto the original's error taxonomy: TLS certificate
 /// failures become `SSLError`, DNS failures become `DNSResolutionError`, and
 /// anything else stays an engine error.
-fn classify_fetch_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeFailure {
-  let causes = firecrawl_types::net::error_causes(error);
+fn classify_fetch_error(error: &GuardedSendError, meta: &ScrapeMeta) -> ScrapeFailure {
+  let causes = error.causes();
   let lowered = causes.to_ascii_lowercase();
-  // The guard refuses inside DNS resolution, which is not a DNS failure.
-  if causes.contains(firecrawl_types::net::INSECURE_CONNECTION) {
-    return ScrapeFailure::Unknown { inner: causes };
+  // The guard refuses inside DNS resolution or while following a redirect,
+  // which is not a DNS failure.
+  if error.is_refused() || causes.contains(firecrawl_types::net::INSECURE_CONNECTION) {
+    let inner = if causes.is_empty() {
+      error.to_string()
+    } else {
+      causes
+    };
+    return ScrapeFailure::Unknown { inner };
   }
   if lowered.contains("dns") || lowered.contains("resolve") || lowered.contains("lookup") {
     let hostname = url::Url::parse(meta.rewritten_url_or_url())
@@ -586,7 +593,11 @@ fn classify_fetch_error(error: &reqwest::Error, meta: &ScrapeMeta) -> ScrapeFail
     return ScrapeFailure::UpstreamConnection;
   }
   ScrapeFailure::Unknown {
-    inner: format!("{error}: {causes}"),
+    inner: if causes.is_empty() {
+      error.to_string()
+    } else {
+      format!("{error}: {causes}")
+    },
   }
 }
 
@@ -708,5 +719,131 @@ mod tests {
     assert!(specialty_scrape_check(Some("application/json")).is_ok());
     assert!(specialty_scrape_check(Some("text/plain")).is_ok());
     assert!(specialty_scrape_check(None).is_ok());
+  }
+
+  /// A tiny HTTP proxy for fetch-engine redirect tests: records each request
+  /// line and answers with the scripted responses in order.
+  async fn fetch_test_proxy(
+    responses: Vec<&'static str>,
+  ) -> (
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+  ) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind proxy");
+    let port = listener.local_addr().expect("proxy address").port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+      let mut remaining = responses.into_iter();
+      loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+          break;
+        };
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+          let Ok(read) = stream.read(&mut buffer).await else {
+            break;
+          };
+          if read == 0 {
+            break;
+          }
+          request.extend_from_slice(&buffer[..read]);
+          if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+          }
+        }
+        if request.is_empty() {
+          continue;
+        }
+        let head = String::from_utf8_lossy(&request);
+        let line = head.lines().next().unwrap_or_default().to_string();
+        recorded
+          .lock()
+          .unwrap_or_else(|poison| poison.into_inner())
+          .push(line);
+        let response = remaining.next().unwrap_or(
+          "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+      }
+    });
+    (port, seen, task)
+  }
+
+  fn proxied_fetch_meta(port: u16, id: &str) -> ScrapeMeta {
+    use crate::internal::InternalOptions;
+    use firecrawl_types::{Config, ScrapeOptions};
+
+    let mut config = Config::from_env();
+    config.allow_local_webhooks = true;
+    config.proxy_server = Some(format!("http://127.0.0.1:{port}"));
+    config.proxy_username = None;
+    config.proxy_password = None;
+    ScrapeMeta::new_with_config(
+      id.to_string(),
+      "http://localhost:9/start".to_string(),
+      ScrapeOptions::default(),
+      InternalOptions::default(),
+      &config,
+    )
+  }
+
+  #[tokio::test]
+  async fn proxied_fetch_refuses_metadata_redirect_before_second_request() {
+    let (port, seen, task) = fetch_test_proxy(vec![
+      "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    ])
+    .await;
+    let meta = proxied_fetch_meta(port, "proxy-redirect-metadata");
+    let failure = scrape_url_with_fetch(&meta)
+      .await
+      .expect_err("metadata redirect must be refused");
+    assert!(
+      matches!(&failure, ScrapeFailure::Unknown { inner } if inner.contains(firecrawl_types::net::INSECURE_CONNECTION)),
+      "unexpected failure: {failure:?}"
+    );
+    let requests = seen
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .clone();
+    assert_eq!(
+      requests.len(),
+      1,
+      "the redirect target must not be requested: {requests:?}"
+    );
+    task.abort();
+  }
+
+  #[tokio::test]
+  async fn proxied_fetch_follows_safe_redirect() {
+    let (port, seen, task) = fetch_test_proxy(vec![
+      "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+    ])
+    .await;
+    let meta = proxied_fetch_meta(port, "proxy-redirect-safe");
+    let page = scrape_url_with_fetch(&meta)
+      .await
+      .expect("safe redirect should be followed");
+    assert_eq!(page.status_code, 200);
+    assert_eq!(page.url, "http://localhost:9/final");
+    assert_eq!(page.html, "hello world");
+    let requests = seen
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .clone();
+    assert_eq!(
+      requests.len(),
+      2,
+      "both hops should reach the proxy: {requests:?}"
+    );
+    task.abort();
   }
 }
