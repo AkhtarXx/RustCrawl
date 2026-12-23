@@ -96,8 +96,16 @@ impl TxContext {
   }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct MockState {
+  data: BTreeMap<Vec<u8>, Vec<u8>>,
+  version: u64,
+}
+
+/// Point-in-time copy of a [`MockTx`] used by tests to emulate an aborted
+/// FoundationDB transaction (discarding every write from the attempt).
+#[derive(Debug, Clone, Default)]
+pub struct MockTxSnapshot {
   data: BTreeMap<Vec<u8>, Vec<u8>>,
   version: u64,
 }
@@ -151,6 +159,19 @@ impl MockTx {
     let mut state = self.state.borrow_mut();
     state.version = state.version.wrapping_add(1);
     state.version
+  }
+  pub fn snapshot(&self) -> MockTxSnapshot {
+    let state = self.state.borrow();
+    MockTxSnapshot {
+      data: state.data.clone(),
+      version: state.version,
+    }
+  }
+  pub fn restore(&self, snapshot: MockTxSnapshot) {
+    *self.state.borrow_mut() = MockState {
+      data: snapshot.data,
+      version: snapshot.version,
+    };
   }
 }
 

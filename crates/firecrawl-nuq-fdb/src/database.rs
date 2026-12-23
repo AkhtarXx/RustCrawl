@@ -44,6 +44,12 @@ pub enum Error {
   ResultTooLarge,
   #[error("NuQ job exceeds the inline payload limit")]
   PayloadTooLarge,
+  #[error("NuQ batch enqueue failed and rollback did not complete for {remaining} job(s): {cause}")]
+  RollbackIncomplete {
+    remaining: usize,
+    #[source]
+    cause: Box<Error>,
+  },
 }
 
 impl Error {

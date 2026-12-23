@@ -294,6 +294,12 @@ async fn handle_request(client: &Client, options: FdbQueueOptions, request: Nati
       reply,
     } => {
       let count = jobs.len();
+      // Self-host admission is unlimited (no team/key/queue cap). A batch
+      // that fits one transaction chunk is one FDB transaction; oversized
+      // batches preflight all chunks and hard-delete/retry-rollback earlier
+      // chunks if a later chunk fails, so a duplicate or failure publishes
+      // nothing unless a worker already finalized a chunk job or rollback
+      // exhausted its retries (surfaced as an error, never as partial success).
       let result = match client
         .add_jobs_atomic(&config, &jobs, &Gate::unlimited())
         .await

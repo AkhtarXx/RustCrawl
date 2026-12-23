@@ -227,6 +227,9 @@ impl Keyspace<'_> {
   pub fn ready_shard_range(&self, shard: i64) -> Range<Vec<u8>> {
     prefix_range(pack(&("nuq", self.0, "r", shard, "q")))
   }
+  pub fn ready_priority_range(&self, shard: i64, priority: i64) -> Range<Vec<u8>> {
+    prefix_range(pack(&("nuq", self.0, "r", shard, "q", priority)))
+  }
   pub fn ready_shard_count(&self, shard: i64) -> Vec<u8> {
     pack(&("nuq", self.0, "rn", shard))
   }
